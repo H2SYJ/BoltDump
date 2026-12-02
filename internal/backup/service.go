@@ -1,0 +1,260 @@
+package backup
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/H2SYJ/BoltDump/internal/clickhouse"
+	"github.com/H2SYJ/BoltDump/internal/model"
+	"github.com/H2SYJ/BoltDump/internal/storage"
+)
+
+type Progress struct {
+	ID      string
+	Status  model.BackupStatus
+	Table   string
+	Done    int
+	Total   int
+	Message string
+}
+
+type ProgressFunc func(Progress)
+
+type Service struct {
+	Store    *storage.Store
+	Source   clickhouse.Source
+	progress ProgressFunc
+	mu       sync.Mutex
+}
+
+func NewService(store *storage.Store, source clickhouse.Source, progress ProgressFunc) *Service {
+	return &Service{Store: store, Source: source, progress: progress}
+}
+
+func newID(prefix string) string {
+	var bytes [8]byte
+	if _, err := rand.Read(bytes[:]); err != nil {
+		return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
+	}
+	return prefix + "-" + hex.EncodeToString(bytes[:])
+}
+
+func (s *Service) emit(progress Progress) {
+	if s.progress != nil {
+		s.progress(progress)
+	}
+}
+
+func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model.BackupManifest, error) {
+	if r := request.DateRange; r != nil && (!r.Enabled() || !r.To.After(r.From)) {
+		return model.BackupManifest{}, errors.New("invalid date range")
+	}
+	if request.Database == "" {
+		return model.BackupManifest{}, errors.New("database is required")
+	}
+	if request.Destination == "" {
+		return model.BackupManifest{}, errors.New("destination is required")
+	}
+	store, err := storage.NewStore(request.Destination)
+	if err != nil {
+		return model.BackupManifest{}, err
+	}
+	s.TablesLock()
+	defer s.TablesUnlock()
+	request.ID = newID("backup")
+	if len(request.Tables) == 0 {
+		request.Tables, err = s.Source.ListTables(ctx, request.Database)
+		if err != nil {
+			return model.BackupManifest{}, fmt.Errorf("list ClickHouse tables: %w", err)
+		}
+	}
+	if len(request.Tables) == 0 {
+		return model.BackupManifest{}, errors.New("no tables selected")
+	}
+	manifest := model.BackupManifest{
+		Version: 1, ID: request.ID, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		Database: request.Database, Source: s.Source.Name(), Destination: request.Destination,
+		DateRange: request.DateRange, Status: model.BackupRunning,
+		Tables: make([]model.TableManifest, 0, len(request.Tables)),
+	}
+	seen := map[string]bool{}
+	for _, table := range request.Tables {
+		key := strings.ToLower(storage.SafePart(table))
+		if seen[key] {
+			return manifest, errors.New("duplicate table filename")
+		}
+		seen[key] = true
+		manifest.Tables = append(manifest.Tables, model.TableManifest{Name: table, Status: model.TablePending})
+	}
+	if err := store.CreateBackup(manifest.ID); err != nil {
+		return manifest, err
+	}
+	if err := store.SaveManifest(manifest); err != nil {
+		return manifest, err
+	}
+	return s.run(ctx, store, manifest)
+}
+
+// Resume intentionally reuses the persisted destination and source metadata.
+// It never marks a partial table complete: its .part file is discarded and that
+// table is exported again, while already verified tables are left untouched.
+func (s *Service) Resume(ctx context.Context, destination, id string) (model.BackupManifest, error) {
+	store, err := storage.NewStore(destination)
+	if err != nil {
+		return model.BackupManifest{}, err
+	}
+	manifest, err := store.LoadManifest(id)
+	if err != nil {
+		return manifest, err
+	}
+	if manifest.Source != s.Source.Name() {
+		return manifest, errors.New("backup endpoint changed")
+	}
+	if manifest.Status == model.BackupCompleted {
+		return manifest, nil
+	}
+	s.TablesLock()
+	defer s.TablesUnlock()
+	manifest.Status = model.BackupRunning
+	manifest.Error = ""
+	manifest.UpdatedAt = time.Now().UTC()
+	if err := store.SaveManifest(manifest); err != nil {
+		return manifest, err
+	}
+	return s.run(ctx, store, manifest)
+}
+
+func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.BackupManifest) (model.BackupManifest, error) {
+	completed := 0
+	for _, table := range manifest.Tables {
+		if table.Status == model.TableCompleted {
+			f, err := os.Open(store.TablePath(manifest.ID, table.Name))
+			if err != nil {
+				return manifest, err
+			}
+			h := sha256.New()
+			_, err = io.Copy(h, f)
+			f.Close()
+			if err != nil || hex.EncodeToString(h.Sum(nil)) != table.Digest {
+				return manifest, errors.New("completed backup file failed checksum: " + table.Name)
+			}
+			completed++
+		}
+	}
+	for index := range manifest.Tables {
+		table := &manifest.Tables[index]
+		if table.Status == model.TableCompleted {
+			s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: completed, Total: len(manifest.Tables), Message: "已校验"})
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return s.interrupted(store, manifest, err)
+		}
+		table.Status = model.TableInProgress
+		table.StartedAt = time.Now().UTC()
+		table.Error = ""
+		manifest.UpdatedAt = time.Now().UTC()
+		_ = store.SaveManifest(manifest)
+		s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: completed, Total: len(manifest.Tables), Message: "正在读取 ClickHouse"})
+
+		createSQL, err := s.Source.CreateStatement(ctx, manifest.Database, table.Name)
+		if err != nil {
+			return s.failed(store, manifest, table, fmt.Errorf("get schema for %s: %w", table.Name, err))
+		}
+		table.CreateSQL = createSQL
+		partPath := store.TablePartPath(manifest.ID, table.Name)
+		if err := os.Remove(partPath); err != nil && !os.IsNotExist(err) {
+			return s.failed(store, manifest, table, err)
+		}
+		part, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			return s.failed(store, manifest, table, fmt.Errorf("open partial table file: %w", err))
+		}
+		dateRange := toClickHouseRange(manifest.DateRange)
+		h := sha256.New()
+		rows, bytes, exportErr := s.Source.ExportTable(ctx, manifest.Database, table.Name, dateRange, io.MultiWriter(part, h))
+		if exportErr == nil {
+			exportErr = part.Sync()
+		}
+		closeErr := part.Close()
+		if exportErr == nil {
+			exportErr = closeErr
+		}
+		if exportErr != nil {
+			_ = os.Remove(partPath)
+			if errors.Is(exportErr, context.Canceled) || errors.Is(exportErr, context.DeadlineExceeded) || ctx.Err() != nil {
+				return s.interrupted(store, manifest, exportErr)
+			}
+			return s.failed(store, manifest, table, fmt.Errorf("export %s: %w", table.Name, exportErr))
+		}
+		finalPath := store.TablePath(manifest.ID, table.Name)
+		if err := os.Rename(partPath, finalPath); err != nil {
+			return s.failed(store, manifest, table, fmt.Errorf("commit table %s: %w", table.Name, err))
+		}
+		table.DataFile = filepath.ToSlash(filepath.Join("tables", storage.SafePart(table.Name)+".jsonl"))
+		table.Digest = hex.EncodeToString(h.Sum(nil))
+		table.Rows, table.Bytes = rows, bytes
+		table.Status = model.TableCompleted
+		table.CompletedAt = time.Now().UTC()
+		completed++
+		manifest.UpdatedAt = time.Now().UTC()
+		if err := store.SaveManifest(manifest); err != nil {
+			return manifest, err
+		}
+		s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: completed, Total: len(manifest.Tables), Message: "已校验并保存"})
+	}
+	manifest.Status = model.BackupCompleted
+	manifest.UpdatedAt = time.Now().UTC()
+	manifest.Error = ""
+	if err := store.SaveManifest(manifest); err != nil {
+		return manifest, err
+	}
+	s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Done: completed, Total: len(manifest.Tables), Message: "备份完成"})
+	return manifest, nil
+}
+
+func toClickHouseRange(value *model.DateRange) *clickhouse.DateRange {
+	if value == nil || !value.Enabled() {
+		return nil
+	}
+	return &clickhouse.DateRange{Column: value.Column, From: value.From, To: value.To}
+}
+
+func (s *Service) interrupted(store *storage.Store, manifest model.BackupManifest, err error) (model.BackupManifest, error) {
+	manifest.Status = model.BackupInterrupted
+	manifest.Error = "任务中断，可续接：" + err.Error()
+	manifest.UpdatedAt = time.Now().UTC()
+	_ = store.SaveManifest(manifest)
+	s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Message: manifest.Error})
+	return manifest, err
+}
+
+func (s *Service) failed(store *storage.Store, manifest model.BackupManifest, table *model.TableManifest, err error) (model.BackupManifest, error) {
+	table.Status = model.TableFailed
+	table.Error = err.Error()
+	manifest.Status = model.BackupFailed
+	manifest.Error = err.Error()
+	manifest.UpdatedAt = time.Now().UTC()
+	_ = store.SaveManifest(manifest)
+	s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Message: err.Error()})
+	return manifest, err
+}
+
+// TablesLock serializes writes to one destination. The source and scheduler
+// remain independent; only concurrent mutations of a backup store are guarded.
+func (s *Service) TablesLock()   { s.mu.Lock() }
+func (s *Service) TablesUnlock() { s.mu.Unlock() }
+
+// Ensure io remains part of the public service contract for callers that wrap
+// progress/export streams.
+var _ io.Writer = io.Discard
