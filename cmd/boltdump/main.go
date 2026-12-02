@@ -35,13 +35,7 @@ func main() {
 	log.Printf("BoltDump dashboard: %s", address)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	go func() {
-		select {
-		case <-application.Quit:
-			stop()
-		case <-ctx.Done():
-		}
-	}()
+
 	if *headless {
 		<-ctx.Done()
 	} else {

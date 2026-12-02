@@ -33,6 +33,7 @@ func (r *DateRange) Enabled() bool {
 }
 
 type BackupRequest struct {
+	ProfileID   string     `json:"profileId,omitempty"`
 	ID          string     `json:"id,omitempty"`
 	Database    string     `json:"database"`
 	Tables      []string   `json:"tables"`

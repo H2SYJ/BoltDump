@@ -114,7 +114,7 @@ try:
                 },
             )
             assert (
-                password not in (pathlib.Path(tmp) / "BoltDump/config.json").read_text()
+                password not in (pathlib.Path(tmp) / "BoltDump/config.json").read_text(encoding="utf-8")
             )
             req = {"database": "default", "tables": ["events", "other"]}
             for target, expected in [("target", "1,2"), ("filtered", "2")]:
@@ -209,7 +209,7 @@ try:
             # Simulate restart at the rename/checkpoint boundary. UUID, not the
             # presence of a same-name table, must identify our prior commit.
             taskfile = pathlib.Path(tmp) / "restores" / r["id"] / "task.json"
-            task = json.loads(taskfile.read_text())
+            task = json.loads(taskfile.read_text(encoding="utf-8"))
             task["status"] = "running"
             task["tables"][1]["status"] = "in_progress"
             task["restored"] = []
@@ -239,8 +239,15 @@ try:
                 == "completed"
             )
             assert len(api("history")["backups"]) == 2
-            api("quit", {})
-            assert proc.wait(timeout=12) == 0
+            # Use only the disposable loopback ClickHouse, never a production address.
+            sql("CREATE DATABASE profiles_test")
+            sql("CREATE TABLE profiles_test.unique_table (id UInt8) ENGINE=Memory")
+            for db, names in [("profiles_test", ["unique_table"]), ("default", ["other"])]:
+                dsn = f"clickhouse://default:{password}@{urllib.parse.urlsplit(url).netloc}/{db}"
+                cfg = api("profile", {"action":"save", "name":db, "remember":db=="profiles_test", "connection":{"url":dsn}})
+                assert api("tables", cfg["clickhouse"]) == names
+            assert password not in (pathlib.Path(tmp) / "BoltDump/config.json").read_text(encoding="utf-8")
+            assert password not in (pathlib.Path(tmp) / "BoltDump/events.json").read_text(encoding="utf-8")
         finally:
             if proc.poll() is None:
                 proc.kill()

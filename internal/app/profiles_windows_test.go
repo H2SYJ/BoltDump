@@ -1,0 +1,128 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/H2SYJ/BoltDump/internal/clickhouse"
+	"github.com/H2SYJ/BoltDump/internal/model"
+	"github.com/H2SYJ/BoltDump/internal/storage"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestProfilesAcrossRestart(t *testing.T) {
+	t.Setenv("AppData", t.TempDir())
+	t.Setenv("BOLTDUMP_PASSWORD", "")
+	a, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]string{}
+	for _, db := range []string{"alpha", "beta"} {
+		db := db
+		pwd := "private-" + db
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			u, p, ok := r.BasicAuth()
+			if !ok || u != "reader" || p != pwd {
+				w.WriteHeader(401)
+				return
+			}
+			if !strings.Contains(r.URL.Query().Get("query"), "'"+db+"'") {
+				t.Error("wrong database")
+			}
+			fmt.Fprintf(w, `{"name":"%s_table"}`, db)
+		}))
+		defer srv.Close()
+		cfg, err := a.changeProfile(a.config(), profileCommand{Action: "save", Name: db, Remember: db == "alpha", Connection: clickhouse.Config{URL: "clickhouse://reader:" + pwd + "@" + strings.TrimPrefix(srv.URL, "http://") + "/" + db}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[db] = cfg.Active
+		assertTables(t, a, db, true)
+		if db == "alpha" {
+			c := a.config()
+			c.Schedules = []model.Schedule{{ID: "daily", Backup: model.BackupRequest{ProfileID: c.Active, Database: db}}}
+			if err = a.save(c); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	data, err := os.ReadFile(a.path)
+	if err != nil || strings.Contains(string(data), "private-") || strings.Contains(string(data), "clickhouse://") {
+		t.Fatal("unsafe configuration", err)
+	}
+	a, err = New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.cfg.Schedules[0].Backup.ProfileID != ids["alpha"] {
+		t.Fatal("schedule changed source")
+	}
+	assertTables(t, a, "beta", false)
+	if _, err = a.changeProfile(a.config(), profileCommand{Action: "select", ID: ids["alpha"]}); err != nil {
+		t.Fatal(err)
+	}
+	assertTables(t, a, "alpha", true)
+	if _, err = a.changeProfile(a.config(), profileCommand{Action: "delete", ID: ids["alpha"]}); err == nil {
+		t.Fatal("deleted scheduled profile")
+	}
+}
+func assertTables(t *testing.T, a *App, db string, ok bool) {
+	t.Helper()
+	cfg := a.cfg.sanitized(true)
+	body, _ := json.Marshal(cfg.ClickHouse)
+	req := httptest.NewRequest("POST", "/api/tables", strings.NewReader(string(body)))
+	w := httptest.NewRecorder()
+	a.api(w, req)
+	if ok && (w.Code != 200 || !strings.Contains(w.Body.String(), db+"_table")) || !ok && w.Code == 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}
+func TestJournalRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.json")
+	now := time.Now()
+	if err := storage.AtomicWriteJSON(path, []event{{now.AddDate(0, 0, -31), "旧", "已过期"}, {now.AddDate(0, 0, -29), "保留", "成功"}}); err != nil {
+		t.Fatal(err)
+	}
+	var j journal
+	if err := j.open(path); err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("x", 2048)
+	for i := 0; i < 2; i++ {
+		j.record("连接", errors.New(long+" clickhouse://test:private@localhost/db token=private"))
+	}
+	var restarted journal
+	if err := restarted.open(path); err != nil {
+		t.Fatal(err)
+	}
+	rows := restarted.list()
+	if len(rows) != 3 || rows[0].Category != "保留" {
+		t.Fatal("retention")
+	}
+	for _, r := range rows[1:] {
+		if !strings.Contains(r.Message, long) || strings.Contains(r.Message, "private") {
+			t.Fatal("lost or unsafe error detail")
+		}
+	}
+}
+func TestExplicitTLSNoFallback(t *testing.T) {
+	calls := 0
+	s := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls++ }))
+	defer s.Close()
+	cl, e := clickhouse.NewClient(clickhouse.Config{URL: strings.Replace(s.URL, "http:", "https:", 1)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, e = cl.ListTables(context.Background(), "default")
+	if e == nil || calls != 0 || !strings.Contains(e.Error(), "协议") {
+		t.Fatal(calls, e)
+	}
+}
