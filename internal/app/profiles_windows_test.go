@@ -113,6 +113,22 @@ func TestJournalRestart(t *testing.T) {
 		}
 	}
 }
+func TestLegacyScheduleMigration(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	before := Config{ClickHouse: clickhouse.Config{URL: "https://example.invalid:8443", Username: "reader", Database: "old_db"}, Destination: dir, Schedules: []model.Schedule{{ID: "s1", Backup: model.BackupRequest{Database: "old_db", Destination: dir}}}}
+	if e := storage.AtomicWriteJSON(filepath.Join(dir, "BoltDump", "config.json"), before); e != nil {
+		t.Fatal(e)
+	}
+	a, e := New()
+	if e != nil {
+		t.Fatal(e)
+	}
+	p, ok := a.cfg.profile(a.cfg.Active)
+	if !ok || p.Connection != before.ClickHouse || a.cfg.Destination != dir || a.cfg.Schedules[0].Backup.ProfileID != p.ID {
+		t.Fatal("legacy settings not preserved")
+	}
+}
 func TestExplicitTLSNoFallback(t *testing.T) {
 	calls := 0
 	s := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls++ }))

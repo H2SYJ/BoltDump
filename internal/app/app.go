@@ -142,7 +142,11 @@ func (a *App) Stop(ctx context.Context) error {
 func (a *App) api(w http.ResponseWriter, r *http.Request) {
 	out, e := a.route(w, r)
 	if category := map[string]string{"/api/config": "配置", "/api/tables": "连接", "/api/backups": "备份", "/api/restores": "恢复", "/api/resume": "续接", "/api/schedules": "定时规则", "/api/profile": "连接设置"}[r.URL.Path]; category != "" && r.Method == "POST" {
-		a.journal.record(category, e)
+		result := e
+		if task, ok := out.(model.RestoreTask); ok && e == nil && task.Status == model.RestorePreflight {
+			result = errors.New("存在同名表，已在写入前停止")
+		}
+		a.journal.record(category, result)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if e != nil {

@@ -1,0 +1,36 @@
+// Windows + Node 22+: node testdata/desktop-smoke.mjs path/to/boltdump.exe
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {createServer} from 'node:http';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join,resolve} from 'node:path';
+import {createInterface} from 'node:readline';
+const tmp=await mkdtemp(join(tmpdir(),'boltdump-ui-'));
+const detail='x'.repeat(2048);
+const source=createServer((_,res)=>{res.writeHead(503);res.end(detail)});
+const children=[];
+function launch(cmd,args,options){const p=spawn(cmd,args,{stdio:['ignore','ignore','pipe'],...options});children.push(p);return p;}
+async function match(stream,regex){for await(const line of createInterface({input:stream})){const m=line.match(regex);if(m)return m[1];}throw Error('service exited');}
+let ws;
+try {
+ source.listen(0,'127.0.0.1');await once(source,'listening');
+ const app=launch(resolve(process.argv[2]),['--no-browser'],{env:{...process.env,APPDATA:tmp}});
+ const url=await match(app.stderr,/dashboard: (http:\/\/\S+)/);
+ const edge=launch(join(process.env['ProgramFiles(x86)'],'Microsoft/Edge/Application/msedge.exe'),['--headless=new','--disable-gpu','--remote-debugging-port=0','--no-first-run','--user-data-dir='+join(tmp,'edge'),url]);
+ const debug=new URL(await match(edge.stderr,/DevTools listening on (ws:\/\/\S+)/));
+ const pages=await (await fetch('http://'+debug.host+'/json/list')).json();ws=new WebSocket(pages.find(p=>p.url.startsWith(url)).webSocketDebuggerUrl);await once(ws,'open');
+ let seq=0;const pending=new Map();ws.onmessage=e=>{const v=JSON.parse(e.data);pending.get(v.id)?.(v);pending.delete(v.id)};
+ const call=(method,params)=>new Promise((res,rej)=>{const id=++seq;pending.set(id,v=>v.error?rej(Error(v.error.message)):res(v.result));ws.send(JSON.stringify({id,method,params}))});
+ await call('Emulation.setDeviceMetricsOverride',{width:1010,height:693,mobile:false,deviceScaleFactor:1});
+ const run=async expression=>{const r=await call('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description||r.exceptionDetails.text);return r.result.value};
+ const wait=async expr=>{for(let i=0;i<100;i++){if(await run(expr))return;await new Promise(r=>setTimeout(r,50));}throw Error('UI timeout: '+expr)};
+ await wait(`document.getElementById('profiles')?.options.length`);
+ await run(`document.querySelector('[data-nav=backup]').click();$('chUrl').value='http://127.0.0.1:${source.address().port}'`);
+ const size=`[$('backup').clientWidth,document.documentElement.scrollWidth,$('backup').scrollWidth,$('backup').clientWidth]`;
+ const before=await run(size);
+ for(let i=0;i<2;i++){await run(`$('next').click()`);await wait(`!$('next').disabled && !$('error').hidden`);assert.deepEqual(await run(size),before);assert.equal(before[1],1010);assert.equal(before[2],before[3]);}
+ await run(`document.querySelector('#error [data-go=logs]').click()`);await wait(`$('logRows').querySelectorAll('tbody tr').length===2`);assert.ok(await run(`[...$('logRows').querySelectorAll('tbody tr')].every(tr=>tr.innerText.includes('x'.repeat(2048)))`));
+ await run(`document.querySelector('[data-nav=settings]').click();$('theme').click()`);assert.equal(await run(`document.documentElement.dataset.theme`),'dark');await run(`$('theme').click()`);assert.equal(await run(`document.documentElement.dataset.theme`),'light');console.log('PASS 1010x693: two long failures, stable wizard width, two full log records, theme round trip');
+} finally {ws?.close();source.close();for(const p of children.reverse()){if(p.exitCode===null){const done=once(p,'exit');p.kill();await done;}}await rm(tmp,{recursive:true,force:true,maxRetries:8,retryDelay:250});}

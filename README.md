@@ -26,6 +26,8 @@ go build -o boltdump.exe ./cmd/boltdump
 
 ```powershell
 python testdata/smoke.py .\boltdump.exe
+# 1010×693 桌面布局、日志与主题（需要 Edge 与 Node.js 22+）
+node testdata/desktop-smoke.mjs .\boltdump.exe
 ```
 
 脚本启动一次性 ClickHouse 25.3 容器、随机端口和独立配置目录，验两表全量/日期备份与恢复、同名表停止/跳过、多个版本、未完成拒绝及模拟持久化断点续接，并输出本地耗时和吞吐。输出是小数据集的功能冒烟记录，不能代表大表或 NAS 性能。真实 NAS、Windows 注销/通知区域交互和进程强杀仍需独立验收。
