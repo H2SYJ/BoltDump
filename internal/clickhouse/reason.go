@@ -7,12 +7,15 @@ import (
 	"strings"
 )
 
-const secretField = `(?:[\w-]*token|password|passwd|api[_-]?key)`
+const authField = `(?:proxy-)?authorization`
+const secretField = `(?:` + authField + `|[\w-]*token|password|passwd|api[_-]?key)`
 
-// Only a quoted JSON field may span lines. Keep the key, whitespace and
-// quotes (groups 1 and 2); ordinary headers must not consume the next line.
+// Preserve JSON keys, whitespace and quotes (groups 1 and 2), including
+// multiline formatting. In text, allow an indented continuation but don't
+// consume an unrelated diagnostic line after an empty header.
 const jsonSecret = `("` + secretField + `"[ \t\r\n]*:[ \t\r\n]*")(?:\\.|[^"\\])*(")`
-const textSecret = `(?:https?|clickhouse)://[^\s]+|(?:proxy-)?authorization[ \t]*:[ \t]*(?:(?:bearer|basic)[ \t]+[^\s,;]+|[^\r\n]+)|` + secretField + `["']?[ \t]*[:=][ \t]*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:(?:bearer|basic)[ \t]+)?[^\s,;]+)`
+const valueSpace = `[ \t]*(?:\r?\n[ \t]+)?`
+const textSecret = `(?:https?|clickhouse)://[^\s]+|` + authField + `[ \t]*:` + valueSpace + `(?:(?:bearer|basic)[ \t]+[^\s,;]+|[^\r\n]+)|` + secretField + `["']?[ \t]*[:=]` + valueSpace + `(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:(?:bearer|basic)[ \t]+)?[^\s,;]+)`
 
 var sensitive = regexp.MustCompile(`(?i)` + jsonSecret + `|` + textSecret)
 
