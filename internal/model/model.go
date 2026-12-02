@@ -61,6 +61,7 @@ type BackupManifest struct {
 	UpdatedAt   time.Time       `json:"updatedAt"`
 	Database    string          `json:"database"`
 	Source      string          `json:"source"`
+	Origin      string          `json:"origin,omitempty"`
 	Destination string          `json:"destination"`
 	DateRange   *DateRange      `json:"dateRange,omitempty"`
 	Status      BackupStatus    `json:"status"`

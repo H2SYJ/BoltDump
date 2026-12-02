@@ -102,7 +102,7 @@ func (a *App) servicesFor(id string) (*backup.Service, *restore.Service, error) 
 	if e != nil {
 		return nil, nil, e
 	}
-	b := backup.NewService(nil, client, func(p backup.Progress) { a.msg(fmt.Sprintf("%d/%d · %s %s", p.Done, p.Total, p.Table, p.Message)) })
+	b := backup.NewService(nil, client, client.BackupOrigin(id), func(p backup.Progress) { a.msg(fmt.Sprintf("%d/%d · %s %s", p.Done, p.Total, p.Table, p.Message)) })
 	r := restore.NewService(client, func(p restore.Progress) { a.msg(fmt.Sprintf("%d/%d · %s %s", p.Done, p.Total, p.Table, p.Message)) })
 	return b, r, nil
 }

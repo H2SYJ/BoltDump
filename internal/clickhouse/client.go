@@ -140,6 +140,15 @@ func (c *Client) Name() string {
 	return fmt.Sprintf("clickhouse-http:%x", sha256.Sum256([]byte(c.baseURL.String())))
 }
 
+// BackupOrigin identifies a saved profile, endpoint and account. Passwords are
+// deliberately excluded: rotation doesn't change the principal or publish a verifier.
+func (c *Client) BackupOrigin(profileID string) string {
+	if profileID == "" {
+		return ""
+	}
+	return fmt.Sprintf("profile-v1:%x", sha256.Sum256([]byte(profileID+"\x00"+c.baseURL.String()+"\x00"+c.username)))
+}
+
 func quoteIdentifier(value string) string {
 	return "`" + strings.ReplaceAll(value, "`", "``") + "`"
 }

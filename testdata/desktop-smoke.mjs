@@ -13,7 +13,7 @@ let sequence=0;
 const source=createServer((_,res)=>{
  const n=++sequence;
  res.writeHead(503);
- res.end(`token=test-token-${n} ${detail} clickhouse://reader:private@localhost/qa QA_END_${n}`);
+ res.end(`Token: Bearer QA_ONLY_MARKER\nread timeout; token=test-token-${n} ${detail} clickhouse://reader:private@localhost/qa QA_END_${n}`);
 });
 const children=[];
 function launch(cmd,args,options){const p=spawn(cmd,args,{stdio:['ignore','ignore','pipe'],...options});children.push(p);return p;}
@@ -39,11 +39,11 @@ try {
   await run(`$('next').click()`);
   await wait(`!$('next').disabled && !$('error').hidden`);
   const reason=await run(`$('reason').textContent`);
-  assert.match(reason,/503/);assert.ok(reason.length<=89 && reason.endsWith('…'));
+  assert.ok(!reason.includes('QA_ONLY_MARKER'));assert.match(reason,/read timeout/);assert.match(reason,/503/);assert.ok(reason.length<=89 && reason.endsWith('…'));
   assert.ok(await run(`getComputedStyle($('error')).position==='fixed' && $('error').getBoundingClientRect().left>innerWidth/2 && $('error').getBoundingClientRect().top>innerHeight/2`));
   assert.deepEqual(await run(size),before);assert.equal(before[1],1010);assert.equal(before[2],before[3]);
  }
- await run(`document.querySelector('#error [data-go=logs]').click()`);await wait(`$('logRows').querySelectorAll('tbody tr').length===2`);const expected=[1,2].map(n=>`ClickHouse HTTP 503 Service Unavailable: [已隐藏] ${detail} [已隐藏] QA_END_${n}`);
+ await run(`document.querySelector('#error [data-go=logs]').click()`);await wait(`$('logRows').querySelectorAll('tbody tr').length===2`);const expected=[1,2].map(n=>`ClickHouse HTTP 503 Service Unavailable: [已隐藏]\nread timeout; [已隐藏] ${detail} [已隐藏] QA_END_${n}`);
  assert.deepEqual(await run(`[...$('logRows').querySelectorAll('tbody tr')].map(tr=>tr.cells[2].textContent)`),expected.toReversed());
  assert.deepEqual(JSON.parse(await readFile(join(tmp,'BoltDump','events.json'),'utf8')).map(row=>row.Message),expected);
  assert.equal(await run(`document.documentElement.scrollWidth`),1010);

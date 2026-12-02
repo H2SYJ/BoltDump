@@ -39,7 +39,7 @@ func (f *fakeSource) InsertJSONEachRow(context.Context, string, string, io.Reade
 
 func TestBackupCompletesOnlyAfterEachTableIsCommitted(t *testing.T) {
 	source := &fakeSource{}
-	service := NewService(nil, source, nil)
+	service := NewService(nil, source, "test-origin", nil)
 	manifest, err := service.Start(context.Background(), model.BackupRequest{Database: "default", Tables: []string{"events"}, Destination: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +54,7 @@ func TestBackupCompletesOnlyAfterEachTableIsCommitted(t *testing.T) {
 
 func TestInterruptedBackupCannotBeRestored(t *testing.T) {
 	source := &fakeSource{interrupted: true}
-	service := NewService(nil, source, nil)
+	service := NewService(nil, source, "test-origin", nil)
 	manifest, err := service.Start(context.Background(), model.BackupRequest{Database: "default", Tables: []string{"events"}, Destination: t.TempDir()})
 	if err == nil {
 		t.Fatal("expected interruption error")

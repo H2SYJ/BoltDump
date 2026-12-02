@@ -33,12 +33,13 @@ type ProgressFunc func(Progress)
 type Service struct {
 	Store    *storage.Store
 	Source   clickhouse.Source
+	origin   string
 	progress ProgressFunc
 	mu       sync.Mutex
 }
 
-func NewService(store *storage.Store, source clickhouse.Source, progress ProgressFunc) *Service {
-	return &Service{Store: store, Source: source, progress: progress}
+func NewService(store *storage.Store, source clickhouse.Source, origin string, progress ProgressFunc) *Service {
+	return &Service{Store: store, Source: source, origin: origin, progress: progress}
 }
 
 func newID(prefix string) string {
@@ -83,7 +84,7 @@ func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model
 	}
 	manifest := model.BackupManifest{
 		Version: 1, ID: request.ID, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
-		Database: request.Database, Source: s.Source.Name(), Destination: request.Destination,
+		Database: request.Database, Source: s.Source.Name(), Origin: s.origin, Destination: request.Destination,
 		DateRange: request.DateRange, Status: model.BackupRunning,
 		Tables: make([]model.TableManifest, 0, len(request.Tables)),
 	}
@@ -117,8 +118,11 @@ func (s *Service) Resume(ctx context.Context, destination, id string) (model.Bac
 	if err != nil {
 		return manifest, err
 	}
-	if manifest.Source != s.Source.Name() {
-		return manifest, errors.New("backup endpoint changed")
+	if manifest.Origin == "" {
+		return manifest, errors.New("清单缺少原连接身份，不能续接；请新建备份")
+	}
+	if manifest.Origin != s.origin || manifest.Source != s.Source.Name() {
+		return manifest, errors.New("当前连接不是备份的原连接；请切回原连接后续接")
 	}
 	if manifest.Status == model.BackupCompleted {
 		return manifest, nil

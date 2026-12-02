@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-var sensitive = regexp.MustCompile(`(?i)(?:https?|clickhouse)://[^\s]+|(?:authorization|proxy-authorization)\s*:\s*[^\r\n]+|(?:[\w-]*token|password|passwd|api[_-]?key)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)`)
+var sensitive = regexp.MustCompile(`(?i)(?:https?|clickhouse)://[^\s]+|(?:proxy-)?authorization[ \t]*:[ \t]*(?:(?:bearer|basic)[ \t]+[^\s,;]+|[^\r\n]+)|(?:[\w-]*token|password|passwd|api[_-]?key)["']?[ \t]*[:=][ \t]*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:(?:bearer|basic)[ \t]+)?[^\s,;]+)`)
 
 func SafeReason(msg string) string { return sensitive.ReplaceAllString(msg, "[已隐藏]") }
 func (c *Client) safeMessage(msg string) string {
