@@ -1,0 +1,2960 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BoltDump v1.0 桌面端交互原型 (APP-3)</title>
+  <style>
+    :root {
+      --font-sans: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace;
+
+      --canvas-bg: #eef2f7;
+      --wallpaper-grad: radial-gradient(circle at 18% 15%, rgba(37, 99, 235, 0.16), transparent 45%),
+                        radial-gradient(circle at 82% 80%, rgba(14, 165, 233, 0.14), transparent 48%),
+                        linear-gradient(135deg, #dce6f4 0%, #edf2f8 50%, #e1e8f5 100%);
+      --win-bg: #f8fafc;
+      --win-surface: #ffffff;
+      --win-surface-2: #f1f5f9;
+      --win-surface-hover: #e2e8f0;
+      --win-sidebar: #f3f6fb;
+      --win-titlebar: #eef2f8;
+      --win-border: #dbe3ee;
+      --win-border-strong: #cbd5e1;
+
+      --text-primary: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+
+      --brand: #0f6cbd;
+      --brand-hover: #115ea3;
+      --brand-soft: #e6f2fc;
+      --brand-text: #0c4f8a;
+
+      --success: #15803d;
+      --success-soft: #dcfce7;
+      --success-border: #86efac;
+
+      --warning: #b45309;
+      --warning-soft: #fef3c7;
+      --warning-border: #fcd34d;
+
+      --danger: #b91c1c;
+      --danger-soft: #fee2e2;
+      --danger-border: #fca5a5;
+
+      --info: #0369a1;
+      --info-soft: #e0f2fe;
+      --info-border: #7dd3fc;
+
+      --shadow-win: 0 22px 60px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.08);
+      --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.05);
+      --shadow-popup: 0 14px 36px rgba(15, 23, 42, 0.22), 0 0 0 1px rgba(15, 23, 42, 0.08);
+
+      --taskbar-bg: rgba(243, 246, 252, 0.94);
+      --taskbar-border: rgba(15, 23, 42, 0.1);
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+    }
+
+    html[data-theme="dark"] {
+      --canvas-bg: #090d16;
+      --wallpaper-grad: radial-gradient(circle at 18% 15%, rgba(59, 130, 246, 0.18), transparent 45%),
+                        radial-gradient(circle at 82% 80%, rgba(14, 165, 233, 0.12), transparent 48%),
+                        linear-gradient(135deg, #0b1120 0%, #0f172a 55%, #111827 100%);
+      --win-bg: #111827;
+      --win-surface: #1a2333;
+      --win-surface-2: #141c2b;
+      --win-surface-hover: #253248;
+      --win-sidebar: #131b2a;
+      --win-titlebar: #0f1624;
+      --win-border: #283548;
+      --win-border-strong: #374863;
+
+      --text-primary: #f1f5f9;
+      --text-secondary: #cbd5e1;
+      --text-muted: #94a3b8;
+
+      --brand: #3b82f6;
+      --brand-hover: #60a5fa;
+      --brand-soft: rgba(59, 130, 246, 0.16);
+      --brand-text: #93c5fd;
+
+      --success: #4ade80;
+      --success-soft: rgba(34, 197, 94, 0.16);
+      --success-border: rgba(74, 222, 128, 0.35);
+
+      --warning: #fbbf24;
+      --warning-soft: rgba(245, 158, 11, 0.16);
+      --warning-border: rgba(251, 191, 36, 0.35);
+
+      --danger: #f87171;
+      --danger-soft: rgba(239, 68, 68, 0.16);
+      --danger-border: rgba(248, 113, 113, 0.35);
+
+      --info: #38bdf8;
+      --info-soft: rgba(14, 165, 233, 0.16);
+      --info-border: rgba(56, 189, 248, 0.35);
+
+      --shadow-win: 0 24px 70px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.08);
+      --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.25);
+      --shadow-popup: 0 16px 40px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.1);
+
+      --taskbar-bg: rgba(17, 24, 39, 0.94);
+      --taskbar-border: rgba(255, 255, 255, 0.1);
+      --code-bg: #090d16;
+      --code-text: #cbd5e1;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background: var(--canvas-bg);
+      color: var(--text-primary);
+      font-size: 13px;
+      line-height: 1.5;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow-x: hidden;
+    }
+
+    .tabular { font-variant-numeric: tabular-nums; }
+    .mono { font-family: var(--font-mono); font-size: 12px; }
+
+    button, input, select, textarea { font-family: inherit; font-size: inherit; }
+    button { cursor: pointer; }
+
+    button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focus-visible {
+      outline: 2px solid var(--brand);
+      outline-offset: 2px;
+    }
+
+    /* 顶部原型评审控制台 */
+    .review-bar {
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 8px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      border-bottom: 1px solid #1e293b;
+      z-index: 60;
+    }
+
+    .review-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 600;
+      font-size: 13px;
+      white-space: nowrap;
+    }
+
+    .review-pill {
+      background: rgba(59, 130, 246, 0.2);
+      color: #93c5fd;
+      border: 1px solid rgba(59, 130, 246, 0.35);
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-size: 11px;
+      font-weight: 500;
+    }
+
+    .review-scenarios { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+    .scenario-btn {
+      background: #1e293b;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
+    }
+
+    .scenario-btn:hover { background: #273549; color: #fff; }
+    .scenario-btn.active { background: #2563eb; border-color: #3b82f6; color: #fff; }
+
+    .review-actions { display: flex; align-items: center; gap: 8px; }
+
+    .review-action-btn {
+      background: transparent;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 150ms ease, color 150ms ease;
+    }
+    .review-action-btn:hover { background: #1e293b; color: #fff; }
+
+    /* Windows 桌面舞台 */
+    .desktop-stage {
+      flex: 1;
+      background: var(--wallpaper-grad);
+      position: relative;
+      padding: 20px 24px 68px;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      min-height: 760px;
+    }
+
+    .desktop-empty-hint {
+      position: absolute;
+      inset: 0;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 24px;
+      pointer-events: none;
+    }
+    .desktop-empty-hint.visible { display: flex; pointer-events: auto; }
+
+    .desktop-hint-card {
+      background: var(--win-surface);
+      border: 1px solid var(--win-border);
+      border-radius: 12px;
+      padding: 24px 28px;
+      max-width: 500px;
+      box-shadow: var(--shadow-popup);
+    }
+
+    /* 主桌面窗口 */
+    .app-window {
+      width: 100%;
+      max-width: 1200px;
+      min-height: 676px;
+      background: var(--win-bg);
+      border-radius: 10px;
+      box-shadow: var(--shadow-win);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .app-window.hidden-to-tray { display: none; }
+    .app-window.maximized { max-width: none; min-height: calc(100vh - 115px); }
+
+    .titlebar {
+      height: 40px;
+      background: var(--win-titlebar);
+      border-bottom: 1px solid var(--win-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 8px 0 14px;
+      user-select: none;
+    }
+
+    .titlebar-left { display: flex; align-items: center; gap: 10px; }
+
+    .app-logo {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      background: linear-gradient(135deg, #0f6cbd, #0ea5e9);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    .titlebar-title { font-size: 12.5px; font-weight: 700; color: var(--text-primary); }
+    .titlebar-tag {
+      font-size: 11px;
+      padding: 1px 7px;
+      border-radius: 4px;
+      background: var(--brand-soft);
+      color: var(--brand-text);
+      font-weight: 500;
+    }
+
+    .titlebar-controls { display: flex; align-items: center; gap: 2px; }
+    .win-btn {
+      width: 38px;
+      height: 30px;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      border-radius: 6px;
+      display: grid;
+      place-items: center;
+      transition: background 120ms ease, color 120ms ease;
+    }
+    .win-btn:hover { background: var(--win-surface-hover); color: var(--text-primary); }
+    .win-btn.close:hover { background: #c42b1c; color: #fff; }
+
+    /* 窗口主布局 */
+    .window-body {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 224px minmax(0, 1fr);
+      min-height: 604px;
+    }
+
+    .sidebar {
+      background: var(--win-sidebar);
+      border-right: 1px solid var(--win-border);
+      padding: 14px 10px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .nav-group { display: flex; flex-direction: column; gap: 4px; }
+    .nav-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      padding: 4px 10px 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .nav-item {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 10px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 500;
+      text-align: left;
+      position: relative;
+      transition: background 140ms ease, color 140ms ease;
+    }
+    .nav-item:hover { background: var(--win-surface-hover); color: var(--text-primary); }
+    .nav-item.active {
+      background: var(--win-surface);
+      color: var(--brand);
+      box-shadow: var(--shadow-card);
+      font-weight: 600;
+    }
+    .nav-item.active::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 7px;
+      bottom: 7px;
+      width: 3px;
+      border-radius: 0 3px 3px 0;
+      background: var(--brand);
+    }
+    .nav-item-main { display: flex; align-items: center; gap: 9px; }
+
+    .nav-badge {
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--win-surface-2);
+      color: var(--text-secondary);
+      border: 1px solid var(--win-border);
+      font-weight: 600;
+    }
+    .nav-badge.warn { background: var(--warning-soft); color: var(--warning); border-color: var(--warning-border); }
+    .nav-badge.active-run { background: var(--brand-soft); color: var(--brand-text); border-color: rgba(59, 130, 246, 0.3); }
+
+    .sidebar-arch-card {
+      background: var(--win-surface);
+      border: 1px solid var(--win-border);
+      border-radius: 8px;
+      padding: 10px 11px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+    .sidebar-arch-title {
+      font-weight: 600;
+      color: var(--text-primary);
+      margin-bottom: 6px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .arch-kv { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; }
+
+    /* 主工作区 */
+    .workspace {
+      padding: 18px 22px;
+      overflow-y: auto;
+      max-height: 630px;
+      display: flex;
+      flex-direction: column;
+      gap: 15px;
+    }
+
+    .global-banner {
+      border-radius: 8px;
+      padding: 11px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      border: 1px solid;
+    }
+    .global-banner.warning { background: var(--warning-soft); border-color: var(--warning-border); }
+    .global-banner.danger  { background: var(--danger-soft);  border-color: var(--danger-border); }
+    .global-banner.info    { background: var(--info-soft);    border-color: var(--info-border); }
+    .banner-left { display: flex; align-items: flex-start; gap: 10px; }
+    .banner-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+    .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .page-title { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.01em; }
+    .page-subtitle { margin: 3px 0 0; font-size: 12.5px; color: var(--text-secondary); }
+
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    .card {
+      background: var(--win-surface);
+      border: 1px solid var(--win-border);
+      border-radius: 9px;
+      padding: 14px 16px;
+      box-shadow: var(--shadow-card);
+    }
+    .card-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+    .card-title { font-size: 14px; font-weight: 600; margin: 0; display: flex; align-items: center; gap: 8px; }
+    .kpi-label { font-size: 11.5px; color: var(--text-muted); font-weight: 500; display: flex; align-items: center; justify-content: space-between; }
+    .kpi-value { font-size: 19px; font-weight: 700; margin-top: 6px; color: var(--text-primary); }
+    .kpi-sub { font-size: 11.5px; color: var(--text-secondary); margin-top: 4px; }
+
+    /* 按钮与徽章 */
+    .btn {
+      border-radius: 6px;
+      padding: 7px 13px;
+      font-size: 12.5px;
+      font-weight: 600;
+      border: 1px solid var(--win-border-strong);
+      background: var(--win-surface);
+      color: var(--text-primary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 140ms ease, border-color 140ms ease, opacity 140ms ease;
+    }
+    .btn:hover:not(:disabled) { background: var(--win-surface-hover); }
+    .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+    .btn-primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--brand-hover); border-color: var(--brand-hover); }
+    .btn-warning { background: var(--warning); border-color: var(--warning); color: #fff; }
+    .btn-danger  { background: var(--danger);  border-color: var(--danger);  color: #fff; }
+    .btn-sm { padding: 4px 10px; font-size: 12px; }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .pill-success { background: var(--success-soft); color: var(--success); border-color: var(--success-border); }
+    .pill-warning { background: var(--warning-soft); color: var(--warning); border-color: var(--warning-border); }
+    .pill-danger  { background: var(--danger-soft);  color: var(--danger);  border-color: var(--danger-border); }
+    .pill-info    { background: var(--info-soft);    color: var(--info);    border-color: var(--info-border); }
+    .pill-neutral { background: var(--win-surface-2); color: var(--text-secondary); border-color: var(--win-border); }
+
+    .progress-track {
+      height: 8px;
+      background: var(--win-surface-2);
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--win-border);
+    }
+    .progress-fill { height: 100%; background: linear-gradient(90deg, var(--brand), #0ea5e9); border-radius: 999px; transition: width 260ms ease; }
+    .progress-fill.warn { background: var(--warning); }
+    .progress-fill.danger { background: var(--danger); }
+    .progress-fill.success { background: var(--success); }
+
+    /* 表格 */
+    .table-wrap { overflow-x: auto; border: 1px solid var(--win-border); border-radius: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { text-align: left; padding: 9px 11px; border-bottom: 1px solid var(--win-border); vertical-align: middle; }
+    th { background: var(--win-surface-2); font-weight: 600; color: var(--text-secondary); font-size: 11.5px; white-space: nowrap; }
+    tr:last-child td { border-bottom: none; }
+    tbody tr:hover { background: var(--win-surface-2); }
+
+    /* 步骤条 */
+    .stepper { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+    .step-pill {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 9px 12px;
+      background: var(--win-surface);
+      border: 1px solid var(--win-border);
+      border-radius: 8px;
+      text-align: left;
+      color: var(--text-primary);
+      transition: border-color 140ms ease, background 140ms ease;
+    }
+    .step-pill.current { border-color: var(--brand); background: var(--brand-soft); }
+    .step-pill.done { border-color: var(--success-border); }
+    .step-num {
+      width: 22px;
+      height: 22px;
+      border-radius: 999px;
+      display: grid;
+      place-items: center;
+      font-size: 11.5px;
+      font-weight: 700;
+      background: var(--win-surface-2);
+      color: var(--text-secondary);
+      flex-shrink: 0;
+    }
+    .step-pill.current .step-num { background: var(--brand); color: #fff; }
+    .step-pill.done .step-num { background: var(--success); color: #fff; }
+
+    /* 表单与选择卡片 */
+    .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .form-field { display: flex; flex-direction: column; gap: 5px; }
+    .form-field.full { grid-column: 1 / -1; }
+    .field-label { font-size: 12px; font-weight: 600; color: var(--text-primary); display: flex; align-items: center; justify-content: space-between; }
+    .field-hint { font-size: 11px; color: var(--text-muted); }
+
+    .input, .select {
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--win-border-strong);
+      background: var(--win-surface);
+      color: var(--text-primary);
+    }
+    .input:disabled, .select:disabled { background: var(--win-surface-2); color: var(--text-muted); cursor: not-allowed; }
+    .input.error { border-color: var(--danger); }
+
+    .choice-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .choice-card {
+      border: 1px solid var(--win-border-strong);
+      border-radius: 8px;
+      padding: 12px 14px;
+      background: var(--win-surface);
+      cursor: pointer;
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      text-align: left;
+      width: 100%;
+      color: var(--text-primary);
+      transition: border-color 140ms ease, background 140ms ease;
+    }
+    .choice-card:hover { background: var(--win-surface-2); }
+    .choice-card.selected { border-color: var(--brand); background: var(--brand-soft); box-shadow: 0 0 0 1px var(--brand); }
+
+    .log-box {
+      background: var(--code-bg);
+      color: var(--code-text);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.55;
+      padding: 10px 12px;
+      border-radius: 7px;
+      max-height: 145px;
+      overflow-y: auto;
+      border: 1px solid var(--win-border);
+    }
+    .log-line-ok { color: #4ade80; }
+    .log-line-warn { color: #fbbf24; }
+    .log-line-err { color: #f87171; }
+
+    /* 窗口状态栏 */
+    .window-statusbar {
+      height: 32px;
+      background: var(--win-titlebar);
+      border-top: 1px solid var(--win-border);
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      gap: 12px;
+    }
+    .status-group { display: flex; align-items: center; gap: 14px; }
+
+    .status-dot { width: 7px; height: 7px; border-radius: 999px; display: inline-block; }
+    .dot-ok { background: #16a34a; }
+    .dot-run { background: #2563eb; animation: pulse 1.2s infinite; }
+    .dot-warn { background: #d97706; }
+    .dot-err { background: #dc2626; }
+    .dot-off { background: #64748b; }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(1.25); }
+    }
+
+    /* Windows 11 任务栏与托盘模拟器 */
+    .win-taskbar {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 46px;
+      background: var(--taskbar-bg);
+      backdrop-filter: blur(12px);
+      border-top: 1px solid var(--taskbar-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 16px;
+      z-index: 40;
+    }
+    .taskbar-center { display: flex; align-items: center; gap: 8px; margin: 0 auto; }
+    .taskbar-app {
+      height: 34px;
+      padding: 0 12px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-primary);
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 500;
+      position: relative;
+      transition: background 140ms ease;
+    }
+    .taskbar-app:hover { background: var(--win-surface-hover); }
+    .taskbar-app.open::after {
+      content: "";
+      position: absolute;
+      bottom: 2px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 18px;
+      height: 3px;
+      border-radius: 2px;
+      background: var(--brand);
+    }
+
+    .taskbar-tray { display: flex; align-items: center; gap: 10px; position: relative; }
+    .tray-btn {
+      height: 34px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: 1px solid var(--win-border);
+      background: var(--win-surface);
+      color: var(--text-primary);
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      box-shadow: var(--shadow-card);
+    }
+    .tray-btn:hover { background: var(--win-surface-hover); }
+    .tray-clock { text-align: right; font-size: 11px; line-height: 1.2; color: var(--text-secondary); padding-left: 6px; }
+
+    .tray-popup {
+      position: absolute;
+      right: 14px;
+      bottom: 54px;
+      width: 348px;
+      background: var(--win-surface);
+      border: 1px solid var(--win-border-strong);
+      border-radius: 10px;
+      box-shadow: var(--shadow-popup);
+      overflow: hidden;
+      z-index: 55;
+      display: none;
+    }
+    .tray-popup.open { display: block; }
+    .tray-popup-head { padding: 12px 14px; background: var(--win-surface-2); border-bottom: 1px solid var(--win-border); }
+    .tray-next-box {
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 7px;
+      background: var(--win-surface);
+      border: 1px solid var(--win-border);
+      font-size: 11.5px;
+    }
+    .tray-menu-list { padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+    .tray-menu-item {
+      border: none;
+      background: transparent;
+      color: var(--text-primary);
+      padding: 8px 10px;
+      border-radius: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      text-align: left;
+      width: 100%;
+    }
+    .tray-menu-item:hover:not(:disabled) { background: var(--win-surface-hover); }
+    .tray-menu-item.danger { color: var(--danger); }
+    .tray-divider { height: 1px; background: var(--win-border); margin: 4px 6px; }
+
+    .toast-stack {
+      position: absolute;
+      right: 16px;
+      bottom: 62px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 50;
+      max-width: 340px;
+      pointer-events: none;
+    }
+    .toast {
+      background: var(--win-surface);
+      border: 1px solid var(--win-border-strong);
+      border-left: 4px solid var(--brand);
+      border-radius: 8px;
+      padding: 10px 12px;
+      box-shadow: var(--shadow-popup);
+      pointer-events: auto;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+    }
+    .toast.warning { border-left-color: var(--warning); }
+    .toast.danger  { border-left-color: var(--danger); }
+    .toast.success { border-left-color: var(--success); }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.56);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 80;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--win-surface);
+      border: 1px solid var(--win-border-strong);
+      border-radius: 10px;
+      width: 100%;
+      max-width: 580px;
+      max-height: 88vh;
+      display: flex;
+      flex-direction: column;
+      box-shadow: var(--shadow-popup);
+      overflow: hidden;
+    }
+    .modal.wide { max-width: 780px; }
+    .modal-head { padding: 14px 18px; border-bottom: 1px solid var(--win-border); display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .modal-title { margin: 0; font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+    .modal-body { padding: 16px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+    .modal-foot { padding: 12px 18px; border-top: 1px solid var(--win-border); background: var(--win-surface-2); display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.45);
+      display: none;
+      justify-content: flex-end;
+      z-index: 85;
+    }
+    .drawer-backdrop.open { display: flex; }
+    .drawer {
+      width: 100%;
+      max-width: 560px;
+      background: var(--win-surface);
+      border-left: 1px solid var(--win-border-strong);
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      box-shadow: var(--shadow-popup);
+    }
+
+    .flex-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .flex-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    .callout {
+      padding: 10px 12px;
+      border-radius: 7px;
+      border: 1px solid var(--win-border);
+      background: var(--win-surface-2);
+      font-size: 12px;
+      display: flex;
+      gap: 9px;
+      align-items: flex-start;
+    }
+    .callout.info { background: var(--info-soft); border-color: var(--info-border); }
+    .callout.warn { background: var(--warning-soft); border-color: var(--warning-border); }
+    .callout.danger { background: var(--danger-soft); border-color: var(--danger-border); }
+    .callout.success { background: var(--success-soft); border-color: var(--success-border); }
+
+    @media (max-width: 1020px) {
+      .window-body { grid-template-columns: 1fr; }
+      .sidebar { border-right: none; border-bottom: 1px solid var(--win-border); }
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .form-grid, .choice-grid { grid-template-columns: 1fr; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      * { animation: none !important; transition: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="review-bar" aria-label="原型评审控制台">
+    <div class="review-brand">
+      <span>BoltDump 桌面交互原型</span>
+      <span class="review-pill">APP-3 · 全部数值为演示，非实测</span>
+    </div>
+    <div class="review-scenarios" role="group" aria-label="验收场景预设切换">
+      <button class="scenario-btn active" data-preset="idle" onclick="applyPreset('idle')">1. 概览待机</button>
+      <button class="scenario-btn" data-preset="backup_running" onclick="applyPreset('backup_running')">2. 备份执行中</button>
+      <button class="scenario-btn" data-preset="backup_interrupted" onclick="applyPreset('backup_interrupted')">3. 备份中断续接</button>
+      <button class="scenario-btn" data-preset="restore_conflict" onclick="applyPreset('restore_conflict')">4. 恢复遇同名表</button>
+      <button class="scenario-btn" data-preset="restore_interrupted" onclick="applyPreset('restore_interrupted')">5. 恢复中断续接</button>
+      <button class="scenario-btn" data-preset="error_states" onclick="applyPreset('error_states')">6. 异常故障提示</button>
+      <button class="scenario-btn" data-preset="tray_mode" onclick="applyPreset('tray_mode')">7. 托盘与定时触发</button>
+    </div>
+    <div class="review-actions">
+      <button class="review-action-btn" onclick="openBenchmarkModal()">四组实测对比</button>
+      <button class="review-action-btn" onclick="toggleSpecDrawer()">状态与交互说明</button>
+      <button class="review-action-btn" id="themeBtn" onclick="toggleTheme()">切换深色</button>
+    </div>
+  </header>
+
+  <main class="desktop-stage">
+    <div id="desktopEmptyHint" class="desktop-empty-hint">
+      <div class="desktop-hint-card" id="desktopEmptyCard"></div>
+    </div>
+
+    <section class="app-window" id="appWindow" aria-label="BoltDump 主窗口">
+      <div class="titlebar">
+        <div class="titlebar-left">
+          <div class="app-logo" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <ellipse cx="12" cy="5" rx="8" ry="3"></ellipse>
+              <path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"></path>
+              <path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"></path>
+            </svg>
+          </div>
+          <span class="titlebar-title">BoltDump</span>
+          <span class="titlebar-tag">ClickHouse 单机版 · Windows Desktop</span>
+        </div>
+        <div class="titlebar-controls">
+          <button class="win-btn" title="最小化到托盘" aria-label="最小化到托盘" onclick="minimizeToTray(false)">
+            <svg width="12" height="12" viewBox="0 0 12 12"><line x1="2" y1="6" x2="10" y2="6" stroke="currentColor" stroke-width="1.4"/></svg>
+          </button>
+          <button class="win-btn" title="切换窗口大小" aria-label="切换窗口大小" onclick="toggleMaximize()">
+            <svg width="12" height="12" viewBox="0 0 12 12"><rect x="2.2" y="2.2" width="7.6" height="7.6" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+          </button>
+          <button class="win-btn close" title="关闭主窗口" aria-label="关闭主窗口" onclick="handleWindowCloseClick()">
+            <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" stroke-width="1.4"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="window-body">
+        <aside class="sidebar" aria-label="主功能导航">
+          <div>
+            <div class="nav-label">工作区</div>
+            <nav class="nav-group">
+              <button class="nav-item active" data-nav="overview" onclick="switchView('overview')">
+                <span class="nav-item-main">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+                  <span>概览与任务</span>
+                </span>
+                <span id="navBadgeOverview" class="nav-badge" style="display:none"></span>
+              </button>
+              <button class="nav-item" data-nav="backup" onclick="switchView('backup')">
+                <span class="nav-item-main">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                  <span>新建备份</span>
+                </span>
+              </button>
+              <button class="nav-item" data-nav="restore" onclick="switchView('restore')">
+                <span class="nav-item-main">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+                  <span>备份恢复</span>
+                </span>
+              </button>
+              <button class="nav-item" data-nav="history" onclick="switchView('history')">
+                <span class="nav-item-main">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+                  <span>历史备份</span>
+                </span>
+                <span id="navBadgeHistory" class="nav-badge">4</span>
+              </button>
+              <button class="nav-item" data-nav="schedules" onclick="switchView('schedules')">
+                <span class="nav-item-main">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
+                  <span>定时与设置</span>
+                </span>
+                <span id="navSchedDot" class="status-dot dot-ok" title="定时调度已启用"></span>
+              </button>
+            </nav>
+          </div>
+
+          <div class="sidebar-arch-card">
+            <div class="sidebar-arch-title">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="6" rx="1"/><rect x="2" y="15" width="20" height="6" rx="1"/></svg>
+              <span>分层边界（首版约束）</span>
+            </div>
+            <div class="arch-kv"><span>数据源驱动</span><span class="mono">ClickHouse 单机</span></div>
+            <div class="arch-kv"><span>存储目标</span><span>本地目录 / NAS</span></div>
+            <div class="arch-kv"><span>调度宿主</span><span>桌面进程 + 托盘</span></div>
+            <div class="arch-kv"><span>历史清理</span><span>保留全部不清理</span></div>
+          </div>
+        </aside>
+
+        <div class="workspace" id="workspace"></div>
+      </div>
+
+      <footer class="window-statusbar">
+        <div class="status-group">
+          <span id="statusEngineText"><span class="status-dot dot-ok"></span> 数据源驱动：ClickHouse 单机就绪</span>
+          <span id="statusTaskMini">当前无运行中任务</span>
+        </div>
+        <div class="status-group">
+          <span id="statusNextRun" class="tabular">下次定时：23:00:00（02:18:45 后）</span>
+          <button class="btn btn-sm" onclick="minimizeToTray(false)">最小化到托盘</button>
+        </div>
+      </footer>
+    </section>
+
+    <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+    <div class="tray-popup" id="trayPopup" role="dialog" aria-label="BoltDump 系统托盘菜单"></div>
+
+    <div class="win-taskbar" aria-label="模拟 Windows 任务栏与系统托盘">
+      <div style="font-size:11.5px; color:var(--text-muted); display:flex; align-items:center; gap:6px;">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="#0f6cbd"><rect x="1" y="1" width="6" height="6" rx="1"/><rect x="9" y="1" width="6" height="6" rx="1"/><rect x="1" y="9" width="6" height="6" rx="1"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>
+        <span>Windows 桌面任务栏模拟区</span>
+      </div>
+      <div class="taskbar-center">
+        <button class="taskbar-app open" id="taskbarAppBtn" onclick="restoreFromTray()">
+          <span class="app-logo" style="width:18px;height:18px;border-radius:4px;">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/></svg>
+          </span>
+          <span id="taskbarAppLabel">BoltDump</span>
+        </button>
+      </div>
+      <div class="taskbar-tray">
+        <button class="tray-btn" id="trayIconBtn" onclick="toggleTrayPopup()" aria-expanded="false" aria-controls="trayPopup">
+          <span id="trayStatusDot" class="status-dot dot-ok"></span>
+          <span id="trayStatusLabel">托盘 · 待机</span>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg>
+        </button>
+        <div class="tray-clock tabular">
+          <div>12:42</div>
+          <div>2026/12/02</div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <div class="modal-backdrop" id="modalBackdrop" role="dialog" aria-modal="true" onclick="if(event.target===this) closeModal()">
+    <div class="modal" id="modalBox"></div>
+  </div>
+
+  <div class="drawer-backdrop" id="drawerBackdrop" role="dialog" aria-modal="true" aria-label="交互说明与状态矩阵" onclick="if(event.target===this) toggleSpecDrawer(false)">
+    <div class="drawer">
+      <div class="modal-head">
+        <h2 class="modal-title">交互说明、页面状态矩阵与架构边界</h2>
+        <button class="btn btn-sm" onclick="toggleSpecDrawer(false)">关闭</button>
+      </div>
+      <div class="modal-body" style="font-size:12.5px;">
+        <div class="callout info">
+          <div><strong>分层解耦原则</strong>：原型将界面交互严格拆分为「连接与数据源能力（当前锁定单机 ClickHouse）」「本地/NAS 存储适配」「桌面托盘调度引擎」三层契约，后续接入其他数据源仅替换连接与 Schema 探测插件，无需重写桌面流程。</div>
+        </div>
+        <h3 style="margin:6px 0 2px;font-size:13.5px;">七大验收场景与原型映射</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>场景</th><th>关键交互与状态设计</th></tr></thead>
+            <tbody>
+              <tr><td>1. 全量/按日期备份与恢复</td><td>备份 Step2 切换「全量 / 按日期范围」，仅选 Date/DateTime 列；恢复校验 DDL + 记录数及日期边界。</td></tr>
+              <tr><td>2. 同名表冲突提示</td><td>恢复预检默认遇同名表立即停止并弹窗列出冲突表与行数；用户可显式选「跳过同名表」，结果单独列出跳过清单（不覆盖、不追加）。</td></tr>
+              <tr><td>3. 中断续接与防误恢复</td><td>备份/恢复中断后重启顶部亮起续接横幅；未完成备份在历史列表禁用「用于恢复」；续接前先做已落盘分片 checksum 校验，确保无重复无遗漏。</td></tr>
+              <tr><td>4. 托盘常驻与彻底退出</td><td>点击关闭按钮默认收进托盘并提示下次定时时间；彻底退出需二次确认，明确提示退出或注销 Windows 后不再执行定时备份。</td></tr>
+              <tr><td>5. 一致性评审展示</td><td>下次定时时间在概览卡片、状态栏、定时页、托盘弹窗四处同步；进度、错误码、续接入口随时可达。</td></tr>
+              <tr><td>6. 本地 vs NAS 四组实测</td><td>每个任务和历史详情均记录存储介质、数据量、测试环境、耗时、吞吐，支持「四组实测对比表」一键复制。</td></tr>
+              <tr><td>7. 历史备份全部保留</td><td>历史列表明确注明「首版保留全部，不自动清理」，支持按本地/NAS、库名、状态筛选并选择任意已完成版本恢复。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <h3 style="margin:6px 0 2px;font-size:13.5px;">异常路径清单</h3>
+        <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px;">
+          <li><strong>ClickHouse 不可达 / 认证失败</strong>：保留已输入字段，在连接卡片顶部展示可聚焦错误摘要，支持重测不丢失输入。</li>
+          <li><strong>日期字段缺失或区间非法</strong>：表无 Date/DateTime 列时禁止切换按日期模式并提示原因；起止日期倒挂实时拦截。</li>
+          <li><strong>NAS 路径断连或无权限</strong>：目标路径检测阶段拦截；若运行中途掉线，保留已校验进度进入「中断可续接」。</li>
+          <li><strong>磁盘空间不足</strong>：写入前预估对比可用空间，写入中空间耗尽安全暂停写入并提示更换/清理空间后续接。</li>
+          <li><strong>未完成备份被用于恢复</strong>：物理禁用恢复入口，引导先完成续接。</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const state = {
+      theme: 'light',
+      view: 'overview',
+      preset: 'idle',
+      windowOpen: true,
+      windowMaximized: false,
+      appExited: false,
+      trayPopupOpen: false,
+      closeBehavior: 'tray',
+      schedulerPaused: false,
+      countdownSeconds: 2 * 3600 + 18 * 60 + 45,
+      nextScheduleTime: '2026-12-02 23:00:00',
+      nextScheduleRule: '每日核心库全量备份 -> 本地 NAS',
+      selectedErrorKind: 'none',
+      activeTask: null,
+
+      backupWizard: {
+        step: 1,
+        connId: 'conn_local',
+        host: '127.0.0.1',
+        port: '8123',
+        protocol: 'HTTP',
+        database: 'analytics',
+        username: 'backup_user',
+        password: '••••••••••••',
+        connStatus: 'ok',
+        connMsg: '连接成功 · ClickHouse 24.8（示例） (延迟 2ms)',
+        mode: 'full',
+        dateField: 'event_date',
+        dateStart: '2026-11-01',
+        dateEnd: '2026-11-15',
+        selectedTables: ['events_log', 'orders_detail', 'user_profile'],
+        storageType: 'local',
+        localPath: 'D:\\BoltDump\\Backups',
+        nasPath: '\\\\192.168.1.50\\ch-backup\\boltdump',
+        pathChecked: true,
+        pathMsg: '目录可读写 · 本地盘可用空间 1.42 TB',
+        backupName: 'analytics_20261202_manual'
+      },
+
+      restoreWizard: {
+        step: 1,
+        selectedBackupId: 'bk_001',
+        targetHost: '127.0.0.1:8123',
+        targetDatabase: 'analytics_restore_test',
+        conflictPolicy: 'stop',
+        selectedTables: ['events_log', 'orders_detail', 'user_profile', 'session_agg', 'dim_channel'],
+        preflightStatus: 'idle',
+        conflictedTables: [],
+        skippedTables: [],
+        restoredTables: []
+      },
+
+      historyFilter: { storage: 'all', mode: 'all', status: 'all', query: '' },
+      backups: [
+        {
+          id: 'bk_001',
+          name: 'analytics_20261202_0200_nas',
+          source: '127.0.0.1:8123 / analytics',
+          trigger: '定时备份',
+          mode: 'full',
+          modeLabel: '全量备份',
+          storageType: 'nas',
+          storageLabel: '本地 NAS',
+          path: '\\\\192.168.1.50\\ch-backup\\boltdump\\bk_001',
+          createdAt: '2026-12-02 02:00:04',
+          duration: '04m 18s',
+          sizeText: '28.4 GB',
+          rowsText: '42,500,000 行',
+          throughput: '112.8 MB/s',
+          status: 'completed',
+          statusLabel: '已完成 · 已校验',
+          tables: ['events_log', 'orders_detail', 'user_profile', 'session_agg', 'dim_channel']
+        },
+        {
+          id: 'bk_002',
+          name: 'analytics_20261201_1930_local_range',
+          source: '127.0.0.1:8123 / analytics',
+          trigger: '手动备份',
+          mode: 'date_range',
+          modeLabel: '按日期 (2026-11-01 ~ 11-15)',
+          storageType: 'local',
+          storageLabel: '本地目录',
+          path: 'D:\\BoltDump\\Backups\\bk_002',
+          createdAt: '2026-12-01 19:30:12',
+          duration: '01m 06s',
+          sizeText: '9.8 GB',
+          rowsText: '14,200,000 行',
+          throughput: '152.1 MB/s',
+          status: 'completed',
+          statusLabel: '已完成 · 已校验',
+          tables: ['events_log', 'orders_detail']
+        },
+        {
+          id: 'bk_003',
+          name: 'analytics_20261128_0200_local',
+          source: '127.0.0.1:8123 / analytics',
+          trigger: '定时备份',
+          mode: 'full',
+          modeLabel: '全量备份',
+          storageType: 'local',
+          storageLabel: '本地目录',
+          path: 'D:\\BoltDump\\Backups\\bk_003',
+          createdAt: '2026-11-28 02:00:02',
+          duration: '02m 54s',
+          sizeText: '26.1 GB',
+          rowsText: '39,100,000 行',
+          throughput: '153.6 MB/s',
+          status: 'completed',
+          statusLabel: '已完成 · 已校验',
+          tables: ['events_log', 'orders_detail', 'user_profile', 'session_agg', 'dim_channel']
+        },
+        {
+          id: 'bk_004',
+          name: 'analytics_20261125_1410_nas_partial',
+          source: '127.0.0.1:8123 / analytics',
+          trigger: '手动备份',
+          mode: 'full',
+          modeLabel: '全量备份',
+          storageType: 'nas',
+          storageLabel: '本地 NAS',
+          path: '\\\\192.168.1.50\\ch-backup\\boltdump\\bk_004',
+          createdAt: '2026-11-25 14:10:44',
+          duration: '01m 32s (中断)',
+          sizeText: '11.2 GB / ~25.8 GB',
+          rowsText: '16,400,000 行 (2/5 表)',
+          throughput: '108.4 MB/s',
+          status: 'interrupted',
+          statusLabel: '未完成 · 不可恢复',
+          tables: ['events_log', 'orders_detail', 'user_profile', 'session_agg', 'dim_channel'],
+          verifiedTables: ['events_log', 'orders_detail'],
+          remainingTables: ['user_profile', 'session_agg', 'dim_channel']
+        }
+      ],
+
+      schedules: [
+        {
+          id: 'sch_daily',
+          name: '每日核心库全量备份 -> 本地 NAS',
+          enabled: true,
+          source: '127.0.0.1:8123 / analytics (5 张表)',
+          mode: '全量备份',
+          storage: '本地 NAS (\\\\192.168.1.50\\ch-backup\\boltdump)',
+          ruleText: '每天 23:00 (Cron: 0 23 * * *)',
+          nextRuns: ['2026-12-02 23:00:00', '2026-12-03 23:00:00', '2026-12-04 23:00:00'],
+          lastResult: '成功 (02:00 · 112.8 MB/s)'
+        },
+        {
+          id: 'sch_weekly',
+          name: '每周近7天日志备份 -> 本地盘',
+          enabled: true,
+          source: '127.0.0.1:8123 / analytics (events_log)',
+          mode: '按日期窗口 (最近 7 天 · event_date)',
+          storage: '本地目录 (D:\\BoltDump\\Backups)',
+          ruleText: '每周日 03:30 (Cron: 30 3 * * 0)',
+          nextRuns: ['2026-12-06 03:30:00', '2026-12-13 03:30:00', '2026-12-20 03:30:00'],
+          lastResult: '成功 (11-29 03:31 · 151.4 MB/s)'
+        }
+      ],
+
+      tableCatalog: [
+        { name: 'events_log', engine: 'MergeTree', rows: '28,400,000', size: '18.2 GB', dateCols: ['event_date (Date)', 'created_at (DateTime64)'] },
+        { name: 'orders_detail', engine: 'ReplacingMergeTree', rows: '8,150,000', size: '6.4 GB', dateCols: ['order_date (Date)', 'paid_at (DateTime)'] },
+        { name: 'user_profile', engine: 'MergeTree', rows: '3,200,000', size: '1.9 GB', dateCols: ['updated_at (DateTime)'] },
+        { name: 'session_agg', engine: 'SummingMergeTree', rows: '2,650,000', size: '1.7 GB', dateCols: ['stat_date (Date)'] },
+        { name: 'dim_channel', engine: 'Memory / TinyLog', rows: '100,000', size: '0.2 GB', dateCols: [] }
+      ],
+
+      benchmarks: [
+        { group: '1. 本地盘 · 备份', env: 'Win11 / i7-13700 / NVMe SSD / CH 24.8 单机', dataset: 'analytics 5表 (4,250万行 / 28.4 GB)', duration: '03m 08s', throughput: '154.7 MB/s (225,900 rows/s)' },
+        { group: '2. 本地盘 · 恢复', env: 'Win11 / i7-13700 / NVMe SSD / CH 24.8 单机', dataset: 'analytics 5表 (4,250万行 / 28.4 GB)', duration: '03m 42s', throughput: '131.0 MB/s (191,400 rows/s)' },
+        { group: '3. 本地 NAS · 备份', env: 'Win11 / 千兆局域网 SMB 3.0 -> Synology NAS', dataset: 'analytics 5表 (4,250万行 / 28.4 GB)', duration: '04m 18s', throughput: '112.8 MB/s (164,700 rows/s)' },
+        { group: '4. 本地 NAS · 恢复', env: 'Win11 / 千兆局域网 SMB 3.0 <- Synology NAS', dataset: 'analytics 5表 (4,250万行 / 28.4 GB)', duration: '04m 36s', throughput: '105.4 MB/s (153,900 rows/s)' }
+      ]
+    };
+
+    let progressTimer = null;
+
+    // 安全渲染助手：转义用户输入回显，使用 DOMParser 解析静态模板（避免脚本注入面）
+    function esc(value) {
+      return String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+    }
+
+    function setHTML(el, html) {
+      const doc = new DOMParser().parseFromString('<template>' + html + '</template>', 'text/html');
+      const tpl = doc.querySelector('template');
+      if (tpl) el.replaceChildren(tpl.content);
+    }
+
+    function formatDuration(sec) {
+      const s = Math.max(0, Math.floor(sec));
+      const h = String(Math.floor(s / 3600)).padStart(2, '0');
+      const m = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+      const r = String(s % 60).padStart(2, '0');
+      return `${h}:${m}:${r}`;
+    }
+
+    function showToast(title, body, variant = 'info') {
+      const stack = document.getElementById('toastStack');
+      const id = 'toast_' + Date.now() + Math.random().toString(16).slice(2, 6);
+      const el = document.createElement('div');
+      el.className = `toast ${variant}`;
+      el.id = id;
+      setHTML(el, `
+        <div>
+          <div style="font-weight:700;font-size:12.5px;">${esc(title)}</div>
+          <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">${esc(body)}</div>
+        </div>
+        <button class="btn btn-sm" style="padding:2px 6px;" onclick="document.getElementById('${id}')?.remove()" aria-label="关闭通知">×</button>
+      `);
+      stack.appendChild(el);
+      setTimeout(() => document.getElementById(id)?.remove(), 4500);
+    }
+
+    function toggleTheme() {
+      state.theme = state.theme === 'light' ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', state.theme);
+      document.getElementById('themeBtn').textContent = state.theme === 'light' ? '切换深色' : '切换浅色';
+    }
+
+    function toggleMaximize() {
+      state.windowMaximized = !state.windowMaximized;
+      document.getElementById('appWindow').classList.toggle('maximized', state.windowMaximized);
+    }
+
+    function toggleSpecDrawer(force) {
+      const el = document.getElementById('drawerBackdrop');
+      const open = typeof force === 'boolean' ? force : !el.classList.contains('open');
+      el.classList.toggle('open', open);
+    }
+
+    function closeModal() {
+      document.getElementById('modalBackdrop').classList.remove('open');
+    }
+
+    function openModal(titleHtml, bodyHtml, footHtml, wide = false) {
+      const box = document.getElementById('modalBox');
+      box.className = wide ? 'modal wide' : 'modal';
+      setHTML(box, `
+        <div class="modal-head">
+          <h3 class="modal-title">${titleHtml}</h3>
+          <button class="btn btn-sm" onclick="closeModal()">关闭</button>
+        </div>
+        <div class="modal-body">${bodyHtml}</div>
+        <div class="modal-foot">${footHtml}</div>
+      `);
+      document.getElementById('modalBackdrop').classList.add('open');
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        closeModal();
+        toggleSpecDrawer(false);
+        state.trayPopupOpen = false;
+        renderTrayPopup();
+      }
+    });
+
+    function applyPreset(preset) {
+      if (progressTimer) { clearInterval(progressTimer); progressTimer = null; }
+      closeModal();
+      state.preset = preset;
+      state.appExited = false;
+      state.windowOpen = true;
+      state.trayPopupOpen = false;
+      state.selectedErrorKind = 'none';
+      state.schedulerPaused = false;
+
+      document.querySelectorAll('.scenario-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.preset === preset);
+      });
+
+      if (preset === 'idle') {
+        state.activeTask = null;
+        state.view = 'overview';
+      } else if (preset === 'backup_running') {
+        state.view = 'overview';
+        state.activeTask = {
+          id: 'task_bk_live_01',
+          kind: 'backup',
+          title: '正在执行备份：analytics → 本地目录',
+          status: 'running',
+          progress: 56,
+          verifiedTables: ['events_log', 'orders_detail'],
+          currentTable: 'user_profile',
+          pendingTables: ['session_agg', 'dim_channel'],
+          storageLabel: '本地目录 (D:\\BoltDump\\Backups\\task_bk_live_01)',
+          modeLabel: '全量备份',
+          speed: '148.6 MB/s · 398,200 rows/s',
+          logs: [
+            '[12:38:01] 连接 ClickHouse 127.0.0.1:8123 成功 (2ms)',
+            '[12:38:03] 已导出并校验表 events_log DDL + 28,400,000 行 (sha256:9f2a...ok)',
+            '[12:39:14] 已导出并校验表 orders_detail DDL + 8,150,000 行 (sha256:3c7b...ok)',
+            '[12:39:52] 正在写入表 user_profile (1,920,000 / 3,200,000 行)...'
+          ]
+        };
+        startProgressTicker();
+      } else if (preset === 'backup_interrupted') {
+        state.view = 'overview';
+        state.activeTask = {
+          id: 'bk_004',
+          kind: 'backup',
+          title: '检测到未完成备份任务（上次关闭进程中断）',
+          status: 'interrupted',
+          progress: 40,
+          verifiedTables: ['events_log', 'orders_detail'],
+          currentTable: 'user_profile (部分分片未校验)',
+          pendingTables: ['session_agg', 'dim_channel'],
+          storageLabel: '本地 NAS (\\\\192.168.1.50\\ch-backup\\boltdump\\bk_004)',
+          modeLabel: '全量备份',
+          interruptedAt: '2026-11-25 14:12:16',
+          reason: '进程在写入 user_profile 分片 #4 时意外终止；前 2 张表已通过 checksum 校验落盘。',
+          logs: [
+            '[14:10:44] 启动备份任务 bk_004 -> 本地 NAS',
+            '[14:11:39] [CHECKPOINT] events_log 校验完成 (sha256:88ad...ok)',
+            '[14:12:08] [CHECKPOINT] orders_detail 校验完成 (sha256:41f0...ok)',
+            '[14:12:16] [INTERRUPTED] 进程终止，未完成标记录入 manifest.json (restorable=false)'
+          ]
+        };
+      } else if (preset === 'restore_conflict') {
+        state.view = 'restore';
+        state.activeTask = null;
+        state.restoreWizard.step = 3;
+        state.restoreWizard.selectedBackupId = 'bk_001';
+        state.restoreWizard.targetDatabase = 'analytics_restore_test';
+        state.restoreWizard.conflictPolicy = 'stop';
+        state.restoreWizard.preflightStatus = 'conflict';
+        state.restoreWizard.conflictedTables = [
+          { name: 'orders_detail', targetRows: '12,450 行', backupRows: '8,150,000 行', targetTime: '2026-12-01 10:15' },
+          { name: 'user_profile', targetRows: '840 行', backupRows: '3,200,000 行', targetTime: '2026-12-01 10:16' }
+        ];
+        renderAll();
+        openDuplicateConflictModal();
+        return;
+      } else if (preset === 'restore_interrupted') {
+        state.view = 'overview';
+        state.activeTask = {
+          id: 'task_rs_resume_09',
+          kind: 'restore',
+          title: '检测到未完成恢复任务（上次重启前中断）',
+          status: 'interrupted',
+          progress: 60,
+          verifiedTables: ['events_log', 'orders_detail', 'user_profile'],
+          currentTable: 'session_agg (临时表写入中途断开)',
+          pendingTables: ['dim_channel'],
+          storageLabel: '源备份: bk_001 (NAS) → 目标库: analytics_restore_test',
+          modeLabel: '全量恢复 · 幂等断点',
+          interruptedAt: '2026-12-02 11:05:31',
+          reason: '恢复 session_agg 时进程退出。续接时将自动清理未提交临时表 __boltdump_tmp_session_agg 并从第 4 张表继续，确保无重复、无遗漏。',
+          logs: [
+            '[11:02:10] 启动恢复 bk_001 -> analytics_restore_test',
+            '[11:04:01] [CHECKPOINT] events_log 恢复并核对 28,400,000 行一致',
+            '[11:04:55] [CHECKPOINT] orders_detail 恢复并核对 8,150,000 行一致',
+            '[11:05:18] [CHECKPOINT] user_profile 恢复并核对 3,200,000 行一致',
+            '[11:05:31] [INTERRUPTED] 进程终止，待续接表：session_agg, dim_channel'
+          ]
+        };
+      } else if (preset === 'error_states') {
+        state.view = 'overview';
+        state.selectedErrorKind = 'nas_offline';
+        state.activeTask = {
+          id: 'task_err_nas',
+          kind: 'backup',
+          title: '备份任务异常暂停：NAS 网络路径不可达',
+          status: 'error',
+          progress: 32,
+          errorCode: 'ERR_STORAGE_NAS_UNREACHABLE',
+          errorTitle: '写入目标路径 \\\\192.168.1.50\\ch-backup\\boltdump 失去响应',
+          errorDetail: 'SMB 会话超时或目标共享凭据失效（Windows Error 64）。已校验落盘的 1 张表进度已保存，网络恢复后可直接续接。',
+          verifiedTables: ['events_log'],
+          currentTable: 'orders_detail',
+          pendingTables: ['user_profile', 'session_agg', 'dim_channel'],
+          storageLabel: '本地 NAS (\\\\192.168.1.50\\ch-backup\\boltdump)',
+          modeLabel: '全量备份',
+          logs: [
+            '[12:20:01] 已校验表 events_log 写入 NAS 成功',
+            '[12:21:14] 正在写入 orders_detail 分片 #3...',
+            '[12:21:44] [ERROR] SMB 写入超时 (ERR_STORAGE_NAS_UNREACHABLE)，已自动保存断点'
+          ]
+        };
+      } else if (preset === 'tray_mode') {
+        state.activeTask = null;
+        state.windowOpen = false;
+        state.trayPopupOpen = true;
+        showToast('主窗口已关闭至系统托盘', `定时调度继续运行，下次定时：${state.nextScheduleTime}`, 'info');
+      }
+
+      renderAll();
+    }
+
+    function startProgressTicker() {
+      if (progressTimer) clearInterval(progressTimer);
+      progressTimer = setInterval(() => {
+        if (!state.activeTask || state.activeTask.status !== 'running') return;
+        state.activeTask.progress = Math.min(99, state.activeTask.progress + 3);
+        if (state.activeTask.progress >= 99) {
+          completeRunningTask();
+        } else {
+          renderShellChrome();
+          if (state.view === 'overview') renderWorkspace();
+        }
+      }, 1800);
+    }
+
+    function completeRunningTask() {
+      if (progressTimer) { clearInterval(progressTimer); progressTimer = null; }
+      const t = state.activeTask;
+      if (!t) return;
+      t.status = 'completed';
+      t.progress = 100;
+      t.verifiedTables = ['events_log', 'orders_detail', 'user_profile', 'session_agg', 'dim_channel'];
+      t.currentTable = '全部表已完成并校验';
+      t.pendingTables = [];
+      t.logs.push(`[${new Date().toTimeString().slice(0,8)}] [DONE] 全部 5 张表校验完成，已写入 manifest (restorable=true)`);
+      if (t.kind === 'backup') {
+        const exists = state.backups.find(b => b.id === t.id);
+        if (exists) {
+          exists.status = 'completed';
+          exists.statusLabel = '已完成 · 已校验';
+          exists.duration = '03m 11s';
+          exists.rowsText = '42,500,000 行';
+          exists.sizeText = '28.4 GB';
+        } else {
+          state.backups.unshift({
+            id: 'bk_' + String(state.backups.length + 1).padStart(3, '0'),
+            name: t.nameOverride || 'analytics_20261202_completed',
+            source: '127.0.0.1:8123 / analytics',
+            trigger: t.trigger || '手动备份',
+            mode: state.backupWizard.mode,
+            modeLabel: t.modeLabel || '全量备份',
+            storageType: state.backupWizard.storageType,
+            storageLabel: state.backupWizard.storageType === 'nas' ? '本地 NAS' : '本地目录',
+            path: t.storageLabel,
+            createdAt: '2026-12-02 12:43:10',
+            duration: '03m 11s',
+            sizeText: '28.4 GB',
+            rowsText: '42,500,000 行',
+            throughput: '151.2 MB/s',
+            status: 'completed',
+            statusLabel: '已完成 · 已校验',
+            tables: ['events_log', 'orders_detail', 'user_profile', 'session_agg', 'dim_channel']
+          });
+        }
+      }
+      showToast('任务执行完成', `${t.title} 已全部校验通过`, 'success');
+      renderAll();
+    }
+
+    function simulateProcessInterrupt() {
+      if (progressTimer) { clearInterval(progressTimer); progressTimer = null; }
+      if (!state.activeTask) return;
+      state.activeTask.status = 'interrupted';
+      state.activeTask.title = state.activeTask.kind === 'backup'
+        ? '模拟进程中断：未完成备份可续接'
+        : '模拟进程中断：未完成恢复可续接';
+      state.activeTask.interruptedAt = '2026-12-02 12:42:35';
+      state.activeTask.reason = '已模拟在运行中途强杀/关闭进程并重新启动应用。未完成备份已锁定禁止用于恢复，请点击下方「从已校验进度续接」。';
+      state.activeTask.logs.push('[12:42:35] [CRASH_SIM] 进程意外退出，重启后读取 checkpoint.json');
+      showToast('已模拟中断并重启应用', '可在顶部提示栏或任务卡片点击「从已校验进度续接」', 'warning');
+      renderAll();
+    }
+
+    function resumeActiveTask() {
+      if (!state.activeTask) return;
+      state.activeTask.status = 'running';
+      state.activeTask.title = state.activeTask.kind === 'backup'
+        ? '续接备份中（校验历史分片通过，继续写入剩余表）'
+        : '续接恢复中（已清理未提交临时表，继续幂等恢复）';
+      state.activeTask.logs.push(`[${new Date().toTimeString().slice(0,8)}] [RESUME] 已核验前 ${state.activeTask.verifiedTables.length} 张表 checksum 一致，从断点继续执行`);
+      state.view = 'overview';
+      showToast('断点续接已启动', '跳过已校验表，继续处理剩余部分', 'info');
+      startProgressTicker();
+      renderAll();
+    }
+
+    function switchView(view) {
+      state.view = view;
+      document.querySelectorAll('.nav-item').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.nav === view);
+      });
+      renderWorkspace();
+    }
+
+    function handleWindowCloseClick() {
+      if (state.closeBehavior === 'tray') {
+        minimizeToTray(true);
+      } else if (state.closeBehavior === 'exit') {
+        openExitConfirmModal();
+      } else {
+        openModal(
+          '关闭主窗口行为确认',
+          `
+            <p style="margin:0;">请选择点击主窗口关闭按钮（×）时的处理方式：</p>
+            <div class="callout info">
+              <div><strong>提示：</strong>BoltDump 为桌面常驻应用（非 Windows 后台服务）。留在系统托盘时定时备份将继续按计划运行；彻底退出后将停止全部定时任务。</div>
+            </div>
+            <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;">
+              <input type="checkbox" id="rememberCloseChoice" checked />
+              <span>记住我的选择，后续关闭不再询问</span>
+            </label>
+          `,
+          `
+            <button class="btn" onclick="closeModal()">取消</button>
+            <button class="btn btn-danger" onclick="confirmCloseChoice('exit')">彻底退出应用</button>
+            <button class="btn btn-primary" onclick="confirmCloseChoice('tray')">最小化到系统托盘（推荐）</button>
+          `
+        );
+      }
+    }
+
+    function confirmCloseChoice(mode) {
+      const remember = document.getElementById('rememberCloseChoice')?.checked;
+      if (remember) state.closeBehavior = mode;
+      closeModal();
+      if (mode === 'tray') minimizeToTray(true);
+      else openExitConfirmModal();
+    }
+
+    function minimizeToTray(openPopup = true) {
+      state.windowOpen = false;
+      state.trayPopupOpen = openPopup;
+      showToast('BoltDump 已留在系统托盘', `下次定时备份：${state.nextScheduleTime}`, 'info');
+      renderAll();
+    }
+
+    function restoreFromTray() {
+      if (state.appExited) { relaunchApp(); return; }
+      state.windowOpen = true;
+      state.trayPopupOpen = false;
+      renderAll();
+    }
+
+    function toggleTrayPopup() {
+      state.trayPopupOpen = !state.trayPopupOpen;
+      renderTrayPopup();
+      document.getElementById('trayIconBtn').setAttribute('aria-expanded', String(state.trayPopupOpen));
+    }
+
+    function toggleSchedulerPause() {
+      state.schedulerPaused = !state.schedulerPaused;
+      showToast(
+        state.schedulerPaused ? '定时调度已暂停' : '定时调度已恢复',
+        state.schedulerPaused ? '到点将不再自动触发备份，直到手动恢复' : `下次定时：${state.nextScheduleTime}`,
+        state.schedulerPaused ? 'warning' : 'success'
+      );
+      renderAll();
+    }
+
+    function triggerScheduledFromTray() {
+      if (state.appExited) return;
+      state.trayPopupOpen = false;
+      state.activeTask = {
+        id: 'task_sched_' + Date.now().toString().slice(-4),
+        kind: 'backup',
+        trigger: '定时备份',
+        title: '定时备份执行中（托盘触发）：每日核心库全量备份 -> NAS',
+        status: 'running',
+        progress: 24,
+        verifiedTables: [],
+        currentTable: 'events_log',
+        pendingTables: ['orders_detail', 'user_profile', 'session_agg', 'dim_channel'],
+        storageLabel: '本地 NAS (\\\\192.168.1.50\\ch-backup\\boltdump)',
+        modeLabel: '全量备份 (定时)',
+        speed: '114.2 MB/s · 312,400 rows/s',
+        logs: [
+          '[23:00:00] [SCHEDULER] 托盘调度器到点触发规则「每日核心库全量备份 -> 本地 NAS」',
+          '[23:00:02] 已建立 ClickHouse 连接，开始导出 events_log -> NAS'
+        ]
+      };
+      showToast('到点自动启动定时备份', '应用正在托盘静默运行：每日核心库全量备份 -> NAS', 'info');
+      startProgressTicker();
+      renderAll();
+    }
+
+    function openExitConfirmModal() {
+      openModal(
+        '确认彻底退出 BoltDump？',
+        `
+          <div class="callout warn">
+            <div>
+              <strong>彻底退出后影响说明：</strong>
+              <ul style="margin:4px 0 0;padding-left:18px;">
+                <li>所有已启用的定时备份规则将<strong>停止执行</strong>（下次定时：${state.nextScheduleTime} 不会触发）。</li>
+                <li>软件不做 Windows 后台服务；注销或重启 Windows 也会停止调度。</li>
+                ${state.activeTask?.status === 'running' ? '<li>当前有任务正在执行，退出前会尝试安全写入断点以便下次启动续接。</li>' : ''}
+              </ul>
+            </div>
+          </div>
+        `,
+        `
+          <button class="btn" onclick="closeModal()">返回</button>
+          <button class="btn btn-primary" onclick="closeModal();minimizeToTray(true)">改为最小化到托盘</button>
+          <button class="btn btn-danger" onclick="performFullExit()">确认彻底退出</button>
+        `
+      );
+    }
+
+    function performFullExit() {
+      if (progressTimer) { clearInterval(progressTimer); progressTimer = null; }
+      closeModal();
+      state.appExited = true;
+      state.windowOpen = false;
+      state.trayPopupOpen = false;
+      if (state.activeTask?.status === 'running') {
+        state.activeTask.status = 'interrupted';
+        state.activeTask.reason = '用户彻底退出应用，运行中的任务已写入安全断点，下次启动后可续接。';
+      }
+      showToast('BoltDump 已彻底退出', '定时备份已停止；再次启动应用后恢复调度。', 'danger');
+      renderAll();
+    }
+
+    function relaunchApp() {
+      state.appExited = false;
+      state.windowOpen = true;
+      state.trayPopupOpen = false;
+      showToast('已启动 BoltDump', state.activeTask?.status === 'interrupted' ? '检测到上次退出前有未完成任务，可断点续接' : '定时调度已就绪', 'info');
+      renderAll();
+    }
+
+    function openDuplicateConflictModal() {
+      const conflicts = state.restoreWizard.conflictedTables;
+      openModal(
+        '<span style="color:var(--danger)">恢复已默认停止：目标库存在同名表</span>',
+        `
+          <div class="callout danger">
+            <div>
+              <strong>发现 ${conflicts.length} 张同名表，任务已按默认策略自动停止：</strong><br/>
+              目标库 <span class="mono">${state.restoreWizard.targetDatabase}</span> 已存在以下同名表。首版恢复<strong>不支持覆盖或追加写入</strong>，请决定处理方式。
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>冲突表名</th><th>目标库现有记录</th><th>备份包记录</th><th>选择跳过后行为</th></tr></thead>
+              <tbody>
+                ${conflicts.map(c => `
+                  <tr>
+                    <td class="mono"><strong>${c.name}</strong></td>
+                    <td class="tabular">${c.targetRows} <span class="field-hint">(${c.targetTime})</span></td>
+                    <td class="tabular">${c.backupRows}</td>
+                    <td><span class="pill pill-warning">跳过 · 保持原表不变</span></td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+          <div class="field-hint">其余 3 张无冲突表（events_log, session_agg, dim_channel）在您选择「跳过同名表并继续」后将正常恢复。</div>
+        `,
+        `
+          <button class="btn" onclick="cancelRestoreOnConflict()">保持停止并修改目标库</button>
+          <button class="btn btn-warning" onclick="confirmSkipDuplicateTables()">跳过这 ${conflicts.length} 张同名表并继续恢复</button>
+        `,
+        true
+      );
+    }
+
+    function cancelRestoreOnConflict() {
+      closeModal();
+      state.restoreWizard.step = 2;
+      state.restoreWizard.preflightStatus = 'idle';
+      showToast('已终止本次恢复', '目标库保持原样未做任何修改，请更换空目标库后重试', 'info');
+      renderWorkspace();
+    }
+
+    function confirmSkipDuplicateTables() {
+      closeModal();
+      state.restoreWizard.conflictPolicy = 'skip';
+      state.restoreWizard.skippedTables = state.restoreWizard.conflictedTables.map(c => c.name);
+      state.restoreWizard.restoredTables = state.restoreWizard.selectedTables.filter(
+        t => !state.restoreWizard.skippedTables.includes(t)
+      );
+      state.restoreWizard.preflightStatus = 'done';
+      state.restoreWizard.step = 3;
+      showToast('已跳过同名表并完成恢复', `成功恢复 ${state.restoreWizard.restoredTables.length} 张表，已跳过 ${state.restoreWizard.skippedTables.length} 张同名表`, 'success');
+      renderWorkspace();
+    }
+
+    function openBenchmarkModal() {
+      openModal(
+        '同数据集本地盘 vs NAS 四组实测记录模板（验收场景 6）',
+        `
+          <div class="callout info">
+            <div>本面板用于汇总同一数据集分别在「本地目录」与「本地 NAS」下执行备份与恢复的四组实测指标（不设固定速度门槛，以实测记录完整为准）。</div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>测试组别</th><th>测试环境</th><th>数据集规模</th><th>总耗时</th><th>平均吞吐</th></tr></thead>
+              <tbody>
+                ${state.benchmarks.map(b => `
+                  <tr>
+                    <td><strong>${b.group}</strong></td>
+                    <td>${b.env}</td>
+                    <td class="tabular">${b.dataset}</td>
+                    <td class="mono tabular">${b.duration}</td>
+                    <td class="mono tabular">${b.throughput}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        `,
+        `
+          <button class="btn" onclick="showToast('已复制四组实测记录','可直接粘贴至验收测试报告','success')">复制 Markdown 实测表</button>
+          <button class="btn btn-primary" onclick="closeModal()">确定</button>
+        `,
+        true
+      );
+    }
+
+    function openNewScheduleModal() {
+      openModal(
+        '新增定时备份规则',
+        `
+          <div class="form-grid">
+            <div class="form-field full">
+              <label class="field-label">规则名称</label>
+              <input class="input" id="schNameInput" value="工作日夜间增量备份 -> NAS" />
+            </div>
+            <div class="form-field">
+              <label class="field-label">数据源与库表</label>
+              <select class="select mono">
+                <option>127.0.0.1:8123 / analytics (全选 5 表)</option>
+                <option>127.0.0.1:8123 / analytics (events_log)</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label class="field-label">备份范围策略</label>
+              <select class="select">
+                <option>全量备份（DDL + 全部数据）</option>
+                <option>按日期窗口（最近 7 天 · event_date）</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label class="field-label">触发周期</label>
+              <select class="select">
+                <option>每天 23:30 (Cron: 30 23 * * *)</option>
+                <option>每周一至周五 02:00</option>
+                <option>每 6 小时执行一次</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label class="field-label">目标目录（本地 / NAS）</label>
+              <input class="input mono" value="\\\\192.168.1.50\\ch-backup\\boltdump" />
+            </div>
+          </div>
+          <div class="callout info">
+            <div>
+              <strong>未来 3 次预计执行时间预览：</strong>
+              <span class="mono tabular">2026-12-02 23:30:00 · 2026-12-03 23:30:00 · 2026-12-04 23:30:00</span><br/>
+              仅在应用运行或最小化至托盘期间触发；彻底退出或注销 Windows 后不执行。
+            </div>
+          </div>
+        `,
+        `
+          <button class="btn" onclick="closeModal()">取消</button>
+          <button class="btn btn-primary" onclick="saveNewScheduleDemo()">保存定时规则</button>
+        `,
+        true
+      );
+    }
+
+    function saveNewScheduleDemo() {
+      const name = esc(document.getElementById('schNameInput')?.value) || '新定时规则';
+      state.schedules.push({
+        id: 'sch_' + Date.now().toString().slice(-4),
+        name,
+        enabled: true,
+        source: '127.0.0.1:8123 / analytics (5 张表)',
+        mode: '全量备份',
+        storage: '本地 NAS (\\\\192.168.1.50\\ch-backup\\boltdump)',
+        ruleText: '每天 23:30 (Cron: 30 23 * * *)',
+        nextRuns: ['2026-12-02 23:30:00', '2026-12-03 23:30:00', '2026-12-04 23:30:00'],
+        lastResult: '尚未执行（待触发）'
+      });
+      closeModal();
+      showToast('已添加定时备份规则', `${name} 将在应用/托盘运行时自动执行`, 'success');
+      renderAll();
+    }
+
+    function renderWorkspace() {
+      const ws = document.getElementById('workspace');
+      let html = '';
+
+      if (state.activeTask && state.activeTask.status === 'interrupted') {
+        html += `
+          <div class="global-banner warning" role="alert">
+            <div class="banner-left">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--warning)" stroke-width="2" style="flex-shrink:0;margin-top:2px;"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+              <div>
+                <div style="font-weight:700;">${state.activeTask.title}</div>
+                <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">
+                  已校验表：${state.activeTask.verifiedTables.join(', ')}（${state.activeTask.verifiedTables.length} 张）；待续接：${state.activeTask.pendingTables.join(', ')}。
+                  ${state.activeTask.kind === 'backup' ? '<strong>未完成的备份已禁止用于恢复。</strong>' : '<strong>续接将保证与不中断恢复数据一致，无重复无遗漏。</strong>'}
+                </div>
+              </div>
+            </div>
+            <div class="banner-actions">
+              <button class="btn btn-sm" onclick="discardInterruptedTask()">放弃任务</button>
+              <button class="btn btn-sm btn-warning" onclick="resumeActiveTask()">从已校验进度续接</button>
+            </div>
+          </div>
+        `;
+      } else if (state.activeTask && state.activeTask.status === 'error') {
+        html += `
+          <div class="global-banner danger" role="alert">
+            <div class="banner-left">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--danger)" stroke-width="2" style="flex-shrink:0;margin-top:2px;"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
+              <div>
+                <div style="font-weight:700;">${state.activeTask.errorTitle} <span class="mono">[${state.activeTask.errorCode}]</span></div>
+                <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">${state.activeTask.errorDetail}</div>
+              </div>
+            </div>
+            <div class="banner-actions">
+              <button class="btn btn-sm" onclick="switchView('backup')">检查路径/连接</button>
+              <button class="btn btn-sm btn-danger" onclick="resumeActiveTask()">重试并续接</button>
+            </div>
+          </div>
+        `;
+      }
+
+      if (state.view === 'overview') html += renderOverviewView();
+      else if (state.view === 'backup') html += renderBackupView();
+      else if (state.view === 'restore') html += renderRestoreView();
+      else if (state.view === 'history') html += renderHistoryView();
+      else if (state.view === 'schedules') html += renderSchedulesView();
+
+      setHTML(ws, html);
+      document.querySelectorAll('.nav-item').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.nav === state.view);
+      });
+    }
+
+    function discardInterruptedTask() {
+      state.activeTask = null;
+      showToast('已放弃中断任务', '历史记录中该未完成备份仍保持「不可恢复」标记', 'info');
+      renderAll();
+    }
+
+    function renderOverviewView() {
+      const completedCount = state.backups.filter(b => b.status === 'completed').length;
+      const incompleteCount = state.backups.filter(b => b.status !== 'completed').length;
+      const t = state.activeTask;
+
+      let taskCardHtml = '';
+      if (t) {
+        const badgeCls = t.status === 'running' ? 'pill-info' : t.status === 'completed' ? 'pill-success' : t.status === 'error' ? 'pill-danger' : 'pill-warning';
+        const badgeText = t.status === 'running' ? '执行中' : t.status === 'completed' ? '已完成 · 校验通过' : t.status === 'error' ? '异常暂停' : '中断待续接';
+        const fillCls = t.status === 'completed' ? 'success' : t.status === 'error' ? 'danger' : t.status === 'interrupted' ? 'warn' : '';
+        taskCardHtml = `
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">
+                <span>${t.title}</span>
+                <span class="pill ${badgeCls}">${badgeText}</span>
+              </h3>
+              <div class="flex-row">
+                ${t.status === 'running' ? `<button class="btn btn-sm btn-warning" onclick="simulateProcessInterrupt()">模拟进程中断</button><button class="btn btn-sm btn-primary" onclick="completeRunningTask()">快进至完成</button>` : ''}
+                ${t.status === 'interrupted' || t.status === 'error' ? `<button class="btn btn-sm btn-primary" onclick="resumeActiveTask()">从已校验进度续接</button>` : ''}
+              </div>
+            </div>
+            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px;gap:8px;flex-wrap:wrap;">
+              <span>目标/来源：<span class="mono">${t.storageLabel}</span></span>
+              <span class="mono tabular"><strong>${t.progress}%</strong> ${t.speed ? '· ' + t.speed : ''}</span>
+            </div>
+            <div class="progress-track"><div class="progress-fill ${fillCls}" style="width:${t.progress}%"></div></div>
+            <div class="form-grid" style="margin-top:12px;gap:10px;">
+              <div class="callout ${t.status === 'error' ? 'danger' : 'info'}" style="margin:0;">
+                <div>
+                  <strong>校验进度分解（断点依据）：</strong><br/>
+                  已校验完成：<span class="mono">${t.verifiedTables.length ? t.verifiedTables.join(', ') : '暂无'}</span><br/>
+                  当前处理：<span class="mono">${t.currentTable}</span><br/>
+                  待处理队列：<span class="mono">${t.pendingTables.length ? t.pendingTables.join(', ') : '无'}</span>
+                </div>
+              </div>
+              <div class="log-box" aria-label="任务日志">${t.logs.map(l => {
+                const cls = l.includes('[ERROR]') || l.includes('[CRASH') ? 'log-line-err' : l.includes('[DONE]') || l.includes('[CHECKPOINT]') ? 'log-line-ok' : l.includes('[INTERRUPTED]') ? 'log-line-warn' : '';
+                return `<div class="${cls}">${l}</div>`;
+              }).join('')}</div>
+            </div>
+          </div>
+        `;
+      } else {
+        taskCardHtml = `
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">快速操作与运行状态</h3>
+              <span class="pill pill-success">系统空闲 · 托盘调度待命中</span>
+            </div>
+            <div class="choice-grid">
+              <button class="choice-card" onclick="switchView('backup')">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--brand)" stroke-width="2" style="flex-shrink:0;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                <div>
+                  <div style="font-weight:700;">发起手动备份</div>
+                  <div class="field-hint">选择单机 ClickHouse 库表，全量或按日期范围备份至本地或 NAS</div>
+                </div>
+              </button>
+              <button class="choice-card" onclick="switchView('restore')">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--success)" stroke-width="2" style="flex-shrink:0;"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+                <div>
+                  <div style="font-weight:700;">从历史备份恢复</div>
+                  <div class="field-hint">仅允许选择已校验完成备份；同名表默认停止提示，可显式跳过</div>
+                </div>
+              </button>
+            </div>
+          </div>
+        `;
+      }
+
+      const errorSelector = state.preset === 'error_states' ? `
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">常见异常路径切换演示</h3>
+            <span class="pill pill-danger">异常处理评审</span>
+          </div>
+          <div class="flex-row">
+            <button class="btn btn-sm ${state.selectedErrorKind==='nas_offline'?'btn-danger':''}" onclick="switchDemoError('nas_offline')">1. NAS 断连超时</button>
+            <button class="btn btn-sm ${state.selectedErrorKind==='ch_auth'?'btn-danger':''}" onclick="switchDemoError('ch_auth')">2. ClickHouse 凭据/端口失败</button>
+            <button class="btn btn-sm ${state.selectedErrorKind==='disk_full'?'btn-danger':''}" onclick="switchDemoError('disk_full')">3. 磁盘空间不足</button>
+            <button class="btn btn-sm ${state.selectedErrorKind==='invalid_date'?'btn-danger':''}" onclick="switchDemoError('invalid_date')">4. 无可用日期字段 / 区间非法</button>
+          </div>
+        </div>
+      ` : '';
+
+      return `
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">工作台概览</h1>
+            <p class="page-subtitle">单机 ClickHouse 备份、恢复与 Windows 托盘定时调度中心</p>
+          </div>
+          <div class="flex-row">
+            <button class="btn" onclick="switchView('history')">查看历史备份 (${state.backups.length})</button>
+            <button class="btn btn-primary" onclick="switchView('backup')">+ 新建备份任务</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="card">
+            <div class="kpi-label"><span>下次定时执行</span><span class="pill ${state.schedulerPaused?'pill-warning':'pill-info'}">${state.schedulerPaused?'已暂停':'托盘监听中'}</span></div>
+            <div class="kpi-value mono tabular" style="font-size:16px;">${state.schedulerPaused ? '已暂停触发' : state.nextScheduleTime.slice(11)}</div>
+            <div class="kpi-sub tabular">${state.schedulerPaused ? '需在托盘或设置页恢复' : `${formatDuration(state.countdownSeconds)} 后 · ${state.nextScheduleRule}`}</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label"><span>历史备份档案</span><span class="pill pill-neutral">不自动清理</span></div>
+            <div class="kpi-value tabular">${completedCount} 个可恢复</div>
+            <div class="kpi-sub">${incompleteCount} 个未完成备份已锁定恢复权限</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label"><span>本地盘实测基准</span><span class="pill pill-success">NVMe</span></div>
+            <div class="kpi-value mono tabular">154.7 MB/s</div>
+            <div class="kpi-sub">最近 28.4 GB 全量备份耗时 03m 08s</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label"><span>本地 NAS 实测基准</span><span class="pill pill-info">SMB</span></div>
+            <div class="kpi-value mono tabular">112.8 MB/s</div>
+            <div class="kpi-sub">同数据集 NAS 备份耗时 04m 18s</div>
+          </div>
+        </div>
+
+        ${errorSelector}
+        ${taskCardHtml}
+
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">本地盘 vs NAS 同数据集四组实测摘要</h3>
+            <button class="btn btn-sm" onclick="openBenchmarkModal()">查看完整实测报告</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>实测组别</th><th>数据集规模</th><th>总耗时</th><th>平均吞吐</th></tr></thead>
+              <tbody>
+                ${state.benchmarks.map(b => `
+                  <tr>
+                    <td><strong>${b.group}</strong></td>
+                    <td class="tabular">${b.dataset}</td>
+                    <td class="mono tabular">${b.duration}</td>
+                    <td class="mono tabular">${b.throughput}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    function switchDemoError(kind) {
+      state.selectedErrorKind = kind;
+      if (kind === 'nas_offline') { applyPreset('error_states'); return; }
+      if (kind === 'ch_auth') {
+        state.activeTask = {
+          id: 'task_err_ch',
+          kind: 'backup',
+          title: '连接异常：ClickHouse 认证失败或端口不可达',
+          status: 'error',
+          progress: 0,
+          errorCode: 'ERR_CH_AUTH_FAILED (516)',
+          errorTitle: 'ClickHouse Authentication failed / 拒绝连接 (127.0.0.1:8123)',
+          errorDetail: '请核对用户名密码、HTTP/Native 端口及 ClickHouse 服务运行状态。向导内已填参数已保留，修改凭据即可重试。',
+          verifiedTables: [],
+          currentTable: '连接预检阶段中止',
+          pendingTables: ['events_log', 'orders_detail'],
+          storageLabel: '本地目录 (D:\\BoltDump\\Backups)',
+          logs: ['[12:30:01] 连接 127.0.0.1:8123 ...', '[12:30:02] [ERROR] Code: 516. Authentication failed: password for user is incorrect']
+        };
+      } else if (kind === 'disk_full') {
+        state.activeTask = {
+          id: 'task_err_disk',
+          kind: 'backup',
+          title: '存储空间不足：写入已暂停并保留断点',
+          status: 'error',
+          progress: 48,
+          errorCode: 'ERR_STORAGE_NO_SPACE',
+          errorTitle: '目标目录剩余空间不足（需要 ~14.2 GB，当前仅剩 1.8 GB）',
+          errorDetail: '已写入的 2 张表（events_log, orders_detail）已安全落盘校验；清理磁盘空间后可直接从第 3 张表续接。',
+          verifiedTables: ['events_log', 'orders_detail'],
+          currentTable: 'user_profile (空间不足暂停)',
+          pendingTables: ['session_agg', 'dim_channel'],
+          storageLabel: '本地目录 (E:\\TempBackup)',
+          logs: ['[12:31:10] 已校验 events_log, orders_detail', '[12:32:04] [ERROR] 写入 user_profile 失败：目标卷可用空间不足 1.8 GB']
+        };
+      } else if (kind === 'invalid_date') {
+        state.backupWizard.step = 2;
+        state.backupWizard.mode = 'date_range';
+        state.backupWizard.dateStart = '2026-11-20';
+        state.backupWizard.dateEnd = '2026-11-10';
+        state.backupWizard.selectedTables = ['events_log', 'dim_channel'];
+        state.view = 'backup';
+        renderWorkspace();
+        return;
+      }
+      renderWorkspace();
+    }
+
+    function renderBackupView() {
+      const bw = state.backupWizard;
+      const steps = ['1. 数据源连接', '2. 库表与备份范围', '3. 存储目标（本地/NAS）', '4. 确认与启动'];
+      const hasInvalidDateRange = bw.mode === 'date_range' && bw.dateStart > bw.dateEnd;
+      const lacksDateCol = bw.mode === 'date_range' && bw.selectedTables.includes('dim_channel');
+
+      let stepBody = '';
+      if (bw.step === 1) {
+        stepBody = `
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">单机 ClickHouse 连接配置</h3>
+              <span class="pill pill-info">数据源接口已抽象 · 首版仅开放 ClickHouse</span>
+            </div>
+            ${bw.connStatus === 'error' ? `
+              <div class="callout danger" role="alert" tabindex="-1" style="margin-bottom:12px;">
+                <div><strong>连接测试失败：</strong>${bw.connMsg}（已保留下方全部输入值，修改后可直接重试）</div>
+              </div>
+            ` : bw.connStatus === 'ok' ? `
+              <div class="callout success" style="margin-bottom:12px;">
+                <div><strong>连接就绪：</strong>${bw.connMsg}</div>
+              </div>
+            ` : ''}
+            <div class="form-grid">
+              <div class="form-field">
+                <label class="field-label">数据源类型 <span class="field-hint">架构可扩展</span></label>
+                <select class="select" disabled>
+                  <option selected>ClickHouse（单机版 · 首版支持）</option>
+                  <option>其他数据源（后续版本扩展预留）</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label class="field-label">连接配置预设</label>
+                <select class="select" onchange="selectBackupConn(this.value)">
+                  <option value="conn_local" ${bw.connId==='conn_local'?'selected':''}>本机测试库 (127.0.0.1:8123)</option>
+                  <option value="conn_lan" ${bw.connId==='conn_lan'?'selected':''}>内网单机测试机 (192.168.10.24:8123)</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label class="field-label">主机地址 (Host)</label>
+                <input class="input mono" value="${bw.host}" oninput="state.backupWizard.host=esc(this.value)" />
+              </div>
+              <div class="form-field">
+                <label class="field-label">端口与协议</label>
+                <div class="flex-row">
+                  <input class="input mono" style="width:110px;" value="${bw.port}" oninput="state.backupWizard.port=esc(this.value)" />
+                  <select class="select" style="flex:1;" onchange="state.backupWizard.protocol=this.value">
+                    <option ${bw.protocol==='HTTP'?'selected':''}>HTTP (8123)</option>
+                    <option ${bw.protocol==='Native'?'selected':''}>Native TCP (9000)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="form-field">
+                <label class="field-label">用户名</label>
+                <input class="input mono" value="${bw.username}" oninput="state.backupWizard.username=esc(this.value)" />
+              </div>
+              <div class="form-field">
+                <label class="field-label">密码 <span class="field-hint">本地加密保存，不写入工单/日志</span></label>
+                <input class="input mono" type="password" value="${bw.password}" oninput="state.backupWizard.password=esc(this.value)" />
+              </div>
+            </div>
+            <div class="flex-between" style="margin-top:14px;">
+              <div class="flex-row">
+                <button class="btn" onclick="testBackupConnection(true)">测试连接</button>
+                <button class="btn btn-sm" onclick="testBackupConnection(false)">模拟连接失败</button>
+              </div>
+              <button class="btn btn-primary" ${bw.connStatus!=='ok'?'disabled':''} onclick="state.backupWizard.step=2;renderWorkspace()">下一步：选择库表与范围</button>
+            </div>
+          </div>
+        `;
+      } else if (bw.step === 2) {
+        stepBody = `
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">选择库表与备份模式（全量 / 按日期范围）</h3>
+              <div class="flex-row">
+                <span class="field-hint">目标库：</span>
+                <select class="select mono" style="width:150px;padding:4px 8px;" onchange="state.backupWizard.database=this.value">
+                  <option value="analytics" ${bw.database==='analytics'?'selected':''}>analytics</option>
+                  <option value="logs_db" ${bw.database==='logs_db'?'selected':''}>logs_db</option>
+                </select>
+              </div>
+            </div>
+
+            ${(hasInvalidDateRange || lacksDateCol) ? `
+              <div class="callout danger" role="alert" style="margin-bottom:12px;">
+                <div>
+                  <strong>校验拦截：</strong>
+                  ${hasInvalidDateRange ? '<div>• 开始日期不能晚于结束日期，请调整日期区间。</div>' : ''}
+                  ${lacksDateCol ? '<div>• 表 <span class="mono">dim_channel</span> 无 Date / DateTime 字段，无法按日期范围备份（请取消勾选该表或改用全量备份）。</div>' : ''}
+                </div>
+              </div>
+            ` : ''}
+
+            <div class="choice-grid" style="margin-bottom:12px;">
+              <button class="choice-card ${bw.mode==='full'?'selected':''}" onclick="state.backupWizard.mode='full';renderWorkspace()">
+                <span class="status-dot ${bw.mode==='full'?'dot-run':'dot-off'}" style="margin-top:5px;"></span>
+                <div>
+                  <div style="font-weight:700;">全量备份</div>
+                  <div class="field-hint">备份所选表的完整 DDL 表结构与全部历史记录</div>
+                </div>
+              </button>
+              <button class="choice-card ${bw.mode==='date_range'?'selected':''}" onclick="state.backupWizard.mode='date_range';renderWorkspace()">
+                <span class="status-dot ${bw.mode==='date_range'?'dot-run':'dot-off'}" style="margin-top:5px;"></span>
+                <div>
+                  <div style="font-weight:700;">按日期范围备份</div>
+                  <div class="field-hint">按 Date / DateTime 字段过滤，仅导出并还原指定区间内数据</div>
+                </div>
+              </button>
+            </div>
+
+            ${bw.mode === 'date_range' ? `
+              <div class="callout info" style="margin-bottom:12px;flex-direction:column;gap:8px;">
+                <div class="form-grid" style="width:100%;">
+                  <div class="form-field">
+                    <label class="field-label">日期过滤字段（自动探测表 Schema）</label>
+                    <select class="select mono" onchange="state.backupWizard.dateField=this.value">
+                      <option value="event_date" ${bw.dateField==='event_date'?'selected':''}>event_date (Date)</option>
+                      <option value="created_at" ${bw.dateField==='created_at'?'selected':''}>created_at (DateTime64)</option>
+                      <option value="order_date" ${bw.dateField==='order_date'?'selected':''}>order_date (Date)</option>
+                    </select>
+                  </div>
+                  <div class="form-field">
+                    <label class="field-label">日期区间（含起止边界）</label>
+                    <div class="flex-row">
+                      <input type="date" class="input mono ${hasInvalidDateRange?'error':''}" style="flex:1;" value="${bw.dateStart}" onchange="state.backupWizard.dateStart=this.value;renderWorkspace()" />
+                      <span>至</span>
+                      <input type="date" class="input mono ${hasInvalidDateRange?'error':''}" style="flex:1;" value="${bw.dateEnd}" onchange="state.backupWizard.dateEnd=this.value;renderWorkspace()" />
+                    </div>
+                  </div>
+                </div>
+                <div class="field-hint">边界条件：<span class="mono">WHERE ${bw.dateField} &gt;= '${bw.dateStart} 00:00:00' AND ${bw.dateField} &lt; 结束日的次日零点</span> · 预计命中约 14,200,000 行（范围外记录不备份）</div>
+              </div>
+            ` : ''}
+
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th style="width:40px;">选</th><th>表名</th><th>引擎</th><th>预估行数</th><th>数据体积</th><th>可用日期字段</th></tr></thead>
+                <tbody>
+                  ${state.tableCatalog.map(tb => {
+                    const checked = bw.selectedTables.includes(tb.name);
+                    return `
+                      <tr>
+                        <td><input type="checkbox" ${checked?'checked':''} onchange="toggleBackupTable('${tb.name}')" aria-label="选择表 ${tb.name}" /></td>
+                        <td class="mono"><strong>${tb.name}</strong></td>
+                        <td class="mono">${tb.engine}</td>
+                        <td class="tabular">${tb.rows}</td>
+                        <td class="tabular">${tb.size}</td>
+                        <td>${tb.dateCols.length ? `<span class="mono">${tb.dateCols.join(', ')}</span>` : '<span class="pill pill-warning">无日期列</span>'}</td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+
+            <div class="flex-between" style="margin-top:14px;">
+              <button class="btn" onclick="state.backupWizard.step=1;renderWorkspace()">上一步</button>
+              <button class="btn btn-primary" ${(hasInvalidDateRange || lacksDateCol || !bw.selectedTables.length) ? 'disabled' : ''} onclick="state.backupWizard.step=3;renderWorkspace()">下一步：选择目标存储</button>
+            </div>
+          </div>
+        `;
+      } else if (bw.step === 3) {
+        const activePath = bw.storageType === 'local' ? bw.localPath : bw.nasPath;
+        stepBody = `
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">选择目标目录（本地目录 / 本地 NAS）</h3>
+              <span class="pill pill-neutral">历史备份永久保留 · 不自动覆盖</span>
+            </div>
+            <div class="choice-grid" style="margin-bottom:12px;">
+              <button class="choice-card ${bw.storageType==='local'?'selected':''}" onclick="state.backupWizard.storageType='local';state.backupWizard.pathMsg='目录可读写 · 本地盘可用空间 1.42 TB';renderWorkspace()">
+                <span class="status-dot ${bw.storageType==='local'?'dot-run':'dot-off'}" style="margin-top:5px;"></span>
+                <div>
+                  <div style="font-weight:700;">本地磁盘目录</div>
+                  <div class="field-hint">写入本机磁盘分区（如 D:\\BoltDump\\Backups），吞吐最高</div>
+                </div>
+              </button>
+              <button class="choice-card ${bw.storageType==='nas'?'selected':''}" onclick="state.backupWizard.storageType='nas';state.backupWizard.pathMsg='NAS 共享可读写 · 可用空间 6.80 TB (SMB)';renderWorkspace()">
+                <span class="status-dot ${bw.storageType==='nas'?'dot-run':'dot-off'}" style="margin-top:5px;"></span>
+                <div>
+                  <div style="font-weight:700;">本地 NAS 共享路径</div>
+                  <div class="field-hint">支持 UNC 路径（\\\\IP\\share）或已映射盘符（Z:\\），内置断点防抖</div>
+                </div>
+              </button>
+            </div>
+            <div class="form-grid">
+              <div class="form-field full">
+                <label class="field-label">备份输出根目录</label>
+                <div class="flex-row">
+                  <input class="input mono" style="flex:1;" value="${activePath}" oninput="updateBackupPath(esc(this.value))" />
+                  <button class="btn" onclick="checkPathDemo()">检测读写权限与空间</button>
+                </div>
+                <span class="field-hint" style="color:var(--success);font-weight:500;">${bw.pathMsg}</span>
+              </div>
+              <div class="form-field full">
+                <label class="field-label">本次备份包名称（自动附加时间戳防覆盖）</label>
+                <input class="input mono" value="${bw.backupName}" oninput="state.backupWizard.backupName=esc(this.value)" />
+              </div>
+            </div>
+            <div class="flex-between" style="margin-top:14px;">
+              <button class="btn" onclick="state.backupWizard.step=2;renderWorkspace()">上一步</button>
+              <button class="btn btn-primary" onclick="state.backupWizard.step=4;renderWorkspace()">下一步：核对参数</button>
+            </div>
+          </div>
+        `;
+      } else {
+        const activePath = bw.storageType === 'local' ? bw.localPath : bw.nasPath;
+        stepBody = `
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">备份任务确认与启动</h3>
+              <span class="pill pill-info">将生成可校验独立备份包</span>
+            </div>
+            <div class="table-wrap" style="margin-bottom:12px;">
+              <table>
+                <tbody>
+                  <tr><th style="width:160px;">数据源</th><td class="mono">ClickHouse 单机 (${bw.host}:${bw.port} / ${bw.database})</td></tr>
+                  <tr><th>选中表 (${bw.selectedTables.length} 张)</th><td class="mono">${bw.selectedTables.join(', ')}</td></tr>
+                  <tr><th>备份范围</th><td>${bw.mode === 'full' ? '全量备份（DDL + 全部记录）' : `按日期范围（${bw.dateField}: ${bw.dateStart} ~ ${bw.dateEnd}）`}</td></tr>
+                  <tr><th>存储目标</th><td class="mono">${bw.storageType === 'nas' ? '[本地 NAS] ' : '[本地目录] '}${activePath}\\${bw.backupName}</td></tr>
+                  <tr><th>断点与安全策略</th><td>逐表落盘校验 checksum；未完成前严禁用于恢复</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="flex-between">
+              <button class="btn" onclick="state.backupWizard.step=3;renderWorkspace()">上一步</button>
+              <div class="flex-row">
+                <button class="btn" onclick="switchView('schedules');openNewScheduleModal()">存为定时规则</button>
+                <button class="btn btn-primary" onclick="startManualBackup()">立即开始备份</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">新建备份向导</h1>
+            <p class="page-subtitle">支持全量与按日期区间导出至本地目录或本地 NAS，每张表独立校验</p>
+          </div>
+        </div>
+        <div class="stepper">
+          ${steps.map((label, idx) => {
+            const n = idx + 1;
+            const cls = bw.step === n ? 'current' : bw.step > n ? 'done' : '';
+            return `<button class="step-pill ${cls}" ${n>bw.step?'disabled':''} onclick="state.backupWizard.step=${n};renderWorkspace()"><span class="step-num">${bw.step > n ? '✓' : n}</span><span style="font-weight:600;">${label}</span></button>`;
+          }).join('')}
+        </div>
+        ${stepBody}
+      `;
+    }
+
+    function selectBackupConn(id) {
+      state.backupWizard.connId = id;
+      state.backupWizard.host = id === 'conn_local' ? '127.0.0.1' : '192.168.10.24';
+      renderWorkspace();
+    }
+
+    function testBackupConnection(ok) {
+      state.backupWizard.connStatus = ok ? 'ok' : 'error';
+      state.backupWizard.connMsg = ok
+        ? `连接成功 · ClickHouse 24.8（示例） (延迟 2ms，库 ${state.backupWizard.database} 可读)`
+        : `Code: 516. Authentication failed or connection refused (${state.backupWizard.host}:${state.backupWizard.port})`;
+      renderWorkspace();
+    }
+
+    function toggleBackupTable(name) {
+      const arr = state.backupWizard.selectedTables;
+      const i = arr.indexOf(name);
+      if (i >= 0) arr.splice(i, 1);
+      else arr.push(name);
+      renderWorkspace();
+    }
+
+    function checkPathDemo() {
+      const kind = state.backupWizard.storageType === 'nas' ? 'SMB' : '本地';
+      showToast('目录已验证', kind + '路径读写权限及空间检查通过', 'success');
+    }
+
+    function updateBackupPath(val) {
+      if (state.backupWizard.storageType === 'local') state.backupWizard.localPath = val;
+      else state.backupWizard.nasPath = val;
+    }
+
+    function startManualBackup() {
+      const bw = state.backupWizard;
+      const activePath = bw.storageType === 'local' ? bw.localPath : bw.nasPath;
+      state.activeTask = {
+        id: 'task_manual_' + Date.now().toString().slice(-4),
+        kind: 'backup',
+        trigger: '手动备份',
+        nameOverride: bw.backupName,
+        title: `正在执行备份：${bw.database} → ${bw.storageType === 'nas' ? '本地 NAS' : '本地目录'}`,
+        status: 'running',
+        progress: 18,
+        verifiedTables: [],
+        currentTable: bw.selectedTables[0] || 'events_log',
+        pendingTables: bw.selectedTables.slice(1),
+        storageLabel: `${activePath}\\${bw.backupName}`,
+        modeLabel: bw.mode === 'full' ? '全量备份' : `按日期 (${bw.dateStart} ~ ${bw.dateEnd})`,
+        speed: bw.storageType === 'nas' ? '111.5 MB/s · 304,000 rows/s' : '152.4 MB/s · 410,000 rows/s',
+        logs: [
+          `[12:42:50] 开始${bw.mode==='full'?'全量':'按日期范围'}备份任务 -> ${activePath}`,
+          `[12:42:52] 正在导出 ${bw.selectedTables[0] || 'events_log'}...`
+        ]
+      };
+      state.view = 'overview';
+      startProgressTicker();
+      renderAll();
+    }
+
+    function renderRestoreView() {
+      const rw = state.restoreWizard;
+      const selectedBk = state.backups.find(b => b.id === rw.selectedBackupId) || state.backups[0];
+      const steps = ['1. 选择已完成备份', '2. 目标库与同名表策略', '3. 预检与恢复结果'];
+
+      let stepBody = '';
+      if (rw.step === 1) {
+        stepBody = `
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">选择用于恢复的历史备份包</h3>
+              <button class="btn btn-sm" onclick="showToast('扫描目录','已加载本地与 NAS 目录中全部有效及未完成备份清单','info')">扫描本地 / NAS 目录</button>
+            </div>
+            <div class="callout warn" style="margin-bottom:12px;">
+              <div><strong>安全校验规则：</strong>仅「已完成 · 已校验」的备份包可用于恢复；状态为「未完成 · 不可恢复」的中断备份必须先续接完成，禁止直接恢复。</div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>备份名称</th><th>模式</th><th>存储介质</th><th>体积 / 行数</th><th>状态</th><th>操作</th></tr></thead>
+                <tbody>
+                  ${state.backups.map(b => {
+                    const ok = b.status === 'completed';
+                    const isSel = rw.selectedBackupId === b.id;
+                    return `
+                      <tr>
+                        <td>
+                          <div class="mono"><strong>${b.name}</strong></div>
+                          <div class="field-hint">${b.createdAt} · ${b.trigger}</div>
+                        </td>
+                        <td>${b.modeLabel}</td>
+                        <td>${b.storageLabel}</td>
+                        <td class="tabular">${b.sizeText}<br/><span class="field-hint">${b.rowsText}</span></td>
+                        <td><span class="pill ${ok?'pill-success':'pill-warning'}">${b.statusLabel}</span></td>
+                        <td>
+                          ${ok
+                            ? `<button class="btn btn-sm ${isSel?'btn-primary':''}" onclick="selectRestoreBackup('${b.id}')">${isSel?'已选择':'选择此备份'}</button>`
+                            : `<button class="btn btn-sm" disabled title="未完成的备份不能用于恢复，请先续接完成">禁止恢复</button> <button class="btn btn-sm btn-warning" onclick="applyPreset('backup_interrupted')">去续接</button>`
+                          }
+                        </td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+            <div class="flex-between" style="margin-top:14px;">
+              <div class="field-hint">当前选中：<span class="mono">${selectedBk.name}</span>（${selectedBk.modeLabel}）</div>
+              <button class="btn btn-primary" ${selectedBk.status!=='completed'?'disabled':''} onclick="state.restoreWizard.step=2;renderWorkspace()">下一步：配置目标库</button>
+            </div>
+          </div>
+        `;
+      } else if (rw.step === 2) {
+        stepBody = `
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">目标 ClickHouse 库与同名表处理策略</h3>
+              <span class="mono">源备份：${selectedBk.name}</span>
+            </div>
+            <div class="form-grid" style="margin-bottom:12px;">
+              <div class="form-field">
+                <label class="field-label">目标 ClickHouse 实例</label>
+                <select class="select mono" onchange="state.restoreWizard.targetHost=this.value">
+                  <option value="127.0.0.1:8123" ${rw.targetHost==='127.0.0.1:8123'?'selected':''}>本机单机 (127.0.0.1:8123)</option>
+                  <option value="192.168.10.24:8123" ${rw.targetHost==='192.168.10.24:8123'?'selected':''}>测试机单机 (192.168.10.24:8123)</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label class="field-label">目标数据库名 <span class="field-hint">若不存在将自动创建空库</span></label>
+                <input class="input mono" value="${rw.targetDatabase}" oninput="state.restoreWizard.targetDatabase=esc(this.value)" />
+              </div>
+            </div>
+
+            <div class="field-label" style="margin-bottom:6px;">目标库遇到同名表时的处理策略（首版不覆盖、不追加）</div>
+            <div class="choice-grid" style="margin-bottom:12px;">
+              <button class="choice-card ${rw.conflictPolicy==='stop'?'selected':''}" onclick="state.restoreWizard.conflictPolicy='stop';renderWorkspace()">
+                <span class="status-dot ${rw.conflictPolicy==='stop'?'dot-run':'dot-off'}" style="margin-top:5px;"></span>
+                <div>
+                  <div style="font-weight:700;">遇到同名表停止并提示（默认）</div>
+                  <div class="field-hint">预检发现同名表立即停止任务并弹窗列出冲突明细，保护现有表不被误操作</div>
+                </div>
+              </button>
+              <button class="choice-card ${rw.conflictPolicy==='skip'?'selected':''}" onclick="state.restoreWizard.conflictPolicy='skip';renderWorkspace()">
+                <span class="status-dot ${rw.conflictPolicy==='skip'?'dot-run':'dot-off'}" style="margin-top:5px;"></span>
+                <div>
+                  <div style="font-weight:700;">跳过同名表并恢复其余表</div>
+                  <div class="field-hint">保留目标库已有同名表结构与数据不变，仅创建并恢复缺失表，结果列出跳过的表</div>
+                </div>
+              </button>
+            </div>
+
+            <div class="callout info" style="margin-bottom:12px;flex-direction:column;gap:6px;">
+              <strong>选择要恢复的表（已选 ${rw.selectedTables.length} / ${selectedBk.tables.length} 张）：</strong>
+              <div class="flex-row">
+                ${selectedBk.tables.map(tb => `
+                  <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" class="mono">
+                    <input type="checkbox" ${rw.selectedTables.includes(tb)?'checked':''} onchange="toggleRestoreTable('${tb}')" />
+                    <span>${tb}</span>
+                  </label>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="flex-between">
+              <button class="btn" onclick="state.restoreWizard.step=1;renderWorkspace()">上一步</button>
+              <div class="flex-row">
+                <button class="btn" ${!rw.selectedTables.length?'disabled':''} onclick="runRestorePreflight(false)">模拟空库直接恢复</button>
+                <button class="btn btn-primary" ${!rw.selectedTables.length?'disabled':''} onclick="runRestorePreflight(true)">执行恢复预检（含同名表检测）</button>
+              </div>
+            </div>
+          </div>
+        `;
+      } else {
+        const isConflict = rw.preflightStatus === 'conflict';
+        stepBody = `
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">${isConflict ? '恢复已暂停：等待处理同名表冲突' : '恢复执行结果与表级核对报告'}</h3>
+              <span class="pill ${isConflict?'pill-danger':'pill-success'}">${isConflict?'已停止 · 存在同名表':'恢复完成 · 已校验'}</span>
+            </div>
+
+            ${isConflict ? `
+              <div class="callout danger">
+                <div>
+                  当前目标库 <span class="mono">${rw.targetDatabase}</span> 存在 <strong>${rw.conflictedTables.length}</strong> 张同名表，任务已按默认策略停止。
+                  <div style="margin-top:8px;" class="flex-row">
+                    <button class="btn btn-sm btn-warning" onclick="openDuplicateConflictModal()">打开冲突表对比与跳过确认框</button>
+                    <button class="btn btn-sm" onclick="state.restoreWizard.step=2;renderWorkspace()">返回修改目标库</button>
+                  </div>
+                </div>
+              </div>
+            ` : `
+              <div class="callout success">
+                <div>
+                  <strong>恢复完成：</strong>已从 <span class="mono">${selectedBk.name}</span> 恢复至 <span class="mono">${rw.targetDatabase}</span>。
+                  ${rw.skippedTables.length ? `<div><strong>已跳过同名表（${rw.skippedTables.length} 张，原表内容未改变）：</strong><span class="mono">${rw.skippedTables.join(', ')}</span></div>` : '<div>目标库为空库，全部所选表均已完成结构与记录恢复。</div>'}
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>表名</th><th>恢复结果</th><th>目标库核对行数</th><th>校验结论</th></tr></thead>
+                  <tbody>
+                    ${rw.selectedTables.map(tb => {
+                      const skipped = rw.skippedTables.includes(tb);
+                      return `
+                        <tr>
+                          <td class="mono"><strong>${tb}</strong></td>
+                          <td><span class="pill ${skipped?'pill-warning':'pill-success'}">${skipped?'已跳过（同名表）':'已恢复'}</span></td>
+                          <td class="tabular">${skipped ? '保持原表数据不变' : '与备份清单行数一致'}</td>
+                          <td>${skipped ? '未写入（首版不覆盖/不追加）' : 'DDL + 行数核对通过'}</td>
+                        </tr>
+                      `;
+                    }).join('')}
+                  </tbody>
+                </table>
+              </div>
+              <div class="flex-between" style="margin-top:12px;">
+                <span class="field-hint">总耗时：03m 42s · 平均吞吐：131.0 MB/s（${selectedBk.mode==='date_range'?'已验证仅含所选日期范围记录':'全量校验一致'}）</span>
+                <button class="btn btn-primary" onclick="state.restoreWizard.step=1;renderWorkspace()">发起新的恢复</button>
+              </div>
+            `}
+          </div>
+        `;
+      }
+
+      return `
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">备份恢复向导</h1>
+            <p class="page-subtitle">从已校验完成的历史备份还原至指定 ClickHouse 目标库，支持同名表默认阻断与显式跳过</p>
+          </div>
+        </div>
+        <div class="stepper">
+          ${steps.map((label, idx) => {
+            const n = idx + 1;
+            const cls = rw.step === n ? 'current' : rw.step > n ? 'done' : '';
+            return `<button class="step-pill ${cls}" ${n>rw.step?'disabled':''} onclick="state.restoreWizard.step=${n};renderWorkspace()"><span class="step-num">${rw.step > n ? '✓' : n}</span><span style="font-weight:600;">${label}</span></button>`;
+          }).join('')}
+        </div>
+        ${stepBody}
+      `;
+    }
+
+    function selectRestoreBackup(id) {
+      const bk = state.backups.find(b => b.id === id);
+      state.restoreWizard.selectedBackupId = id;
+      if (bk) state.restoreWizard.selectedTables = [...bk.tables];
+      renderWorkspace();
+    }
+
+    function toggleRestoreTable(tb) {
+      const arr = state.restoreWizard.selectedTables;
+      const i = arr.indexOf(tb);
+      if (i >= 0) arr.splice(i, 1);
+      else arr.push(tb);
+      renderWorkspace();
+    }
+
+    function runRestorePreflight(hasDuplicate) {
+      const rw = state.restoreWizard;
+      if (hasDuplicate && rw.conflictPolicy === 'stop') {
+        rw.preflightStatus = 'conflict';
+        rw.conflictedTables = [
+          { name: 'orders_detail', targetRows: '12,450 行', backupRows: '8,150,000 行', targetTime: '2026-12-01 10:15' },
+          { name: 'user_profile', targetRows: '840 行', backupRows: '3,200,000 行', targetTime: '2026-12-01 10:16' }
+        ];
+        rw.step = 3;
+        renderWorkspace();
+        openDuplicateConflictModal();
+      } else if (hasDuplicate && rw.conflictPolicy === 'skip') {
+        rw.skippedTables = ['orders_detail', 'user_profile'];
+        rw.restoredTables = rw.selectedTables.filter(t => !rw.skippedTables.includes(t));
+        rw.preflightStatus = 'done';
+        rw.step = 3;
+        showToast('恢复完成（已跳过同名表）', `跳过 2 张同名表，其余 ${rw.restoredTables.length} 张表已恢复`, 'success');
+        renderWorkspace();
+      } else {
+        rw.skippedTables = [];
+        rw.restoredTables = [...rw.selectedTables];
+        rw.preflightStatus = 'done';
+        rw.step = 3;
+        showToast('恢复完成', `已将 ${rw.selectedTables.length} 张表完整恢复至 ${rw.targetDatabase}`, 'success');
+        renderWorkspace();
+      }
+    }
+
+    function renderHistoryView() {
+      const f = state.historyFilter;
+      const filtered = state.backups.filter(b => {
+        if (f.storage !== 'all' && b.storageType !== f.storage) return false;
+        if (f.mode !== 'all' && b.mode !== f.mode) return false;
+        if (f.status !== 'all' && b.status !== f.status) return false;
+        if (f.query && !b.name.toLowerCase().includes(f.query.toLowerCase()) && !b.path.toLowerCase().includes(f.query.toLowerCase())) return false;
+        return true;
+      });
+
+      return `
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">历史备份档案库</h1>
+            <p class="page-subtitle">连续执行的所有历史备份均保留在此处供选择恢复；首版不自动清理旧备份</p>
+          </div>
+          <div class="flex-row">
+            <button class="btn" onclick="openBenchmarkModal()">本地 vs NAS 四组实测对比</button>
+            <button class="btn btn-primary" onclick="switchView('backup')">+ 执行新备份</button>
+          </div>
+        </div>
+
+        <div class="callout info">
+          <div><strong>历史保留策略（首版）：</strong>系统不会自动删除或过期清理任何旧备份；未完成/中断的备份记录会保留用于断点续接，并锁定禁止用于恢复。</div>
+        </div>
+
+        <div class="card" style="padding:12px 14px;">
+          <div class="flex-row">
+            <input class="input" style="max-width:240px;" placeholder="搜索备份名或路径..." value="${f.query}" oninput="state.historyFilter.query=esc(this.value);renderWorkspace()" />
+            <select class="select" style="width:140px;" onchange="state.historyFilter.storage=this.value;renderWorkspace()">
+              <option value="all" ${f.storage==='all'?'selected':''}>全部存储介质</option>
+              <option value="local" ${f.storage==='local'?'selected':''}>本地目录</option>
+              <option value="nas" ${f.storage==='nas'?'selected':''}>本地 NAS</option>
+            </select>
+            <select class="select" style="width:140px;" onchange="state.historyFilter.mode=this.value;renderWorkspace()">
+              <option value="all" ${f.mode==='all'?'selected':''}>全部模式</option>
+              <option value="full" ${f.mode==='full'?'selected':''}>全量备份</option>
+              <option value="date_range" ${f.mode==='date_range'?'selected':''}>按日期范围</option>
+            </select>
+            <select class="select" style="width:160px;" onchange="state.historyFilter.status=this.value;renderWorkspace()">
+              <option value="all" ${f.status==='all'?'selected':''}>全部校验状态</option>
+              <option value="completed" ${f.status==='completed'?'selected':''}>已完成（可恢复）</option>
+              <option value="interrupted" ${f.status==='interrupted'?'selected':''}>未完成（不可恢复）</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>备份标识与时间</th>
+                <th>模式</th>
+                <th>存储位置与路径</th>
+                <th>规模 / 耗时 / 吞吐</th>
+                <th>校验状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${filtered.map(b => {
+                const ok = b.status === 'completed';
+                return `
+                  <tr>
+                    <td>
+                      <div class="mono"><strong>${b.name}</strong></div>
+                      <div class="field-hint">${b.createdAt} · ${b.trigger} · ${b.tables.length} 张表</div>
+                    </td>
+                    <td>${b.modeLabel}</td>
+                    <td>
+                      <span class="pill ${b.storageType==='nas'?'pill-info':'pill-neutral'}">${b.storageLabel}</span>
+                      <div class="mono field-hint" style="margin-top:3px;">${b.path}</div>
+                    </td>
+                    <td class="tabular">
+                      <div>${b.sizeText} (${b.rowsText})</div>
+                      <div class="mono field-hint">${b.duration} · ${b.throughput}</div>
+                    </td>
+                    <td><span class="pill ${ok?'pill-success':'pill-warning'}">${b.statusLabel}</span></td>
+                    <td>
+                      <div class="flex-row">
+                        ${ok
+                          ? `<button class="btn btn-sm btn-primary" onclick="jumpToRestore('${b.id}')">恢复</button>`
+                          : `<button class="btn btn-sm" disabled title="未完成备份不可用于恢复">禁止恢复</button><button class="btn btn-sm btn-warning" onclick="applyPreset('backup_interrupted')">续接</button>`
+                        }
+                        <button class="btn btn-sm" onclick="openBackupManifestModal('${b.id}')">详情</button>
+                      </div>
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    function jumpToRestore(backupId) {
+      const bk = state.backups.find(b => b.id === backupId);
+      state.restoreWizard.selectedBackupId = backupId;
+      if (bk) state.restoreWizard.selectedTables = [...bk.tables];
+      state.restoreWizard.step = 2;
+      switchView('restore');
+    }
+
+    function openBackupManifestModal(backupId) {
+      const b = state.backups.find(x => x.id === backupId);
+      if (!b) return;
+      openModal(
+        `备份清单详情 · <span class="mono">${b.name}</span>`,
+        `
+          <div class="table-wrap">
+            <table>
+              <tbody>
+                <tr><th style="width:140px;">数据源</th><td class="mono">${b.source}</td></tr>
+                <tr><th>存储路径</th><td class="mono">${b.path}</td></tr>
+                <tr><th>备份模式</th><td>${b.modeLabel}</td></tr>
+                <tr><th>实测性能</th><td class="mono tabular">${b.sizeText} / ${b.rowsText} · 耗时 ${b.duration} · 吞吐 ${b.throughput}</td></tr>
+                <tr><th>包含表清单</th><td class="mono">${b.tables.join(', ')}</td></tr>
+                <tr><th>可恢复性校验</th><td><span class="pill ${b.status==='completed'?'pill-success':'pill-warning'}">${b.statusLabel}</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+          ${b.status !== 'completed' ? `
+            <div class="callout warn">
+              <div>已校验表：<span class="mono">${b.verifiedTables.join(', ')}</span>；剩余未落盘表：<span class="mono">${b.remainingTables.join(', ')}</span>。请先续接完成后再用于恢复。</div>
+            </div>
+          ` : ''}
+        `,
+        `
+          ${b.status === 'completed'
+            ? `<button class="btn btn-primary" onclick="closeModal();jumpToRestore('${b.id}')">从此备份恢复</button>`
+            : `<button class="btn btn-warning" onclick="closeModal();applyPreset('backup_interrupted')">前往续接备份</button>`
+          }
+          <button class="btn" onclick="closeModal()">关闭</button>
+        `
+      );
+    }
+
+    function renderSchedulesView() {
+      return `
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">定时计划与桌面托盘设置</h1>
+            <p class="page-subtitle">配置自动定时备份规则、关闭窗口行为与下次定时执行时间预览</p>
+          </div>
+          <div class="flex-row">
+            <button class="btn" onclick="openNewScheduleModal()">+ 新增定时规则</button>
+            <button class="btn ${state.schedulerPaused?'btn-primary':''}" onclick="toggleSchedulerPause()">${state.schedulerPaused ? '恢复全部定时调度' : '暂停全部定时调度'}</button>
+            <button class="btn btn-primary" onclick="minimizeToTray(true)">关闭主窗口并测试托盘</button>
+          </div>
+        </div>
+
+        <div class="callout warn">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--warning)" stroke-width="2" style="flex-shrink:0;margin-top:2px;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+          <div>
+            <strong>定时调度运行边界（非 Windows 后台服务）：</strong><br/>
+            点击主窗口右上角「×」关闭窗口后，BoltDump 留在系统托盘继续运行，<strong>到点仍会自动启动备份</strong>；但若<strong>彻底退出应用</strong>或<strong>注销/重启 Windows</strong>，定时备份将不再执行。
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">已配置的定时备份规则</h3>
+            <span class="mono tabular">最近一次将执行：<strong>${state.schedulerPaused ? '已暂停' : state.nextScheduleTime}</strong></span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>启用</th><th>规则名称与范围</th><th>目标位置</th><th>调度周期与未来预览</th><th>上次结果</th></tr></thead>
+              <tbody>
+                ${state.schedules.map((s, idx) => `
+                  <tr>
+                    <td>
+                      <input type="checkbox" ${s.enabled?'checked':''} onchange="toggleScheduleRule(${idx})" aria-label="启用规则 ${s.name}" />
+                    </td>
+                    <td>
+                      <div><strong>${s.name}</strong></div>
+                      <div class="field-hint">${s.source} · ${s.mode}</div>
+                    </td>
+                    <td class="mono" style="font-size:11.5px;">${s.storage}</td>
+                    <td>
+                      <div class="mono">${s.ruleText}</div>
+                      <div class="field-hint tabular">未来三次：${s.nextRuns.slice(0,2).join(' / ')}</div>
+                    </td>
+                    <td><span class="pill pill-success">${s.lastResult}</span></td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">关闭主窗口与系统托盘行为</h3>
+          </div>
+          <div class="form-grid">
+            <div class="form-field">
+              <label class="field-label">点击主窗口右上角「×」关闭按钮时</label>
+              <select class="select" onchange="state.closeBehavior=this.value">
+                <option value="ask" ${state.closeBehavior==='ask'?'selected':''}>每次弹出确认框（最小化到托盘 / 彻底退出）</option>
+                <option value="tray" ${state.closeBehavior==='tray'?'selected':''}>默认最小化到系统托盘（保持定时执行）</option>
+                <option value="exit" ${state.closeBehavior==='exit'?'selected':''}>直接确认彻底退出（停止所有定时任务）</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label class="field-label">托盘图标与通知提示</label>
+              <select class="select">
+                <option selected>显示下次定时时间、任务开始/完成及中断异常通知</option>
+                <option>仅任务中断或失败时弹出 Windows 通知</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function toggleScheduleRule(idx) {
+      state.schedules[idx].enabled = !state.schedules[idx].enabled;
+      const nextActive = state.schedules.find(s => s.enabled);
+      state.nextScheduleTime = nextActive ? nextActive.nextRuns[0] : '无启用规则';
+      state.nextScheduleRule = nextActive ? nextActive.name : '请先启用至少一条规则';
+      renderAll();
+    }
+
+    function renderShellChrome() {
+      const winEl = document.getElementById('appWindow');
+      const hintEl = document.getElementById('desktopEmptyHint');
+      const hintCard = document.getElementById('desktopEmptyCard');
+      const tbBtn = document.getElementById('taskbarAppBtn');
+      const tbLabel = document.getElementById('taskbarAppLabel');
+
+      winEl.classList.toggle('hidden-to-tray', !state.windowOpen || state.appExited);
+      tbBtn.classList.toggle('open', state.windowOpen && !state.appExited);
+      tbLabel.textContent = state.appExited ? 'BoltDump (已退出)' : state.windowOpen ? 'BoltDump' : 'BoltDump (托盘运行中)';
+
+      if (state.appExited) {
+        hintEl.classList.add('visible');
+        setHTML(hintCard, `
+          <h3 style="margin:0 0 8px;">BoltDump 已彻底退出</h3>
+          <p style="margin:0 0 14px;color:var(--text-secondary);">应用进程与系统托盘均已关闭，定时备份规则不会触发（不做 Windows 后台服务）。</p>
+          <button class="btn btn-primary" onclick="relaunchApp()">重新启动 BoltDump</button>
+        `);
+      } else if (!state.windowOpen) {
+        hintEl.classList.add('visible');
+        setHTML(hintCard, `
+          <h3 style="margin:0 0 8px;">主窗口已关闭，应用留在系统托盘运行</h3>
+          <p style="margin:0 0 14px;color:var(--text-secondary);">
+            托盘调度持续生效，下次定时：<strong>${state.schedulerPaused ? '已暂停' : state.nextScheduleTime}</strong>。<br/>
+            请点击右下角任务栏托盘按钮体验「模拟到点触发定时备份」或「打开主窗口」。
+          </p>
+          <div class="flex-row" style="justify-content:center;">
+            <button class="btn" onclick="state.trayPopupOpen=true;renderTrayPopup()">打开托盘菜单</button>
+            <button class="btn btn-primary" onclick="restoreFromTray()">恢复主窗口</button>
+          </div>
+        `);
+      } else {
+        hintEl.classList.remove('visible');
+      }
+
+      const ovBadge = document.getElementById('navBadgeOverview');
+      if (state.activeTask) {
+        ovBadge.style.display = 'inline-block';
+        if (state.activeTask.status === 'running') {
+          ovBadge.className = 'nav-badge active-run';
+          ovBadge.textContent = `${state.activeTask.progress}%`;
+        } else if (state.activeTask.status === 'interrupted' || state.activeTask.status === 'error') {
+          ovBadge.className = 'nav-badge warn';
+          ovBadge.textContent = '1 待处理';
+        } else {
+          ovBadge.style.display = 'none';
+        }
+      } else {
+        ovBadge.style.display = 'none';
+      }
+      document.getElementById('navBadgeHistory').textContent = state.backups.length;
+      document.getElementById('navSchedDot').className = `status-dot ${state.schedulerPaused ? 'dot-warn' : 'dot-ok'}`;
+
+      const taskMini = document.getElementById('statusTaskMini');
+      if (state.activeTask?.status === 'running') {
+        setHTML(taskMini, `<span class="status-dot dot-run"></span> ${state.activeTask.kind==='backup'?'备份':'恢复'}进行中 (${state.activeTask.progress}%)`);
+      } else if (state.activeTask?.status === 'interrupted') {
+        setHTML(taskMini, `<span class="status-dot dot-warn"></span> 1 个中断任务待续接`);
+      } else if (state.activeTask?.status === 'error') {
+        setHTML(taskMini, `<span class="status-dot dot-err"></span> 任务异常暂停`);
+      } else {
+        taskMini.textContent = '当前无运行中任务';
+      }
+
+      document.getElementById('statusNextRun').textContent = state.schedulerPaused
+        ? '下次定时：调度已暂停'
+        : `下次定时：${state.nextScheduleTime.slice(11)} (${formatDuration(state.countdownSeconds)} 后)`;
+
+      const trayDot = document.getElementById('trayStatusDot');
+      const trayLabel = document.getElementById('trayStatusLabel');
+      if (state.appExited) {
+        trayDot.className = 'status-dot dot-off';
+        trayLabel.textContent = '托盘 · 已退出';
+      } else if (state.activeTask?.status === 'running') {
+        trayDot.className = 'status-dot dot-run';
+        trayLabel.textContent = `托盘 · 执行中 ${state.activeTask.progress}%`;
+      } else if (state.activeTask?.status === 'interrupted' || state.activeTask?.status === 'error') {
+        trayDot.className = 'status-dot dot-warn';
+        trayLabel.textContent = '托盘 · 需关注/续接';
+      } else if (state.schedulerPaused) {
+        trayDot.className = 'status-dot dot-warn';
+        trayLabel.textContent = '托盘 · 调度已暂停';
+      } else {
+        trayDot.className = 'status-dot dot-ok';
+        trayLabel.textContent = `托盘 · 下次 ${state.nextScheduleTime.slice(11,16)}`;
+      }
+    }
+
+    function renderTrayPopup() {
+      const pop = document.getElementById('trayPopup');
+      pop.classList.toggle('open', state.trayPopupOpen);
+      if (!state.trayPopupOpen) return;
+
+      if (state.appExited) {
+        setHTML(pop, `
+          <div class="tray-popup-head">
+            <div class="flex-between"><strong>BoltDump 未运行</strong><span class="pill pill-neutral">已彻底退出</span></div>
+            <div class="field-hint" style="margin-top:4px;">应用已退出，定时备份停止触发。</div>
+          </div>
+          <div class="tray-menu-list">
+            <button class="tray-menu-item" onclick="relaunchApp()"><span>重新启动 BoltDump</span><span>↗</span></button>
+          </div>
+        `);
+        return;
+      }
+
+      const t = state.activeTask;
+      setHTML(pop, `
+        <div class="tray-popup-head">
+          <div class="flex-between">
+            <strong>BoltDump · 托盘调度</strong>
+            <span class="pill ${t?.status==='running'?'pill-info':state.schedulerPaused?'pill-warning':'pill-success'}">
+              ${t?.status==='running' ? `执行中 ${t.progress}%` : state.schedulerPaused ? '调度已暂停' : '常驻监听中'}
+            </span>
+          </div>
+          <div class="tray-next-box">
+            <div style="color:var(--text-muted);font-size:11px;">下次定时执行时间</div>
+            <div class="mono tabular" style="font-weight:700;font-size:12.5px;margin-top:2px;">
+              ${state.schedulerPaused ? '已暂停（不触发）' : `${state.nextScheduleTime}（${formatDuration(state.countdownSeconds)} 后）`}
+            </div>
+            <div class="field-hint" style="margin-top:2px;">${state.nextScheduleRule}</div>
+          </div>
+          ${t?.status === 'running' ? `
+            <div style="margin-top:8px;">
+              <div class="flex-between" style="font-size:11px;margin-bottom:3px;"><span>${t.currentTable}</span><span class="mono">${t.progress}%</span></div>
+              <div class="progress-track"><div class="progress-fill" style="width:${t.progress}%"></div></div>
+            </div>
+          ` : ''}
+        </div>
+        <div class="tray-menu-list">
+          <button class="tray-menu-item" onclick="restoreFromTray()"><span><strong>打开主窗口</strong></span><span>主界面</span></button>
+          ${t?.status === 'interrupted' ? `<button class="tray-menu-item" style="color:var(--warning);font-weight:600;" onclick="restoreFromTray();resumeActiveTask()"><span>续接未完成任务</span><span>断点</span></button>` : ''}
+          <button class="tray-menu-item" onclick="restoreFromTray();switchView('backup')"><span>立即新建手动备份</span><span>向导</span></button>
+          <button class="tray-menu-item" onclick="toggleSchedulerPause()"><span>${state.schedulerPaused ? '恢复定时调度' : '暂停定时调度'}</span><span>${state.schedulerPaused ? '已停' : '运行中'}</span></button>
+          <button class="tray-menu-item" style="color:var(--brand);font-weight:600;" ${state.schedulerPaused || !state.schedules.some(s=>s.enabled) || t?.status==='running'?'disabled':''} onclick="triggerScheduledFromTray()"><span>模拟到达定时点（托盘触发）</span><span>演示</span></button>
+          <div class="tray-divider"></div>
+          <button class="tray-menu-item danger" onclick="openExitConfirmModal()"><span>彻底退出 BoltDump（停止定时）</span><span>退出</span></button>
+        </div>
+      `);
+    }
+
+    function renderAll() {
+      renderShellChrome();
+      renderTrayPopup();
+      renderWorkspace();
+    }
+
+    setInterval(() => {
+      if (!state.appExited && !state.schedulerPaused && state.countdownSeconds > 0) {
+        state.countdownSeconds -= 1;
+        const el = document.getElementById('statusNextRun');
+        if (el) el.textContent = `下次定时：${state.nextScheduleTime.slice(11)} (${formatDuration(state.countdownSeconds)} 后)`;
+      }
+    }, 1000);
+
+    renderAll();
+  </script>
+</body>
+</html>

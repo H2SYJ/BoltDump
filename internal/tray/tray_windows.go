@@ -4,7 +4,6 @@ package tray
 
 import (
 	"context"
-	"os/exec"
 	"runtime"
 	"syscall"
 	"unsafe"
@@ -75,13 +74,13 @@ type notifyIconData struct {
 }
 
 type Controller struct {
-	address   string
+	quit      func()
 	open      func()
 	hwnd      uintptr
 	className *uint16
 }
 
-func New(address string, open func()) *Controller { return &Controller{address: address, open: open} }
+func New(open, quit func()) *Controller { return &Controller{open: open, quit: quit} }
 
 func (c *Controller) Run(ctx context.Context) {
 	runtime.LockOSThread()
@@ -135,7 +134,30 @@ func (c *Controller) removeIcon() {
 }
 
 func (c *Controller) windowProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
-	if message == wmTray && (uint32(lParam) == wmLButtonUp || uint32(lParam) == wmRButtonUp) {
+	if message == wmTray && uint32(lParam) == wmRButtonUp {
+		menu, _, _ := user32.NewProc("CreatePopupMenu").Call()
+		defer user32.NewProc("DestroyMenu").Call(menu)
+		for i, label := range []string{"打开主窗口", "彻底退出…"} {
+			p, _ := syscall.UTF16PtrFromString(label)
+			user32.NewProc("AppendMenuW").Call(menu, 0, uintptr(i+1), uintptr(unsafe.Pointer(p)))
+		}
+		var pt point
+		user32.NewProc("GetCursorPos").Call(uintptr(unsafe.Pointer(&pt)))
+		user32.NewProc("SetForegroundWindow").Call(hwnd)
+		choice, _, _ := user32.NewProc("TrackPopupMenu").Call(menu, 0x102, uintptr(pt.x), uintptr(pt.y), 0, hwnd, 0)
+		if choice == 1 {
+			c.open()
+		} else if choice == 2 {
+			msg, _ := syscall.UTF16PtrFromString("彻底退出将停止运行中的任务和定时调度。确定退出？")
+			title, _ := syscall.UTF16PtrFromString("BoltDump")
+			yes, _, _ := user32.NewProc("MessageBoxW").Call(hwnd, uintptr(unsafe.Pointer(msg)), uintptr(unsafe.Pointer(title)), 0x124)
+			if yes == 6 {
+				c.quit()
+			}
+		}
+		return 0
+	}
+	if message == wmTray && uint32(lParam) == wmLButtonUp {
 		if c.open != nil {
 			c.open()
 		}
@@ -147,8 +169,4 @@ func (c *Controller) windowProc(hwnd uintptr, message uint32, wParam, lParam uin
 	}
 	ret, _, _ := defWindowProc.Call(hwnd, uintptr(message), wParam, lParam)
 	return ret
-}
-
-func Open(address string) {
-	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", address).Start()
 }
