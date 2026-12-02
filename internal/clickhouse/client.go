@@ -49,16 +49,46 @@ type Client struct {
 	http     *http.Client
 }
 
-func NewClient(cfg Config) (*Client, error) {
+func Normalize(cfg Config) (Config, error) {
 	raw := strings.TrimSpace(cfg.URL)
 	if raw == "" {
 		raw = "http://127.0.0.1:8123"
 	}
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return nil, fmt.Errorf("invalid ClickHouse URL %q", cfg.URL)
+	if err != nil || u.Hostname() == "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return Config{}, errors.New("连接地址无效，请检查协议、主机与端口")
 	}
-	return &Client{baseURL: u, username: cfg.Username, password: cfg.Password, http: &http.Client{Timeout: 0}}, nil
+	if u.Scheme == "clickhouse" {
+		u.Scheme = "http"
+		if u.User != nil {
+			cfg.Username = u.User.Username()
+			if p, ok := u.User.Password(); ok {
+				cfg.Password = p
+			}
+			u.User = nil
+		}
+		if db := strings.TrimPrefix(u.Path, "/"); db != "" {
+			if !validIdentifier(db) {
+				return Config{}, errors.New("数据库名称无效")
+			}
+			cfg.Database = db
+		}
+		u.Path = ""
+		u.RawPath = ""
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+		return Config{}, errors.New("请使用 HTTP、HTTPS 或 clickhouse:// 地址")
+	}
+	cfg.URL = u.String()
+	return cfg, nil
+}
+func NewClient(cfg Config) (*Client, error) {
+	cfg, err := Normalize(cfg)
+	if err != nil {
+		return nil, err
+	}
+	u, _ := url.Parse(cfg.URL)
+	return &Client{baseURL: u, username: cfg.Username, password: cfg.Password, http: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
 func (c *Client) RequireAtomicDatabase(ctx context.Context, db string) error {
@@ -110,6 +140,15 @@ func (c *Client) Name() string {
 	return fmt.Sprintf("clickhouse-http:%x", sha256.Sum256([]byte(c.baseURL.String())))
 }
 
+// BackupOrigin identifies a saved profile, endpoint and account. Passwords are
+// deliberately excluded: rotation doesn't change the principal or publish a verifier.
+func (c *Client) BackupOrigin(profileID string) string {
+	if profileID == "" {
+		return ""
+	}
+	return fmt.Sprintf("profile-v1:%x", sha256.Sum256([]byte(profileID+"\x00"+c.baseURL.String()+"\x00"+c.username)))
+}
+
 func quoteIdentifier(value string) string {
 	return "`" + strings.ReplaceAll(value, "`", "``") + "`"
 }
@@ -146,12 +185,29 @@ func (c *Client) request(ctx context.Context, query string, body io.Reader) (*ht
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, http.ErrSchemeMismatch) {
+			return nil, errors.New("HTTPS 请求收到 HTTP 响应；请检查协议和端口")
+		}
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			return nil, fmt.Errorf("连接失败：%w", ue.Err)
+		}
+		return nil, errors.New("ClickHouse 连接失败")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
-		message, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
-		return nil, fmt.Errorf("ClickHouse returned %s: %s", resp.Status, strings.TrimSpace(string(message)))
+		// Do not apply the toast's display limit to the diagnostic. Keep a
+		// separate resource guard for malformed or unbounded HTTP responses;
+		// never present a partial (potentially unredactable) body as complete.
+		const maxDiagnostic = 8 << 20
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxDiagnostic+1))
+		if readErr != nil {
+			return nil, fmt.Errorf("ClickHouse HTTP %d：错误正文未完整接收", resp.StatusCode)
+		}
+		if len(body) > maxDiagnostic {
+			return nil, fmt.Errorf("ClickHouse HTTP %d：错误正文超过 8 MiB 安全上限，未保存正文", resp.StatusCode)
+		}
+		return nil, fmt.Errorf("ClickHouse HTTP %d %s: %s", resp.StatusCode, http.StatusText(resp.StatusCode), c.safeMessage(strings.TrimSpace(string(body))))
 	}
 	return resp, nil
 }

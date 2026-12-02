@@ -26,11 +26,14 @@ import (
 var pages embed.FS
 
 type Config struct {
+	Profiles    []Profile         `json:"profiles"`
+	Active      string            `json:"active"`
 	ClickHouse  clickhouse.Config `json:"clickhouse"`
 	Destination string            `json:"destination"`
 	Schedules   []model.Schedule  `json:"schedules"`
 }
 type App struct {
+	journal   journal
 	cfg       Config
 	path      string
 	mu        sync.RWMutex
@@ -40,8 +43,6 @@ type App struct {
 	server    *http.Server
 	ctx       context.Context
 	cancel    context.CancelFunc
-	Quit      chan struct{}
-	once      sync.Once
 }
 
 func New() (*App, error) {
@@ -49,7 +50,7 @@ func New() (*App, error) {
 	if e != nil {
 		return nil, e
 	}
-	a := &App{path: filepath.Join(dir, "BoltDump", "config.json"), Quit: make(chan struct{})}
+	a := &App{path: filepath.Join(dir, "BoltDump", "config.json")}
 	a.ctx, a.cancel = context.WithCancel(context.Background())
 	data, e := os.ReadFile(a.path)
 	if e == nil {
@@ -59,7 +60,14 @@ func New() (*App, error) {
 	} else if !os.IsNotExist(e) {
 		return nil, e
 	}
-	a.sched = scheduler.New(func(ctx context.Context, r model.BackupRequest) error {
+	if e = a.initProfiles(); e != nil {
+		return nil, e
+	}
+	if e = a.journal.open(filepath.Join(filepath.Dir(a.path), "events.json")); e != nil {
+		return nil, e
+	}
+	a.sched = scheduler.New(func(ctx context.Context, r model.BackupRequest) (err error) {
+		defer func() { a.journal.record("定时备份", err) }()
 		if !a.operation.TryLock() {
 			return errors.New("另一任务正在运行")
 		}
@@ -78,20 +86,28 @@ func New() (*App, error) {
 func (a *App) config() Config { a.mu.RLock(); defer a.mu.RUnlock(); return a.cfg }
 func (a *App) msg(s string)   { a.mu.Lock(); defer a.mu.Unlock(); a.progress = s }
 func (a *App) services() (*backup.Service, *restore.Service, error) {
-	cfg := a.config().ClickHouse
-	if cfg.Password == "" {
+	return a.servicesFor(a.config().Active)
+}
+func (a *App) servicesFor(id string) (*backup.Service, *restore.Service, error) {
+	c := a.config()
+	p, ok := c.profile(id)
+	if !ok {
+		return nil, nil, errors.New("连接不存在")
+	}
+	cfg := p.Connection
+	if cfg.Password == "" && id == "legacy" {
 		cfg.Password = os.Getenv("BOLTDUMP_PASSWORD")
 	}
 	client, e := clickhouse.NewClient(cfg)
 	if e != nil {
 		return nil, nil, e
 	}
-	b := backup.NewService(nil, client, func(p backup.Progress) { a.msg(fmt.Sprintf("%d/%d · %s %s", p.Done, p.Total, p.Table, p.Message)) })
+	b := backup.NewService(nil, client, client.BackupOrigin(id), func(p backup.Progress) { a.msg(fmt.Sprintf("%d/%d · %s %s", p.Done, p.Total, p.Table, p.Message)) })
 	r := restore.NewService(client, func(p restore.Progress) { a.msg(fmt.Sprintf("%d/%d · %s %s", p.Done, p.Total, p.Table, p.Message)) })
 	return b, r, nil
 }
 func (a *App) backup(ctx context.Context, r model.BackupRequest) (model.BackupManifest, error) {
-	b, _, e := a.services()
+	b, _, e := a.servicesFor(r.ProfileID)
 	if e != nil {
 		return model.BackupManifest{}, e
 	}
@@ -125,6 +141,13 @@ func (a *App) Stop(ctx context.Context) error {
 }
 func (a *App) api(w http.ResponseWriter, r *http.Request) {
 	out, e := a.route(w, r)
+	if category := map[string]string{"/api/config": "配置", "/api/tables": "连接", "/api/backups": "备份", "/api/restores": "恢复", "/api/resume": "续接", "/api/schedules": "定时规则", "/api/profile": "连接设置"}[r.URL.Path]; category != "" && r.Method == "POST" {
+		result := e
+		if task, ok := out.(model.RestoreTask); ok && e == nil && task.Status == model.RestorePreflight {
+			result = errors.New("存在同名表，已在写入前停止")
+		}
+		a.journal.record(category, result)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if e != nil {
 		w.WriteHeader(400)
@@ -137,8 +160,9 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 	if r.Method == "GET" {
 		switch r.URL.Path {
 		case "/api/config":
-			cfg.ClickHouse.Password = ""
-			return cfg, nil
+			return cfg.sanitized(true), nil
+		case "/api/logs":
+			return a.journal.list(), nil
 		case "/api/status":
 			a.mu.RLock()
 			defer a.mu.RUnlock()
@@ -163,36 +187,55 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 	if r.Method != "POST" {
 		return nil, errors.New("POST required")
 	}
-	if r.URL.Path == "/api/quit" {
-		a.once.Do(func() { close(a.Quit) })
-		return true, nil
+
+	if r.URL.Path == "/api/validation" {
+		var key string
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&key); err != nil {
+			return nil, err
+		}
+		if msg, ok := validation[key]; ok {
+			a.journal.record("操作提示", errors.New(msg))
+			return true, nil
+		}
+		return nil, errors.New("未知提示")
 	}
 	if !a.operation.TryLock() {
 		return nil, errors.New("另一任务正在运行")
 	}
 	defer a.operation.Unlock()
+	cfg = a.config()
 	decode := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode
 	switch r.URL.Path {
+	case "/api/profile":
+		var cmd profileCommand
+		if e := decode(&cmd); e != nil {
+			return nil, e
+		}
+		return a.changeProfile(cfg, cmd)
 	case "/api/config":
 		var c Config
 		if e := decode(&c); e != nil {
 			return nil, e
 		}
-		if _, e := clickhouse.NewClient(c.ClickHouse); e != nil {
-			return nil, e
-		}
+
 		if !filepath.IsAbs(c.Destination) {
 			return nil, errors.New("请选择绝对目录或 UNC 路径")
 		}
-		c.Schedules = cfg.Schedules
-		if c.ClickHouse.Password == "" && c.ClickHouse.Username == cfg.ClickHouse.Username && c.ClickHouse.URL == cfg.ClickHouse.URL {
-			c.ClickHouse.Password = cfg.ClickHouse.Password
-		}
-		return true, a.save(c)
+		cfg.Destination = c.Destination
+		p, _ := cfg.profile(cfg.Active)
+		return a.changeProfile(cfg, profileCommand{Action: "save", ID: p.ID, Name: p.Name, Remember: p.Remember, Connection: c.ClickHouse})
 	case "/api/schedules":
 		var schedules []model.Schedule
 		if e := decode(&schedules); e != nil {
 			return nil, e
+		}
+		for i := range schedules {
+			if schedules[i].Backup.ProfileID == "" {
+				schedules[i].Backup.ProfileID = cfg.Active
+			}
+			if _, ok := cfg.profile(schedules[i].Backup.ProfileID); !ok {
+				return nil, errors.New("规则连接不存在")
+			}
 		}
 		for _, s := range schedules {
 			if s.Hour < 0 || s.Hour > 23 || s.Minute < 0 || s.Minute > 59 || s.Backup.Database == "" || !filepath.IsAbs(s.Backup.Destination) {
@@ -216,10 +259,14 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		if err := decode(&c); err != nil {
 			return nil, err
 		}
+		c, err := clickhouse.Normalize(c)
+		if err != nil {
+			return nil, err
+		}
 		if c.Password == "" && c.URL == cfg.ClickHouse.URL && c.Username == cfg.ClickHouse.Username {
 			c.Password = cfg.ClickHouse.Password
 		}
-		if c.Password == "" {
+		if c.Password == "" && cfg.Active == "legacy" && c.URL == cfg.ClickHouse.URL && c.Username == cfg.ClickHouse.Username {
 			c.Password = os.Getenv("BOLTDUMP_PASSWORD")
 		}
 		client, err := clickhouse.NewClient(c)
@@ -236,6 +283,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		if e := decode(&req); e != nil {
 			return nil, e
 		}
+		req.ProfileID = cfg.Active
 		req.Destination = cfg.Destination
 		return a.backup(a.ctx, req)
 	case "/api/restores":
@@ -269,8 +317,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 	return nil, errors.New("unknown action")
 }
 func (a *App) save(c Config) error {
-	disk := c
-	disk.ClickHouse.Password = ""
+	disk := c.sanitized(false)
 	if e := storage.AtomicWriteJSON(a.path, disk); e != nil {
 		return e
 	}

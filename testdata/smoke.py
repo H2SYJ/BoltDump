@@ -45,6 +45,7 @@ container = docker(
     "127.0.0.1::8123",
     "-e",
     "CLICKHOUSE_PASSWORD=" + password,
+    "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1",  # disposable row-policy fixture
     "clickhouse/clickhouse-server:25.3-alpine",
 )
 try:
@@ -114,7 +115,7 @@ try:
                 },
             )
             assert (
-                password not in (pathlib.Path(tmp) / "BoltDump/config.json").read_text()
+                password not in (pathlib.Path(tmp) / "BoltDump/config.json").read_text(encoding="utf-8")
             )
             req = {"database": "default", "tables": ["events", "other"]}
             for target, expected in [("target", "1,2"), ("filtered", "2")]:
@@ -209,7 +210,7 @@ try:
             # Simulate restart at the rename/checkpoint boundary. UUID, not the
             # presence of a same-name table, must identify our prior commit.
             taskfile = pathlib.Path(tmp) / "restores" / r["id"] / "task.json"
-            task = json.loads(taskfile.read_text())
+            task = json.loads(taskfile.read_text(encoding="utf-8"))
             task["status"] = "running"
             task["tables"][1]["status"] = "in_progress"
             task["restored"] = []
@@ -227,6 +228,41 @@ try:
             m["status"] = "running"
             m["tables"][1]["status"] = "in_progress"
             manifest_file.write_text(json.dumps(m))
+            # Same endpoint, different visible rows. Neither another saved profile
+            # nor editing the original profile's account may change this checkpoint.
+            sql("CREATE USER limited IDENTIFIED BY 'test-only'")
+            sql("GRANT SELECT ON default.* TO limited")
+            sql("CREATE ROW POLICY limited_other ON default.other FOR SELECT USING id=1 TO limited")
+            sql("CREATE ROW POLICY original_other ON default.other FOR SELECT USING 1 TO default")
+            assert sql("SELECT count() FROM default.other") == "2"
+            assert local_http(url + "/?query=SELECT%20id%20FROM%20default.other", b"", {
+                "X-ClickHouse-User": "limited", "X-ClickHouse-Key": "test-only"}).strip() == b"1"
+            original = api("config")
+            orig_id = original["active"]
+            limited = {"url": url, "username": "limited", "password": "test-only"}
+            api("profile", {"action":"save", "name":"limited", "connection":limited})
+            checkpoint = manifest_file.parent
+            (checkpoint / "tables" / "other.jsonl").unlink()
+            (checkpoint / "tables" / "other.jsonl.part").write_bytes(b"unfinished row")
+            def snapshot():
+                return {p.relative_to(checkpoint): p.read_bytes() for p in checkpoint.rglob('*') if p.is_file()}
+            def must_refuse(reason):
+                before = snapshot()
+                try:
+                    api("resume", {"kind":"backup", "id":m["id"]})
+                except AssertionError as e:
+                    assert reason in str(e), str(e)
+                else:
+                    raise AssertionError("unsafe backup continuation accepted")
+                assert snapshot() == before
+            must_refuse("不是备份的原连接")
+            name = next(p["name"] for p in original["profiles"] if p["id"] == orig_id)
+            api("profile", {"action":"save", "id":orig_id, "name":name, "connection":limited})
+            must_refuse("不是备份的原连接")
+            api("profile", {"action":"save", "id":orig_id, "name":name, "connection":{**original["clickhouse"], "password":password}})
+            manifest_file.write_text(json.dumps({k:v for k,v in m.items() if k != "origin"}))
+            must_refuse("清单缺少原连接身份")
+            manifest_file.write_text(json.dumps(m))
             sql("DROP TABLE default.events")
             try:
                 api("restores", restore)
@@ -238,9 +274,18 @@ try:
                 api("resume", {"kind": "backup", "id": m["id"]})["status"]
                 == "completed"
             )
+            assert [json.loads(line)["id"] for line in (checkpoint / "tables" / "other.jsonl").read_text().splitlines()] in (["2"], [2])
+            print("PASS resume: different profile/account and legacy manifest rejected unchanged; original visible row restored")
             assert len(api("history")["backups"]) == 2
-            api("quit", {})
-            assert proc.wait(timeout=12) == 0
+            # Use only the disposable loopback ClickHouse, never a production address.
+            sql("CREATE DATABASE profiles_test")
+            sql("CREATE TABLE profiles_test.unique_table (id UInt8) ENGINE=Memory")
+            for db, names in [("profiles_test", ["unique_table"]), ("default", ["other"])]:
+                dsn = f"clickhouse://default:{password}@{urllib.parse.urlsplit(url).netloc}/{db}"
+                cfg = api("profile", {"action":"save", "name":db, "remember":db=="profiles_test", "connection":{"url":dsn}})
+                assert api("tables", cfg["clickhouse"]) == names
+            assert password not in (pathlib.Path(tmp) / "BoltDump/config.json").read_text(encoding="utf-8")
+            assert password not in (pathlib.Path(tmp) / "BoltDump/events.json").read_text(encoding="utf-8")
         finally:
             if proc.poll() is None:
                 proc.kill()
