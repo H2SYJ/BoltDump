@@ -187,7 +187,17 @@ func (c *Client) request(ctx context.Context, query string, body io.Reader) (*ht
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		// Do not apply the toast's display limit to the diagnostic. Keep a
+		// separate resource guard for malformed or unbounded HTTP responses;
+		// never present a partial (potentially unredactable) body as complete.
+		const maxDiagnostic = 8 << 20
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxDiagnostic+1))
+		if readErr != nil {
+			return nil, fmt.Errorf("ClickHouse HTTP %d：错误正文未完整接收", resp.StatusCode)
+		}
+		if len(body) > maxDiagnostic {
+			return nil, fmt.Errorf("ClickHouse HTTP %d：错误正文超过 8 MiB 安全上限，未保存正文", resp.StatusCode)
+		}
 		return nil, fmt.Errorf("ClickHouse HTTP %d %s: %s", resp.StatusCode, http.StatusText(resp.StatusCode), c.safeMessage(strings.TrimSpace(string(body))))
 	}
 	return resp, nil
