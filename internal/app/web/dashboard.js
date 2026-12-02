@@ -27,11 +27,32 @@ function status(t){return labels[t.status]||t.status;}
 function pathOf(m){return state.destination.replace(/[\\/]$/,'')+'\\backups\\'+m.id;}
 function ready(m){return m.status==='completed'&&m.tables?.length&&m.tables.every(t=>t.status==='completed'&&t.createSql&&t.dataFile);}
 function pick(m){state.selected=m;$('selectedVersion').textContent=`版本：${m.id} · 源库：${m.database}`;steps('restore',2);show('restore');}
-function report(t){state.report=t;const manifest=state.backups.find(m=>pathOf(m)===t.backupPath);const conflicts=t.conflicts||[];$('report').replaceChildren(node('p',`目标：${t.targetDatabase} · ${status(t)}${t.error?' · '+t.error:''}`,conflicts.length?'callout warn':'callout info'),table(['表','备份清单行数','恢复结果'],(manifest?.tables||t.tables||[]).map(src=>{const row=t.tables?.find(r=>r.name===src.name);return [src.name,src.rows??'—',t.skipped?.includes(src.name)?'已跳过，未改动':t.restored?.includes(src.name)?'已恢复':conflicts.includes(src.name)?'目标已有同名表':row?status(row):'未写入'];})));$('skip').hidden=t.status!=='preflight'||!conflicts.length;steps('restore',3);show('restore');}
+function report(t){
+  state.report=t;
+  const manifest=state.backups.find(m=>pathOf(m)===t.backupPath);
+  const conflicts=t.conflicts||[];
+  const rows=t.tables.map(row=>{
+    const expected=row.backupRows??manifest?.tables.find(m=>m.name===row.name)?.rows;
+    const actual=row.targetRows;
+    const conflict=conflicts.includes(row.name);
+    const restored=t.restored?.includes(row.name);
+    const result=row.skipped?'已跳过，未写入':restored?'已恢复':conflict?'目标已有同名表':status(row);
+    let verdict='未核验';
+    if(row.skipped) verdict='未写入，不作恢复核验';
+    else if(row.countError) verdict='未核验：目标行数读取失败';
+    else if(actual!=null && expected!=null && (restored||conflict)){
+      const same=String(actual)===String(expected);
+      verdict=restored?(same?'行数核验通过':'行数核验不一致'):(same?'预检：行数相同，未写入':'预检：行数不同，未写入');
+    }
+    return [row.name,expected??'未知',actual??'未知',result,verdict];
+  });
+  $('report').replaceChildren(node('p','目标：'+t.targetDatabase+' · '+status(t)+(t.error?' · '+t.error:''),conflicts.length?'callout warn':'callout info'),table(['表','备份清单行数','目标实测行数','恢复结果','核验结论'],rows));
+  $('skip').hidden=t.status!=='preflight'||!conflicts.length;steps('restore',3);show('restore');
+}
 async function runJob(label,work,after){if(state.pending||state.busy)throw Error('另一任务正在运行');state.pending=label;show('overview');$('activeTask').textContent=label;try{const result=await work();await refresh(true);after(result);}finally{state.pending='';await refresh(true);}}
 $('startBackup').onclick=()=>runJob('正在启动备份…',async()=>{const req=request();await save();return api('backups',req);},()=>show('history'));
 function restore(policy){const target=$('target').value.trim();if(!target)throw Error('请输入已存在的 Atomic 目标库');return runJob('正在预检并恢复…',()=>api('restores',{backupPath:pathOf(state.selected),targetDatabase:target,policy}),report);}
-$('choose').onclick=()=>steps('restore',1);$('startRestore').onclick=()=>restore('stop');$('retarget').onclick=()=>steps('restore',state.selected?2:1);$('skip').onclick=()=>modal('确认跳过同名表？',`以下表保持原样，不覆盖、不追加：${state.report.conflicts.join('、')}。其余表继续恢复。`,()=>restore('skip'));
+$('choose').onclick=()=>steps('restore',1);$('startRestore').onclick=()=>restore('stop');$('retarget').onclick=()=>steps('restore',state.selected?2:1);$('skip').onclick=()=>modal('确认跳过同名表？',`以下表保持原样，不覆盖、不追加：${state.report.tables.filter(r=>state.report.conflicts.includes(r.name)).map(r=>r.name+'（目标 '+(r.targetRows??'未知')+' 行 / 备份 '+(r.backupRows??'未知')+' 行）').join('、')}。其余表继续恢复。`,()=>restore('skip'));
 function resume(kind,item){return runJob('正在核验断点…',()=>api('resume',{kind,id:item.id,path:item.backupPath||pathOf(item)}),kind==='restore'?report:()=>show('history'));}
 function backupRows(filter=''){return state.backups.filter(m=>`${m.id} ${m.database}`.toLowerCase().includes(filter.toLowerCase())).map(m=>[`${m.database} · ${m.id}`,new Date(m.createdAt).toLocaleString(),m.dateRange?'日期范围':'全量',`${m.tables?.length||0} 表 · ${(m.tables||[]).reduce((n,t)=>n+t.rows,0)} 行`,ready(m)?'已完成 · 可恢复':`不可恢复 · ${m.error||status(m)}`,ready(m)?action('选择此版本',()=>pick(m)):action('续接备份',()=>resume('backup',m))]);}
 const columns=['源库 / 版本','创建时间','模式','数据量','状态','操作'];

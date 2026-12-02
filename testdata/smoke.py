@@ -170,6 +170,10 @@ try:
                 r = api("restores", restore)
                 duration = time.perf_counter() - start
                 assert r["status"] == "completed"
+                n = len(expected.split(","))
+                assert all(row["targetRows"] == row["backupRows"] == str(n) for row in r["tables"])
+                saved = next(task for task in api("history")["restores"] if task["id"] == r["id"])
+                assert saved["tables"] == r["tables"]
                 print(
                     "restore",
                     target,
@@ -190,14 +194,18 @@ try:
                         == expected
                     )
                 sql("DROP TABLE " + target + ".other")
-                assert api("restores", restore)["status"] == "preflight"
+                sql("INSERT INTO {db:Identifier}.events VALUES (99,'2024-02-01 00:00:00')", db=target)
+                stopped = api("restores", restore)
+                assert stopped["status"] == "preflight"
+                conflict = next(row for row in stopped["tables"] if row["name"] == "events")
+                assert (conflict["backupRows"], conflict["targetRows"]) == (str(n), str(n + 1))
                 assert sql("EXISTS TABLE " + target + ".other") == "0"
                 restore["policy"] = "skip"
                 r = api("restores", restore)
                 assert r["skipped"] == ["events"] and r["restored"] == ["other"]
                 assert sql(
                     "SELECT count() FROM {db:Identifier}.events", db=target
-                ) == str(len(expected.split(",")))
+                ) == str(n + 1)
             # Simulate restart at the rename/checkpoint boundary. UUID, not the
             # presence of a same-name table, must identify our prior commit.
             taskfile = pathlib.Path(tmp) / "restores" / r["id"] / "task.json"

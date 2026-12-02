@@ -274,6 +274,24 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 	return rows, bytes, nil
 }
 
+// CountRows observes the named target, not the backup or staging table.
+func (c *Client) CountRows(ctx context.Context, db, table string) (int64, error) {
+	name, err := qualified(db, table)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := c.request(ctx, "SELECT count() FROM "+name+" FORMAT TabSeparated", nil)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 128))
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(strings.TrimSpace(string(body)), 10, 64)
+}
+
 func (c *Client) ExistingTables(ctx context.Context, database string) (map[string]bool, error) {
 	tables, err := c.ListTables(ctx, database)
 	if err != nil {

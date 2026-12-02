@@ -33,6 +33,7 @@ type ProgressFunc func(Progress)
 type RestoreSource interface {
 	clickhouse.Source
 	RequireAtomicDatabase(context.Context, string) error
+	CountRows(context.Context, string, string) (int64, error)
 }
 
 type Service struct {
@@ -87,8 +88,10 @@ func (s *Service) Start(ctx context.Context, request model.RestoreRequest) (mode
 		Tables: make([]model.RestoreTable, 0, len(manifest.Tables)),
 	}
 	for _, table := range manifest.Tables {
-		state := model.RestoreTable{Name: table.Name, Status: model.TablePending}
+		rows := table.Rows
+		state := model.RestoreTable{Name: table.Name, Status: model.TablePending, BackupRows: &rows}
 		if existing[table.Name] {
+			s.observeRows(ctx, request.TargetDB, &state)
 			task.Conflicts = append(task.Conflicts, table.Name)
 			if request.Policy == model.ConflictSkip {
 				state.Status = model.TableCompleted
@@ -266,6 +269,16 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		}
 		s.emit(Progress{ID: task.ID, Status: task.Status, Table: state.Name, Done: done, Total: len(task.Tables), Message: "已恢复"})
 	}
+	// Reconcile committed targets after normal execution and checkpoint recovery.
+	for i := range task.Tables {
+		row := &task.Tables[i]
+		if m := findManifestTable(manifest, row.Name); m != nil {
+			row.BackupRows = &m.Rows
+		}
+		if !row.Skipped {
+			s.observeRows(ctx, task.TargetDB, row)
+		}
+	}
 	task.Status = model.RestoreCompleted
 	task.UpdatedAt = time.Now().UTC()
 	if err := store.SaveRestoreTask(task); err != nil {
@@ -273,6 +286,19 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 	}
 	s.emit(Progress{ID: task.ID, Status: task.Status, Done: done, Total: len(task.Tables), Message: "恢复完成"})
 	return task, nil
+}
+
+// A failed read is not a failed write: retain the restore checkpoint and report unknown.
+func (s *Service) observeRows(ctx context.Context, db string, row *model.RestoreTable) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	row.TargetRows, row.CountError = nil, ""
+	n, err := s.Source.CountRows(ctx, db, row.Name)
+	if err != nil {
+		row.CountError = err.Error()
+		return
+	}
+	row.TargetRows = &n
 }
 
 func (s *Service) paused(store *storage.Store, task model.RestoreTask, err error) (model.RestoreTask, error) {
