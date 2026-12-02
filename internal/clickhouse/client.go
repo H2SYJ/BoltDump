@@ -61,6 +61,33 @@ func NewClient(cfg Config) (*Client, error) {
 	return &Client{baseURL: u, username: cfg.Username, password: cfg.Password, http: &http.Client{Timeout: 0}}, nil
 }
 
+func (c *Client) RequireAtomicDatabase(ctx context.Context, db string) error {
+	if !validIdentifier(db) {
+		return errors.New("invalid database name")
+	}
+	var engine string
+	err := c.queryJSONLines(ctx, "SELECT engine FROM system.databases WHERE name="+quoteLiteral(db), func(line []byte) error {
+		var row struct {
+			Engine string `json:"engine"`
+		}
+		if err := json.Unmarshal(line, &row); err != nil {
+			return err
+		}
+		engine = row.Engine
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if engine == "" {
+		return fmt.Errorf("target database %q does not exist", db)
+	}
+	if engine != "Atomic" {
+		return fmt.Errorf("restore requires Atomic database, target database %q has engine %s", db, engine)
+	}
+	return nil
+}
+
 func (c *Client) TableUUID(ctx context.Context, db, table string) (string, error) {
 	if !validIdentifier(db) || !validIdentifier(table) {
 		return "", errors.New("invalid identifier")

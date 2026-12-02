@@ -79,7 +79,8 @@ try:
     )
     sql("CREATE TABLE default.other AS default.events")
     sql("INSERT INTO default.other SELECT * FROM default.events")
-    sql("CREATE DATABASE target")
+    sql("CREATE DATABASE non_atomic ENGINE=Memory")
+    sql("CREATE DATABASE target ENGINE=Atomic")
     sql("CREATE DATABASE filtered")
     with tempfile.TemporaryDirectory() as tmp:
         proc = subprocess.Popen(
@@ -141,6 +142,30 @@ try:
                     "backupPath": str(pathlib.Path(tmp) / "backups" / m["id"]),
                     "targetDatabase": target,
                 }
+                if target == "target":
+                    for db, message in [
+                        ("missing_db", "does not exist"),
+                        ("non_atomic", "has engine Memory"),
+                    ]:
+                        try:
+                            api("restores", {**restore, "targetDatabase": db})
+                        except AssertionError as e:
+                            assert message in str(e), str(e)
+                        else:
+                            raise AssertionError(f"accepted unsupported target {db}")
+                        assert (
+                            sql(
+                                "SELECT count() FROM system.tables WHERE database={db:String}",
+                                db=db,
+                            )
+                            == "0"
+                        )
+                    assert (
+                        sql(
+                            "SELECT count() FROM system.databases WHERE name='missing_db'"
+                        )
+                        == "0"
+                    )
                 start = time.perf_counter()
                 r = api("restores", restore)
                 duration = time.perf_counter() - start

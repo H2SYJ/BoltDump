@@ -2,6 +2,7 @@ package restore
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"testing"
@@ -13,9 +14,12 @@ import (
 )
 
 type conflictSource struct {
+	dbErr    error
 	existing map[string]bool
 	executed int
 }
+
+func (f *conflictSource) RequireAtomicDatabase(context.Context, string) error { return f.dbErr }
 
 func (f *conflictSource) Name() string                                         { return "fake" }
 func (f *conflictSource) ListTables(context.Context, string) ([]string, error) { return nil, nil }
@@ -44,6 +48,30 @@ func testBackup(t *testing.T) (string, string) {
 		t.Fatal(err)
 	}
 	return root, store.BackupDir(id)
+}
+
+func TestInvalidTargetStopsStartAndResume(t *testing.T) {
+	root, path := testBackup(t)
+	src := &conflictSource{dbErr: errors.New("invalid target")}
+	svc := NewService(src, nil)
+	ctx := context.Background()
+	if _, err := svc.Start(ctx, model.RestoreRequest{BackupPath: path, TargetDB: "target"}); !errors.Is(err, src.dbErr) {
+		t.Fatalf("start: %v", err)
+	}
+	store, err := storage.NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := model.RestoreTask{ID: "restore-test", Endpoint: src.Name(), BackupPath: path, TargetDB: "target", Status: model.RestorePaused, Tables: []model.RestoreTable{{Name: "events", Status: model.TablePending}}}
+	if err := store.SaveRestoreTask(task); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Resume(ctx, path, task.ID); !errors.Is(err, src.dbErr) {
+		t.Fatalf("resume: %v", err)
+	}
+	if src.executed != 0 {
+		t.Fatal("unexpected target DDL")
+	}
 }
 
 func TestConflictStopsByDefaultAndExplicitSkipCompletes(t *testing.T) {

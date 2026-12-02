@@ -30,13 +30,18 @@ type Progress struct {
 
 type ProgressFunc func(Progress)
 
+type RestoreSource interface {
+	clickhouse.Source
+	RequireAtomicDatabase(context.Context, string) error
+}
+
 type Service struct {
-	Source   clickhouse.Source
+	Source   RestoreSource
 	progress ProgressFunc
 	mu       sync.Mutex
 }
 
-func NewService(source clickhouse.Source, progress ProgressFunc) *Service {
+func NewService(source RestoreSource, progress ProgressFunc) *Service {
 	return &Service{Source: source, progress: progress}
 }
 
@@ -68,6 +73,9 @@ func (s *Service) Start(ctx context.Context, request model.RestoreRequest) (mode
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.Source.RequireAtomicDatabase(ctx, request.TargetDB); err != nil {
+		return model.RestoreTask{}, err
+	}
 	existing, err := s.Source.ExistingTables(ctx, request.TargetDB)
 	if err != nil {
 		return model.RestoreTask{}, fmt.Errorf("inspect target database: %w", err)
@@ -125,6 +133,9 @@ func (s *Service) Resume(ctx context.Context, backupPath, id string) (model.Rest
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.Source.RequireAtomicDatabase(ctx, task.TargetDB); err != nil {
+		return task, err
+	}
 	return s.run(ctx, store, manifest, task)
 }
 
