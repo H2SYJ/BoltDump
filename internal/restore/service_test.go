@@ -19,6 +19,8 @@ type conflictSource struct {
 	executed int
 }
 
+func (f *conflictSource) CountRows(context.Context, string, string) (int64, error) { return 7, nil }
+
 func (f *conflictSource) RequireAtomicDatabase(context.Context, string) error { return f.dbErr }
 
 func (f *conflictSource) Name() string                                         { return "fake" }
@@ -84,6 +86,9 @@ func TestConflictStopsByDefaultAndExplicitSkipCompletes(t *testing.T) {
 	}
 	if stopped.Status != model.RestorePreflight || len(stopped.Conflicts) != 1 {
 		t.Fatalf("expected preflight conflict: %+v", stopped)
+	}
+	if r := stopped.Tables[0]; r.TargetRows == nil || *r.TargetRows != 7 || r.BackupRows == nil || *r.BackupRows != 0 || source.executed != 0 {
+		t.Fatalf("wrong preflight evidence: %+v", r)
 	}
 	before := source.executed
 	skipped, err := service.Start(context.Background(), model.RestoreRequest{BackupPath: backupPath, TargetDB: "target", Policy: model.ConflictSkip})

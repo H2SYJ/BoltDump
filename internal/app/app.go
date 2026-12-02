@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sync"
 	"time"
@@ -65,6 +64,8 @@ func New() (*App, error) {
 			return errors.New("另一任务正在运行")
 		}
 		defer a.operation.Unlock()
+		a.msg("定时备份正在启动")
+		defer a.msg("")
 		_, e := a.backup(ctx, r)
 		return e
 	})
@@ -122,9 +123,6 @@ func (a *App) Stop(ctx context.Context) error {
 	a.sched.Stop()
 	return a.server.Shutdown(ctx)
 }
-func (a *App) OpenBrowser(address string) {
-	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", address).Start()
-}
 func (a *App) api(w http.ResponseWriter, r *http.Request) {
 	out, e := a.route(w, r)
 	w.Header().Set("Content-Type", "application/json")
@@ -144,7 +142,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		case "/api/status":
 			a.mu.RLock()
 			defer a.mu.RUnlock()
-			return map[string]any{"progress": a.progress, "schedules": a.sched.List()}, nil
+			return map[string]any{"progress": a.progress, "busy": a.progress != "", "schedules": a.sched.List()}, nil
 		case "/api/history":
 			if cfg.Destination == "" {
 				return nil, nil
@@ -213,7 +211,27 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 			a.sched.Add(s)
 		}
 		return true, nil
+	case "/api/tables":
+		var c clickhouse.Config
+		if err := decode(&c); err != nil {
+			return nil, err
+		}
+		if c.Password == "" && c.URL == cfg.ClickHouse.URL && c.Username == cfg.ClickHouse.Username {
+			c.Password = cfg.ClickHouse.Password
+		}
+		if c.Password == "" {
+			c.Password = os.Getenv("BOLTDUMP_PASSWORD")
+		}
+		client, err := clickhouse.NewClient(c)
+		if err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		return client.ListTables(ctx, c.Database)
 	case "/api/backups":
+		a.msg("正在启动备份")
+		defer a.msg("")
 		var req model.BackupRequest
 		if e := decode(&req); e != nil {
 			return nil, e
@@ -221,6 +239,8 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		req.Destination = cfg.Destination
 		return a.backup(a.ctx, req)
 	case "/api/restores":
+		a.msg("正在执行恢复预检")
+		defer a.msg("")
 		var req model.RestoreRequest
 		if e := decode(&req); e != nil {
 			return nil, e
@@ -231,6 +251,8 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		return service.Start(a.ctx, req)
 	case "/api/resume":
+		a.msg("正在核验断点")
+		defer a.msg("")
 		var req struct{ Kind, ID, Path string }
 		if e := decode(&req); e != nil {
 			return nil, e

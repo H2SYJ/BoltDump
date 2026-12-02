@@ -3,18 +3,27 @@ package main
 import (
 	"context"
 	"flag"
+	"github.com/H2SYJ/BoltDump/internal/app"
+	"github.com/H2SYJ/BoltDump/internal/desktop"
 	"log"
 	"os/signal"
 	"syscall"
 	"time"
-
-	"github.com/H2SYJ/BoltDump/internal/app"
-	"github.com/H2SYJ/BoltDump/internal/tray"
 )
 
 func main() {
-	noBrowser := flag.Bool("no-browser", false, "do not open the local dashboard")
+	headless := flag.Bool("no-browser", false, "run the local API without a desktop window (integration tests)")
 	flag.Parse()
+	if !*headless {
+		release, primary, err := desktop.Acquire()
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer release()
+		if !primary {
+			return
+		}
+	}
 	application, err := app.New()
 	if err != nil {
 		log.Fatal(err)
@@ -24,21 +33,27 @@ func main() {
 		log.Fatal(err)
 	}
 	log.Printf("BoltDump dashboard: %s", address)
-	if !*noBrowser {
-		application.OpenBrowser(address)
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	controller := tray.New(address, func() { application.OpenBrowser(address) })
-	go controller.Run(ctx)
-	select {
-	case <-ctx.Done():
-	case <-application.Quit:
-		stop()
+	go func() {
+		select {
+		case <-application.Quit:
+			stop()
+		case <-ctx.Done():
+		}
+	}()
+	if *headless {
+		<-ctx.Done()
+	} else {
+		err = desktop.Run(ctx, address, stop)
 	}
+	stop()
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := application.Stop(shutdown); err != nil {
-		log.Printf("shutdown: %v", err)
+	if e := application.Stop(shutdown); e != nil {
+		log.Print(e)
+	}
+	if err != nil {
+		log.Fatal(err)
 	}
 }

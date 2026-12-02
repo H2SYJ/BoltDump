@@ -1,21 +1,67 @@
+'use strict';
 const $ = id => document.getElementById(id);
-function toast(msg){$('toast').textContent=msg;$('toast').classList.remove('hidden');}
-window.addEventListener('unhandledrejection',e=>toast(e.reason.message));
-function el(tag,text){const n=document.createElement(tag);n.textContent=text;return n;}
-function button(label,run){const b=el('button',label);b.onclick=run;return b;}
-async function api(path,data){const r=await fetch('/api/'+path,data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const value=await r.json();if(!r.ok)throw Error(value.error);return value;}
-function show(view){document.querySelectorAll('.view').forEach(n=>n.classList.toggle('hidden',n.id!==view));document.querySelectorAll('.nav').forEach(n=>n.classList.toggle('active',n.dataset.view===view));refresh();}
-document.querySelectorAll('.nav').forEach(n=>n.onclick=()=>show(n.dataset.view));
-document.querySelectorAll('[name=range]').forEach(n=>n.onchange=()=>$('rangeFields').classList.toggle('hidden',n.value!=='date'));
-async function saveConfig(){await api('config',{clickhouse:{url:$('chUrl').value,username:$('user').value,password:$('password').value,database:$('db').value},destination:$('dest').value});$('password').value='';$('destinationLabel').textContent=$('dest').value;toast('连接配置已保存；密码仅在本次运行有效');}
-function request(){const r={database:$('db').value.trim(),destination:$('dest').value.trim(),tables:$('tables').value.split(',').map(x=>x.trim()).filter(Boolean)};if(document.querySelector('[name=range]:checked').value==='date'){const from=new Date($('dateFrom').value),to=new Date($('dateTo').value);if(!(from<to)||!$('dateColumn').value.trim())throw Error('请填写日期字段及有效的起止时间');r.dateRange={from:from.toISOString(),to:to.toISOString(),column:$('dateColumn').value.trim()};}return r;}
-async function startBackup(){const req=request();await saveConfig();show('overview');toast('正在备份…');const m=await api('backups',req);toast('备份完成：'+m.id);await refresh();}
-async function startRestore(){const r=await api('restores',{backupPath:$('restorePath').value,targetDatabase:$('targetDb').value,policy:$('policy').value});toast(r.status==='preflight'?'写入前已停止；同名表：'+r.conflicts.join('、'):'恢复完成；跳过：'+(r.skipped||[]).join('、'));await refresh();}
-async function resume(kind,id,path){toast('正在核验断点…');await api('resume',{kind,id,path});toast('续接完成');await refresh();}
-function renderHistory(h){const rows=$('historyRows'),results=$('restoreTasks');rows.replaceChildren();results.replaceChildren();const backups=h?.backups||[],restores=h?.restores||[];$('doneCount').textContent=backups.filter(m=>m.status==='completed').length;$('resumeCount').textContent=backups.filter(m=>m.status!=='completed').length+restores.filter(t=>!['completed','preflight'].includes(t.status)).length;$('restoreBadge').textContent=restores.length;
- for(const m of backups){const path=$('destinationLabel').textContent.replace(/[\\/]$/,'')+'\\backups\\'+m.id;const row=el('tr','');for(const v of [new Date(m.createdAt).toLocaleString(),m.database,m.tables.map(t=>t.name+' '+t.status).join('、'),m.status+' '+(m.error||''),m.tables.reduce((n,t)=>n+t.bytes,0)+' B',path])row.append(el('td',v));const action=el('td','');action.append(m.status==='completed'?button('恢复',()=>{$('restorePath').value=path;$('policy').value='stop';show('restore')}):button('续接备份',()=>resume('backup',m.id,path)));row.append(action);rows.append(row);}
- for(const t of restores){const line=el('p',`${t.targetDatabase} · ${t.status} ${t.error||''} ｜ 冲突：${(t.conflicts||[]).join('、')} ｜ 已恢复：${(t.restored||[]).join('、')} ｜ 跳过：${(t.skipped||[]).join('、')}`);if(!['completed','preflight'].includes(t.status))line.append(button('续接恢复',()=>resume('restore',t.id,t.backupPath)));results.append(line);}if(!restores.length)results.textContent='暂无恢复任务';}
-async function refresh(){const [s,h]=await Promise.all([api('status'),api('history')]);$('tasks').textContent=s.progress||'暂无运行中的任务';renderHistory(h);const schedules=s.schedules||[];$('nextRun').textContent=schedules.filter(s=>s.enabled).map(s=>new Date(s.nextRun).toLocaleString()).join('、')||'未设置';$('scheduleRows').replaceChildren();for(const v of schedules){const p=el('p',`${v.name} · 下次 ${new Date(v.nextRun).toLocaleString()} ${v.lastError||''} `);p.append(button('删除',async()=>{await api('schedules',schedules.filter(s=>s.id!==v.id));await refresh()}));$('scheduleRows').append(p);}}
-async function addSchedule(){const name=prompt('计划名称');if(!name)return;const clock=prompt('本地时间（HH:mm）','02:00');if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(clock))throw Error('时间无效');const [hour,minute]=clock.split(':').map(Number);const backup=request();await saveConfig();const {schedules}=await api('status');await api('schedules',[...(schedules||[]),{id:crypto.randomUUID(),name,hour,minute,enabled:true,backup}]);await refresh();}
-async function exitApp(){if(confirm('彻底退出将停止任务和定时调度。继续？')){await api('quit',{});clearInterval(timer);toast('已退出，可关闭页面');}}
-async function init(){const c=await api('config');$('chUrl').value=c.clickhouse.url||'http://127.0.0.1:8123';$('db').value=c.clickhouse.database||'default';$('user').value=c.clickhouse.username||'default';$('dest').value=c.destination||'';$('destinationLabel').textContent=c.destination||'未配置';await refresh();}init();const timer=setInterval(refresh,5000);
+const views = ['overview','backup','history','restore','schedules'];
+const state = {view:'overview', backupStep:1, restoreStep:1, backups:[], restores:[], schedules:[], destination:'', busy:false, selected:null, rule:false};
+const labels = {pending:'待处理',in_progress:'处理中',completed:'已完成',failed:'失败',paused:'已暂停',running:'执行中',preflight:'同名表预检停止',interrupted:'中断待续接'};
+function node(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n;}
+function action(label,run){const b=node('button',label,'btn btn-sm');b.onclick=run;return b;}
+function table(headers,rows){if(!rows.length)return node('p','暂无记录','field-hint');const wrap=node('div',null,'table-wrap'),t=node('table'),head=t.createTHead().insertRow();for(const h of headers)head.append(node('th',h));const body=t.createTBody();for(const values of rows){const row=body.insertRow();for(const value of values){row.insertCell().append(value instanceof Node?value:document.createTextNode(value??'—'));}}wrap.append(t);return wrap;}
+async function api(name,data){const resp=await fetch('/api/'+name,data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const v=await resp.json();if(!resp.ok)throw Error(v.error||resp.statusText);return v;}
+function error(msg){$('error').hidden=!msg;$('error').textContent=msg||'';}
+window.addEventListener('unhandledrejection',e=>{error(e.reason?.message||String(e.reason));});
+function show(view){state.view=view;error('');views.forEach(id=>$(id).hidden=id!==view);document.querySelectorAll('[data-nav]').forEach(n=>n.classList.toggle('active',n.dataset.nav===view));}
+document.querySelectorAll('[data-nav],[data-go]').forEach(n=>n.onclick=()=>show(n.dataset.nav||n.dataset.go));
+function steps(which,n){const prefix=which==='backup'?'b':'r';state[which+'Step']=n;Array.from($(which+'Steps').children).forEach((el,i)=>{el.classList.toggle('current',i+1===n);el.classList.toggle('done',i+1<n);$(prefix+(i+1)).hidden=i+1!==n;});if(which==='backup'){$('back').hidden=n===1;$('next').hidden=n===5;$('next').textContent=n===1?'测试连接并选择库表':'下一步';}error('');}
+function connection(){return {url:$('chUrl').value.trim(),database:$('db').value.trim(),username:$('user').value.trim(),password:$('password').value};}
+function request(){const req={database:connection().database,destination:$('dest').value.trim(),tables:[...$('tableChoices').querySelectorAll(':checked')].map(n=>n.value)};if(!req.tables.length)throw Error('请选择至少一张表');if($('range').value==='date'){const from=new Date($('from').value),to=new Date($('to').value),column=$('column').value.trim();if(!column||!(from<to))throw Error('请填写共用日期字段；结束时间须晚于开始时间。');req.dateRange={column,from:from.toISOString(),to:to.toISOString()};}return req;}
+async function save(){const c=connection();await api('config',{clickhouse:c,destination:$('dest').value.trim()});$('password').value='';state.destination=$('dest').value.trim();}
+$('range').onchange=()=>$('rangeFields').hidden=$('range').value!=='date';
+$('next').onclick=async()=>{const step=state.backupStep;$('next').disabled=true;try{if(step===1){const list=await api('tables',connection());if(!list?.length)throw Error('连接成功，但未读取到表；请检查源库名称和读取权限。');const old=new Set([...$('tableChoices').querySelectorAll(':checked')].map(n=>n.value));$('tableChoices').replaceChildren(...list.map(name=>{const label=node('label',null,'choice-card'),box=node('input');box.type='checkbox';box.value=name;box.checked=old.has(name);label.append(box,name);return label;}));}if(step>=2){const req=request();if(step===3){if(!/^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/.test(req.destination))throw Error('请输入 Windows 绝对目录或 UNC 共享路径');$('review').replaceChildren(table(['参数','当前选择'],[['源连接',connection().url],['数据库',req.database],['库表',req.tables.join('、')],['范围',req.dateRange?`${req.dateRange.column}：[${$('from').value}, ${$('to').value})`:'全量'],['目标存储',req.destination]]));}}steps('backup',step+1);}finally{$('next').disabled=false;}};
+$('back').onclick=()=>steps('backup',state.backupStep-1);
+function modal(title,message,run,rule=false){$('dialogTitle').textContent=title;$('dialogMessage').textContent=message;$('ruleFields').hidden=!rule;$('dialog').showModal();$('confirm').onclick=async()=>{if(rule&&(!$('ruleName').value.trim()||!$('clock').value)){$('dialogMessage').textContent='请填写规则名称及每日执行时间。';return;}$('dialog').close();await run();};}
+$('cancel').onclick=()=>$('dialog').close();$('quit').onclick=()=>modal('彻底退出 BoltDump？','运行中的任务和定时调度将停止。仅关闭窗口则会留在托盘。',()=>api('quit',{}));
+function theme(dark){document.documentElement.dataset.theme=dark?'dark':'light';$('theme').textContent=dark?'切换浅色':'切换深色';}
+// WebView origin uses a new loopback port per launch; persist non-secret preferences via config only if needed.
+$('theme').onclick=()=>theme(document.documentElement.dataset.theme!=='dark');
+function status(t){return labels[t.status]||t.status;}
+function pathOf(m){return state.destination.replace(/[\\/]$/,'')+'\\backups\\'+m.id;}
+function ready(m){return m.status==='completed'&&m.tables?.length&&m.tables.every(t=>t.status==='completed'&&t.createSql&&t.dataFile);}
+function pick(m){state.selected=m;$('selectedVersion').textContent=`版本：${m.id} · 源库：${m.database}`;steps('restore',2);show('restore');}
+function report(t){
+  state.report=t;
+  const manifest=state.backups.find(m=>pathOf(m)===t.backupPath);
+  const conflicts=t.conflicts||[];
+  const rows=t.tables.map(row=>{
+    const expected=row.backupRows??manifest?.tables.find(m=>m.name===row.name)?.rows;
+    const actual=row.targetRows;
+    const conflict=conflicts.includes(row.name);
+    const restored=t.restored?.includes(row.name);
+    const result=row.skipped?'已跳过，未写入':restored?'已恢复':conflict?'目标已有同名表':status(row);
+    let verdict='未核验';
+    if(row.skipped) verdict='未写入，不作恢复核验';
+    else if(row.countError) verdict='未核验：目标行数读取失败';
+    else if(actual!=null && expected!=null && (restored||conflict)){
+      const same=String(actual)===String(expected);
+      verdict=restored?(same?'行数核验通过':'行数核验不一致'):(same?'预检：行数相同，未写入':'预检：行数不同，未写入');
+    }
+    return [row.name,expected??'未知',actual??'未知',result,verdict];
+  });
+  $('report').replaceChildren(node('p','目标：'+t.targetDatabase+' · '+status(t)+(t.error?' · '+t.error:''),conflicts.length?'callout warn':'callout info'),table(['表','备份清单行数','目标实测行数','恢复结果','核验结论'],rows));
+  $('skip').hidden=t.status!=='preflight'||!conflicts.length;steps('restore',3);show('restore');
+}
+async function runJob(label,work,after){if(state.pending||state.busy)throw Error('另一任务正在运行');state.pending=label;show('overview');$('activeTask').textContent=label;try{const result=await work();await refresh(true);after(result);}finally{state.pending='';await refresh(true);}}
+$('startBackup').onclick=()=>runJob('正在启动备份…',async()=>{const req=request();await save();return api('backups',req);},()=>show('history'));
+function restore(policy){const target=$('target').value.trim();if(!target)throw Error('请输入已存在的 Atomic 目标库');return runJob('正在预检并恢复…',()=>api('restores',{backupPath:pathOf(state.selected),targetDatabase:target,policy}),report);}
+$('choose').onclick=()=>steps('restore',1);$('startRestore').onclick=()=>restore('stop');$('retarget').onclick=()=>steps('restore',state.selected?2:1);$('skip').onclick=()=>modal('确认跳过同名表？',`以下表保持原样，不覆盖、不追加：${state.report.tables.filter(r=>state.report.conflicts.includes(r.name)).map(r=>r.name+'（目标 '+(r.targetRows??'未知')+' 行 / 备份 '+(r.backupRows??'未知')+' 行）').join('、')}。其余表继续恢复。`,()=>restore('skip'));
+function resume(kind,item){return runJob('正在核验断点…',()=>api('resume',{kind,id:item.id,path:item.backupPath||pathOf(item)}),kind==='restore'?report:()=>show('history'));}
+function backupRows(filter=''){return state.backups.filter(m=>`${m.id} ${m.database}`.toLowerCase().includes(filter.toLowerCase())).map(m=>[`${m.database} · ${m.id}`,new Date(m.createdAt).toLocaleString(),m.dateRange?'日期范围':'全量',`${m.tables?.length||0} 表 · ${(m.tables||[]).reduce((n,t)=>n+t.rows,0)} 行`,ready(m)?'已完成 · 可恢复':`不可恢复 · ${m.error||status(m)}`,ready(m)?action('选择此版本',()=>pick(m)):action('续接备份',()=>resume('backup',m))]);}
+const columns=['源库 / 版本','创建时间','模式','数据量','状态','操作'];
+function history(){ $('historyRows').replaceChildren(table(columns,backupRows($('search').value)));$('versions').replaceChildren(table(columns,backupRows()));}
+$('search').oninput=history;
+function showRecords(){history();$('navBadgeHistory').textContent=state.backups.length;const unfinished=state.backups.filter(m=>!ready(m)),rest=state.restores.filter(t=>!['completed','preflight'].includes(t.status));$('kpi0').textContent=state.backups.length-unfinished.length;$('kpi1').textContent=unfinished.length+rest.length;$('resumeList').replaceChildren(...[...unfinished,...rest].map(t=>{const line=node('div',`${t.id} · ${t.error||status(t)} · ${(t.tables||[]).map(x=>x.name+'：'+status(x)).join('、')} `);if(!state.busy)line.append(action('从已校验进度续接',()=>resume(t.backupPath?'restore':'backup',t)));return line;}));$('restoreTasks').replaceChildren(table(['目标库','状态','操作'],state.restores.map(t=>[t.targetDatabase,t.error||status(t),rest.includes(t)?action('续接恢复',()=>resume('restore',t)):action('查看报告',()=>{state.selected=state.backups.find(m=>pathOf(m)===t.backupPath);$('target').value=t.targetDatabase;if(state.selected)$('selectedVersion').textContent=state.selected.id;report(t);})])));}
+function editRule(){const req=request();modal('新增每日定时规则',`使用 ${req.database} 的 ${req.tables.length} 张表，写入 ${req.destination}。`,async()=>{await save();const [hour,minute]=$('clock').value.split(':').map(Number);await api('schedules',[...state.schedules,{id:crypto.randomUUID(),name:$('ruleName').value.trim(),hour,minute,enabled:true,backup:req}]);await refresh(true);show('schedules');},true);}
+$('planBackup').onclick=editRule;$('addRule').onclick=()=>{steps('backup',1);show('backup');};
+function renderRules(){const schedules=state.schedules;const next=schedules.filter(s=>s.enabled).map(s=>new Date(s.nextRun)).sort((a,b)=>a-b)[0];$('navSchedDot').hidden=!next;$('nextRun').textContent='下次定时：'+(next?next.toLocaleString():'未设置');$('kpi2').textContent=schedules.length;$('rules').replaceChildren(table(['规则名称与范围','目标位置','下次执行','上次结果','操作'],schedules.map(s=>[s.name+' · '+s.backup.database,s.backup.destination,s.enabled?new Date(s.nextRun).toLocaleString():'已暂停',s.lastError||(!s.lastRun?.startsWith('0001')&&s.lastRun?new Date(s.lastRun).toLocaleString():'尚未执行'),action('删除',()=>modal('删除定时规则？',s.name,async()=>{await api('schedules',state.schedules.filter(x=>x.id!==s.id));await refresh(true);}))])));}
+let snapshot='',poll=Promise.resolve();function refresh(force=false){poll=poll.catch(()=>{}).then(async()=>{const s=await api('status');state.busy=s.busy;state.schedules=s.schedules||[];$('activeTask').textContent=s.progress||state.pending||'暂无运行中的任务';$('kpi3').textContent=s.busy?'执行中':'待命';$('statusText').textContent=s.busy?'当前任务：'+s.progress:'ClickHouse 单机 · 托盘调度待命';const match=/^(\d+)\/(\d+)/.exec(s.progress);$('progress').hidden=!match;if(match){$('progress').max=Number(match[2])||1;$('progress').value=Number(match[1]);}renderRules();const h=await api('history');const key=JSON.stringify([h,s.busy]);if(force||key!==snapshot){snapshot=key;state.backups=h?.backups||[];state.restores=h?.restores||[];showRecords();}});return poll;}
+async function init(){const c=await api('config');$('chUrl').value=c.clickhouse.url||'http://127.0.0.1:8123';$('db').value=c.clickhouse.database||'default';$('user').value=c.clickhouse.username||'default';$('dest').value=state.destination=c.destination||'';steps('backup',1);steps('restore',1);theme(false);show('overview');try{await refresh(true);}finally{async function tick(){try{await refresh();}catch(e){error(e.message);}finally{setTimeout(tick,2500);}}setTimeout(tick,2500);}}
+init();

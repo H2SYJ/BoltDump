@@ -104,6 +104,9 @@ const (
 )
 
 type RestoreTable struct {
+	BackupRows  *int64      `json:"backupRows,string,omitempty"`
+	TargetRows  *int64      `json:"targetRows,string,omitempty"`
+	CountError  string      `json:"countError,omitempty"`
 	UUID        string      `json:"uuid,omitempty"`
 	Name        string      `json:"name"`
 	Status      TableStatus `json:"status"`
