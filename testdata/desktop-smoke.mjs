@@ -9,10 +9,12 @@ import {join,resolve} from 'node:path';
 import {createInterface} from 'node:readline';
 const tmp=await mkdtemp(join(tmpdir(),'boltdump-ui-'));
 const detail='x'.repeat(20480);
+const jsonError=value=>`{"access_token":\n  "${value}",\n "error": "read timeout", "tail": "QA_JSON_END"}`;
 let sequence=0;
 const source=createServer((_,res)=>{
  const n=++sequence;
  res.writeHead(503);
+ if(n===3){res.end(jsonError('QA_SYNTHETIC_ONLY'));return;}
  res.end(`Token: Bearer QA_ONLY_MARKER\nread timeout; token=test-token-${n} ${detail} clickhouse://reader:private@localhost/qa QA_END_${n}`);
 });
 const children=[];
@@ -35,17 +37,21 @@ try {
  await run(`document.querySelector('[data-nav=backup]').click();$('chUrl').value='http://127.0.0.1:${source.address().port}'`);
  const size=`[$('backup').clientWidth,document.documentElement.scrollWidth,$('backup').scrollWidth,$('backup').clientWidth]`;
  const before=await run(size);
- for(let i=0;i<2;i++){
+ for(let i=0;i<3;i++){
   await run(`$('next').click()`);
   await wait(`!$('next').disabled && !$('error').hidden`);
   const reason=await run(`$('reason').textContent`);
-  assert.ok(!reason.includes('QA_ONLY_MARKER'));assert.match(reason,/read timeout/);assert.match(reason,/503/);assert.ok(reason.length<=89 && reason.endsWith('…'));
+  assert.doesNotMatch(reason,/QA_ONLY_MARKER|QA_SYNTHETIC_ONLY/);
+  assert.match(reason,/\[已隐藏\]/);if(i<2)assert.match(reason,/read timeout/);
+  assert.match(reason,/503/);assert.ok(reason.length<=89 && reason.endsWith('…'));
   assert.ok(await run(`getComputedStyle($('error')).position==='fixed' && $('error').getBoundingClientRect().left>innerWidth/2 && $('error').getBoundingClientRect().top>innerHeight/2`));
   assert.deepEqual(await run(size),before);assert.equal(before[1],1010);assert.equal(before[2],before[3]);
  }
- await run(`document.querySelector('#error [data-go=logs]').click()`);await wait(`$('logRows').querySelectorAll('tbody tr').length===2`);const expected=[1,2].map(n=>`ClickHouse HTTP 503 Service Unavailable: [已隐藏]\nread timeout; [已隐藏] ${detail} [已隐藏] QA_END_${n}`);
+ await run(`document.querySelector('#error [data-go=logs]').click()`);await wait(`$('logRows').querySelectorAll('tbody tr').length===3`);
+ const expected=[1,2].map(n=>`ClickHouse HTTP 503 Service Unavailable: [已隐藏]\nread timeout; [已隐藏] ${detail} [已隐藏] QA_END_${n}`);
+ expected.push('ClickHouse HTTP 503 Service Unavailable: '+jsonError('[已隐藏]'));
  assert.deepEqual(await run(`[...$('logRows').querySelectorAll('tbody tr')].map(tr=>tr.cells[2].textContent)`),expected.toReversed());
  assert.deepEqual(JSON.parse(await readFile(join(tmp,'BoltDump','events.json'),'utf8')).map(row=>row.Message),expected);
  assert.equal(await run(`document.documentElement.scrollWidth`),1010);
- await run(`document.querySelector('[data-nav=settings]').click();$('theme').click()`);assert.equal(await run(`document.documentElement.dataset.theme`),'dark');await run(`$('theme').click()`);assert.equal(await run(`document.documentElement.dataset.theme`),'light');console.log('PASS 1010x693: two long failures, stable wizard width, two full log records, theme round trip');
+ await run(`document.querySelector('[data-nav=settings]').click();$('theme').click()`);assert.equal(await run(`document.documentElement.dataset.theme`),'dark');await run(`$('theme').click()`);assert.equal(await run(`document.documentElement.dataset.theme`),'light');console.log('PASS: Bearer and multiline JSON redacted in toasts, log page and disk; diagnostics and tails intact, stable width, theme round trip');
 } finally {ws?.close();source.close();for(const p of children.reverse()){if(p.exitCode===null){const done=once(p,'exit');p.kill();await done;}}await rm(tmp,{recursive:true,force:true,maxRetries:8,retryDelay:250});}
