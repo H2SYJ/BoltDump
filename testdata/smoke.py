@@ -1,0 +1,216 @@
+"""Windows smoke test. Requires a built exe and the ClickHouse Docker image."""
+
+import http.client
+import json
+import os
+import pathlib
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+
+
+def local_http(url, data=None, headers=None):
+    endpoint = urllib.parse.urlsplit(url)
+    if endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1":
+        raise ValueError("test endpoints must be loopback HTTP")
+    conn = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=60)
+    try:
+        path = endpoint.path or "/"
+        if endpoint.query:
+            path += "?" + endpoint.query
+        conn.request("POST" if data is not None else "GET", path, data, headers or {})
+        response = conn.getresponse()
+        body = response.read()
+        if response.status >= 400:
+            raise AssertionError(body.decode())
+        return body
+    finally:
+        conn.close()
+
+
+def docker(*args):
+    return subprocess.check_output(["docker", *args], text=True).strip()
+
+
+password = secrets.token_hex(16)
+container = docker(
+    "run",
+    "-d",
+    "--rm",
+    "-p",
+    "127.0.0.1::8123",
+    "-e",
+    "CLICKHOUSE_PASSWORD=" + password,
+    "clickhouse/clickhouse-server:25.3-alpine",
+)
+try:
+    url = "http://" + docker("port", container, "8123/tcp")
+
+    def sql(query, **params):
+        return (
+            local_http(
+                url
+                + "/?"
+                + urllib.parse.urlencode(
+                    {"query": query, **{"param_" + k: v for k, v in params.items()}}
+                ),
+                data=b"",
+                headers={"X-ClickHouse-User": "default", "X-ClickHouse-Key": password},
+            )
+            .decode()
+            .strip()
+        )
+
+    for _ in range(60):
+        try:
+            sql("SELECT 1")
+            break
+        except OSError:
+            time.sleep(0.5)
+    sql(
+        "CREATE TABLE default.events (id UInt64, day DateTime) ENGINE=MergeTree ORDER BY id"
+    )
+    sql(
+        "INSERT INTO default.events VALUES (1,'2024-01-01 10:00:00'),(2,'2024-01-02 10:00:00')"
+    )
+    sql("CREATE TABLE default.other AS default.events")
+    sql("INSERT INTO default.other SELECT * FROM default.events")
+    sql("CREATE DATABASE target")
+    sql("CREATE DATABASE filtered")
+    with tempfile.TemporaryDirectory() as tmp:
+        proc = subprocess.Popen(
+            [os.path.abspath(sys.argv[1]), "--no-browser"],
+            stderr=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "APPDATA": tmp},
+        )
+        try:
+            address = re.search(r"http://\S+", proc.stderr.readline()).group()
+
+            def api(route, body=None):
+                return json.loads(
+                    local_http(
+                        address + "/api/" + route,
+                        data=None if body is None else json.dumps(body).encode(),
+                        headers={"Origin": address, "Content-Type": "application/json"},
+                    )
+                )
+
+            assert b"dashboard.js" in local_http(address)
+            api(
+                "config",
+                {
+                    "clickhouse": {
+                        "url": url,
+                        "username": "default",
+                        "password": password,
+                    },
+                    "destination": tmp,
+                },
+            )
+            assert (
+                password not in (pathlib.Path(tmp) / "BoltDump/config.json").read_text()
+            )
+            req = {"database": "default", "tables": ["events", "other"]}
+            for target, expected in [("target", "1,2"), ("filtered", "2")]:
+                if target == "filtered":
+                    req["dateRange"] = {
+                        "column": "day",
+                        "from": "2024-01-02T00:00:00Z",
+                        "to": "2024-01-03T00:00:00Z",
+                    }
+                start = time.perf_counter()
+                m = api("backups", req)
+                duration = time.perf_counter() - start
+                size = sum(t["bytes"] for t in m["tables"])
+                print(
+                    "backup",
+                    target,
+                    size,
+                    "bytes",
+                    round(duration, 3),
+                    "s",
+                    round(size / duration),
+                    "B/s",
+                )
+                restore = {
+                    "backupPath": str(pathlib.Path(tmp) / "backups" / m["id"]),
+                    "targetDatabase": target,
+                }
+                start = time.perf_counter()
+                r = api("restores", restore)
+                duration = time.perf_counter() - start
+                assert r["status"] == "completed"
+                print(
+                    "restore",
+                    target,
+                    size,
+                    "bytes",
+                    round(duration, 3),
+                    "s",
+                    round(size / duration),
+                    "B/s",
+                )
+                for table in req["tables"]:
+                    assert (
+                        sql(
+                            "SELECT arrayStringConcat(arraySort(groupArray(id)),',') FROM {db:Identifier}.{t:Identifier}",
+                            db=target,
+                            t=table,
+                        )
+                        == expected
+                    )
+                sql("DROP TABLE " + target + ".other")
+                assert api("restores", restore)["status"] == "preflight"
+                assert sql("EXISTS TABLE " + target + ".other") == "0"
+                restore["policy"] = "skip"
+                r = api("restores", restore)
+                assert r["skipped"] == ["events"] and r["restored"] == ["other"]
+                assert sql(
+                    "SELECT count() FROM {db:Identifier}.events", db=target
+                ) == str(len(expected.split(",")))
+            # Simulate restart at the rename/checkpoint boundary. UUID, not the
+            # presence of a same-name table, must identify our prior commit.
+            taskfile = pathlib.Path(tmp) / "restores" / r["id"] / "task.json"
+            task = json.loads(taskfile.read_text())
+            task["status"] = "running"
+            task["tables"][1]["status"] = "in_progress"
+            task["restored"] = []
+            taskfile.write_text(json.dumps(task))
+            resumed = api(
+                "resume",
+                {"kind": "restore", "id": r["id"], "path": restore["backupPath"]},
+            )
+            assert (
+                resumed["restored"] == ["other"]
+                and sql("SELECT count() FROM filtered.other") == "1"
+            )
+            # One committed file and one partial file; committed table must not be read from source again.
+            manifest_file = pathlib.Path(restore["backupPath"]) / "manifest.json"
+            m["status"] = "running"
+            m["tables"][1]["status"] = "in_progress"
+            manifest_file.write_text(json.dumps(m))
+            sql("DROP TABLE default.events")
+            try:
+                api("restores", restore)
+            except AssertionError as e:
+                assert "incomplete" in str(e)
+            else:
+                raise AssertionError("incomplete backup accepted")
+            assert (
+                api("resume", {"kind": "backup", "id": m["id"]})["status"]
+                == "completed"
+            )
+            assert len(api("history")["backups"]) == 2
+            api("quit", {})
+            assert proc.wait(timeout=12) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+finally:
+    docker("rm", "-f", container)
