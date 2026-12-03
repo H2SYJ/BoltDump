@@ -162,7 +162,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			return s.interrupted(store, manifest, err)
+			return s.interrupted(ctx, store, manifest, err)
 		}
 		table.Status = model.TableInProgress
 		table.StartedAt = time.Now().UTC()
@@ -197,7 +197,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		if exportErr != nil {
 			_ = os.Remove(partPath)
 			if errors.Is(exportErr, context.Canceled) || errors.Is(exportErr, context.DeadlineExceeded) || ctx.Err() != nil {
-				return s.interrupted(store, manifest, exportErr)
+				return s.interrupted(ctx, store, manifest, exportErr)
 			}
 			return s.failed(store, manifest, table, fmt.Errorf("export %s: %w", table.Name, exportErr))
 		}
@@ -234,9 +234,14 @@ func toClickHouseRange(value *model.DateRange) *clickhouse.DateRange {
 	return &clickhouse.DateRange{Column: value.Column, From: value.From, To: value.To}
 }
 
-func (s *Service) interrupted(store *storage.Store, manifest model.BackupManifest, err error) (model.BackupManifest, error) {
+func (s *Service) interrupted(ctx context.Context, store *storage.Store, manifest model.BackupManifest, err error) (model.BackupManifest, error) {
 	manifest.Status = model.BackupInterrupted
-	manifest.Error = "任务中断，可续接：" + err.Error()
+	if errors.Is(context.Cause(ctx), model.ErrManuallyStopped) {
+		manifest.Error = "任务已手动停止，可续接"
+		err = fmt.Errorf("%s: %w", manifest.Error, err)
+	} else {
+		manifest.Error = "任务中断，可续接：" + err.Error()
+	}
 	manifest.UpdatedAt = time.Now().UTC()
 	_ = store.SaveManifest(manifest)
 	s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Message: manifest.Error})
