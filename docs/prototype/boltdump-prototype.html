@@ -1034,7 +1034,7 @@
           <li><strong>磁盘空间不足</strong>：写入前预估对比可用空间，写入中空间耗尽安全暂停写入并提示更换/清理空间后续接。</li>
           <li><strong>未完成备份被用于恢复</strong>：物理禁用恢复入口，引导先完成续接。</li>
           <li><strong>连接参数未配置 / 键为空或重复</strong>（APP-9）：默认不携带任何参数；键为空或重复的行即时标红并在列表下方提示，修正前不随请求发送。</li>
-          <li><strong>实例不支持某连接参数（Unknown setting，Code 115）</strong>（APP-9）：自动去除该参数重试以保证流程可用，不再额外提示；若去除后仍失败或其他未知参数错误，连接卡片顶部原样透出错误原文（含参数名），便于用户定位修正。</li>
+          <li><strong>实例不支持某连接参数（Unknown setting，Code 115）</strong>（APP-9）：显式配置的参数是用户意图，不做自动去参重试，连接卡片顶部原样透出错误原文（含参数名），便于用户定位修正；删除该参数后连接测试恢复通过。（自动回退机制仅保留于架构层，对未来非用户来源的参数生效。）</li>
         </ul>
         <h3 style="margin:6px 0 2px;font-size:13.5px;">APP-9 连接参数键值对交互</h3>
         <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px;">
@@ -1042,6 +1042,7 @@
           <li><strong>展示</strong>：参数名 / 参数值两列等宽网格 + 操作列，等宽字体；空列表展示「未配置连接参数」占位说明（不携带任何参数为默认状态）。</li>
           <li><strong>增删编辑</strong>：「+ 添加参数」追加空白行并聚焦参数名输入框；行内即改即存（失焦生效）；「删除」立即移除该行，无二次确认（可重新添加，代价低）。</li>
           <li><strong>安全约束</strong>：参数明文本地保存、不做加密，但绝不写入日志与工单；界面不预置任何参数、不做参数白名单预校验。</li>
+          <li><strong>错误语义</strong>：显式参数报错原样透出、不做自动去参重试（2026-12-03 研发队长裁决，与验收第 3 条对齐）——用户配置的参数不会被静默丢弃。</li>
         </ul>
       </div>
     </div>
@@ -2178,7 +2179,7 @@
                 ${bw.connParams.some((p, i) => validateConnParamKey(bw.connParams, i)) ? `
                   <div class="param-error-text">参数名不能为空且不可重复，请修正后再测试连接。</div>
                 ` : `
-                  <div class="field-hint" style="margin-top:6px;">参数随连接级配置保存；实例不支持的参数报错时自动去除重试，去除失败则错误原文透出。键为空或重复的行不会随请求发送。</div>
+                  <div class="field-hint" style="margin-top:6px;">参数随连接级配置保存，为用户显式意图：实例不支持的参数报错时错误原文透出（含参数名），不会被静默去除。键为空或重复的行不会随请求发送。</div>
                 `}
               </div>
             </div>
@@ -2417,7 +2418,7 @@
       if (ok === true) {
         bw.connMsg = `连接成功 · ClickHouse 24.8（示例） (延迟 2ms，库 ${bw.database} 可读)`;
       } else if (ok === 'unknown_setting') {
-        bw.connMsg = `Code: 115. DB::Exception: Unknown setting session_timezone (UNKNOWN_SETTING) —— 自动去除该参数重试后仍失败，错误原文透出`;
+        bw.connMsg = `Code: 115. DB::Exception: Unknown setting session_timezone (UNKNOWN_SETTING) —— 显式配置的参数不做静默去除，错误原文透出`;
       } else {
         bw.connMsg = `Code: 516. Authentication failed or connection refused (${bw.host}:${bw.port})`;
       }
