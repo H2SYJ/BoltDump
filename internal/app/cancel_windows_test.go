@@ -68,4 +68,9 @@ func TestCancelRestoreTaskCategory(t *testing.T) {
 	if len(entries) != 1 || entries[0].Category != "恢复 · 用户手动停止" {
 		t.Fatalf("wrong category: %+v", entries)
 	}
+	// Acceptance 3: the log must carry the leftover staging-table warning,
+	// mirroring the confirm dialog.
+	if !strings.Contains(entries[0].Message, "_boltdump_") || !strings.Contains(entries[0].Message, "残留") {
+		t.Fatalf("restore stop log must warn about leftover _boltdump_ staging tables, got %q", entries[0].Message)
+	}
 }

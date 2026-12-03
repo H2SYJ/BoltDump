@@ -281,10 +281,12 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		if first {
 			category := "备份"
+			message := "成功"
 			if task.kind == "restore" {
 				category = "恢复"
+				message = "成功；目标库可能残留 _boltdump_ 前缀临时表，不会自动删除，需要时可手动清理"
 			}
-			a.journal.record(category+" · 用户手动停止", nil)
+			a.journal.recordMessage(category+" · 用户手动停止", message)
 		}
 		return map[string]any{"stopped": true, "kind": task.kind}, nil
 	}
