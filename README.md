@@ -6,11 +6,13 @@ Windows 单机 ClickHouse 备份与恢复工具。桌面窗口显示本机仪表
 
 ```powershell
 go test ./...
-go build -o boltdump.exe ./cmd/boltdump
+go build -ldflags="-H=windowsgui" -o boltdump.exe ./cmd/boltdump
 .\boltdump.exe
 ```
 
-需要 Go 1.23+。在「新建备份」填写 ClickHouse HTTP(S) 地址、用户、源库、表名和绝对目标路径。本地示例 `D:\Backups`；NAS 示例 `\\nas\share\backups`，通过当前 Windows 用户访问。在「设置」可管理多个连接、切换主题。`clickhouse://用户@主机:8123/库名` 使用 HTTP；可包含密码，显式 HTTPS 不会自动降级。密码默认仅本次运行有效，可按连接勾选由 Windows DPAPI 加密保存。旧版默认连接仍支持 `BOLTDUMP_PASSWORD`。远程连接建议 HTTPS。其余连接配置、上次选择的目录与每日计划保存在 `%APPDATA%\BoltDump\config.json`。
+以上构建命令面向 Windows x64；GUI 子系统不会为双击启动创建控制台，重定向标准错误的 `--no-browser` 测试仍可读取服务地址。更换图标后，在仓库根目录执行 `go run github.com/akavel/rsrc@v0.10.2 -ico cmd/boltdump/assets/boltdump.ico -o cmd/boltdump/icon_windows_amd64.syso` 重新生成 Windows 资源。
+
+需要 Go 1.24+。在「新建备份」填写 ClickHouse HTTP(S) 地址、用户、源库、表名和绝对目标路径。本地示例 `D:\Backups`；NAS 示例 `\\nas\share\backups`，通过当前 Windows 用户访问。在「设置」可管理多个连接、切换主题。`clickhouse://用户@主机:9000/库名` 使用原生 TCP（启用 TLS 时默认端口 9440）；生产环境建议开启服务器证书校验；可包含密码。显式 HTTPS 不会自动降级。密码默认仅本次运行有效，可按连接勾选由 Windows DPAPI 加密保存。旧版默认连接仍支持 `BOLTDUMP_PASSWORD`。远程连接建议 HTTPS。其余连接配置、上次选择的目录与每日计划保存在 `%APPDATA%\BoltDump\config.json`。
 
 ## 操作与边界
 
@@ -26,6 +28,8 @@ go build -o boltdump.exe ./cmd/boltdump
 
 ```powershell
 python testdata/smoke.py .\boltdump.exe
+python testdata/smoke.py .\boltdump.exe --native
+python testdata/tls_smoke.py .\boltdump.exe # 另需 OpenSSL
 # 1010×693 桌面布局、日志与主题（需要 Edge 与 Node.js 22+）
 node testdata/desktop-smoke.mjs .\boltdump.exe
 ```

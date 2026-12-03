@@ -55,7 +55,7 @@ try {
   const reason=await run(`$('reason').textContent`);
   assert.doesNotMatch(reason,/QA_ONLY_MARKER|QA_SYNTHETIC_ONLY|QA_AUTH_FIELD/);
   assert.match(reason,/\[已隐藏\]/);if(i<2)assert.match(reason,/read timeout/);
-  assert.match(reason,/503/);assert.ok(reason.length<=89 && (i>=3 || reason.endsWith('…')));
+  assert.match(reason,/503/);if(i<2)assert.ok(reason.endsWith('QA_END_'+(i+1)));if(i===2)assert.ok(reason.includes('QA_JSON_END'));
   assert.ok(await run(`getComputedStyle($('error')).position==='fixed' && $('error').getBoundingClientRect().left>innerWidth/2 && $('error').getBoundingClientRect().top>innerHeight/2`));
   assert.deepEqual(await run(size),before);assert.equal(before[1],1010);assert.equal(before[2],before[3]);
  }

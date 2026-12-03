@@ -42,7 +42,7 @@ container = docker(
     "-d",
     "--rm",
     "-p",
-    "127.0.0.1::8123",
+    "127.0.0.1::8123", "-p", "127.0.0.1::9000",
     "-e",
     "CLICKHOUSE_PASSWORD=" + password,
     "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1",  # disposable row-policy fixture
@@ -50,6 +50,8 @@ container = docker(
 )
 try:
     url = "http://" + docker("port", container, "8123/tcp")
+
+    endpoint = "clickhouse://" + docker("port",container,"9000/tcp") if "--native" in sys.argv[2:] else url
 
     def sql(query, **params):
         return (
@@ -107,7 +109,7 @@ try:
                 "config",
                 {
                     "clickhouse": {
-                        "url": url,
+                        "url": endpoint,
                         "username": "default",
                         "password": password,
                     },
@@ -239,7 +241,7 @@ try:
                 "X-ClickHouse-User": "limited", "X-ClickHouse-Key": "test-only"}).strip() == b"1"
             original = api("config")
             orig_id = original["active"]
-            limited = {"url": url, "username": "limited", "password": "test-only"}
+            limited = {"url": endpoint, "username": "limited", "password": "test-only"}
             api("profile", {"action":"save", "name":"limited", "connection":limited})
             checkpoint = manifest_file.parent
             (checkpoint / "tables" / "other.jsonl").unlink()
@@ -281,8 +283,9 @@ try:
             sql("CREATE DATABASE profiles_test")
             sql("CREATE TABLE profiles_test.unique_table (id UInt8) ENGINE=Memory")
             for db, names in [("profiles_test", ["unique_table"]), ("default", ["other"])]:
-                dsn = f"clickhouse://default:{password}@{urllib.parse.urlsplit(url).netloc}/{db}"
+                dsn = f"clickhouse://default:{password}@{docker('port', container, '9000/tcp')}/{db}"
                 cfg = api("profile", {"action":"save", "name":db, "remember":db=="profiles_test", "connection":{"url":dsn}})
+                assert cfg["clickhouse"]["url"].startswith("clickhouse://")
                 assert api("tables", cfg["clickhouse"]) == names
             assert password not in (pathlib.Path(tmp) / "BoltDump/config.json").read_text(encoding="utf-8")
             assert password not in (pathlib.Path(tmp) / "BoltDump/events.json").read_text(encoding="utf-8")

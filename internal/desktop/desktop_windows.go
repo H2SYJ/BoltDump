@@ -44,7 +44,7 @@ func Run(ctx context.Context, address string, quit func()) error {
 	if err != nil {
 		return err
 	}
-	w := webview.NewWithOptions(webview.WebViewOptions{AutoFocus: true, DataPath: filepath.Join(dir, "BoltDump", "WebView2"), WindowOptions: webview.WindowOptions{Title: title, Width: 1024, Height: 700, Center: true}})
+	w := webview.NewWithOptions(webview.WebViewOptions{AutoFocus: true, DataPath: filepath.Join(dir, "BoltDump", "WebView2"), WindowOptions: webview.WindowOptions{IconId: 1, Title: title, Width: 1024, Height: 700, Center: true}})
 	if w == nil {
 		return errors.New("无法启动桌面窗口，请安装 Microsoft Edge WebView2 Runtime")
 	}
@@ -52,6 +52,17 @@ func Run(ctx context.Context, address string, quit func()) error {
 	var old uintptr
 	callback := syscall.NewCallback(func(h, msg, wp, lp uintptr) uintptr {
 		switch msg {
+		case 0x83: // WM_NCCALCSIZE: content owns caption; retain resizable/snap window styles.
+			// A maximized WS_THICKFRAME extends past the monitor work area.
+			// Let Windows inset that frame at the current monitor DPI.
+			if zoomed, _, _ := user.NewProc("IsZoomed").Call(h); zoomed == 0 {
+				return 0
+			}
+		case 0x112: // Shell minimize command follows the same tray policy.
+			if wp&0xfff0 == 0xf020 {
+				user.NewProc("ShowWindow").Call(h, 0)
+				return 0
+			}
 		case 0x10:
 			user.NewProc("ShowWindow").Call(h, 0)
 			return 0
@@ -72,6 +83,27 @@ func Run(ctx context.Context, address string, quit func()) error {
 		return err
 	}
 	defer user.NewProc("DestroyWindow").Call(hwnd)
+	const gwlStyle = ^uintptr(15)
+	style, _, _ := user.NewProc("GetWindowLongPtrW").Call(hwnd, gwlStyle)
+	user.NewProc("SetWindowLongPtrW").Call(hwnd, gwlStyle, style&^0x00c00000) // remove WS_CAPTION, keep maximize and sizing styles
+	user.NewProc("SetWindowPos").Call(hwnd, 0, 0, 0, 0, 0, 0x37)              // SWP_FRAMECHANGED without moving or activating
+	if err = w.Bind("boltWindow", func(action string) {
+		switch action {
+		case "hide":
+			user.NewProc("PostMessageW").Call(hwnd, 0x10, 0, 0)
+		case "maximize":
+			cmd := uintptr(3)
+			if v, _, _ := user.NewProc("IsZoomed").Call(hwnd); v != 0 {
+				cmd = 9
+			}
+			user.NewProc("ShowWindow").Call(hwnd, cmd)
+		case "drag":
+			user.NewProc("ReleaseCapture").Call()
+			user.NewProc("PostMessageW").Call(hwnd, 0x112, 0xf012, 0)
+		}
+	}); err != nil {
+		return err
+	}
 	trayCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
