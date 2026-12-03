@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -125,7 +126,7 @@ func TestLegacyScheduleMigration(t *testing.T) {
 		t.Fatal(e)
 	}
 	p, ok := a.cfg.profile(a.cfg.Active)
-	if !ok || p.Connection != before.ClickHouse || a.cfg.Destination != dir || a.cfg.Schedules[0].Backup.ProfileID != p.ID {
+	if !ok || !reflect.DeepEqual(p.Connection, before.ClickHouse) || a.cfg.Destination != dir || a.cfg.Schedules[0].Backup.ProfileID != p.ID {
 		t.Fatal("legacy settings not preserved")
 	}
 }
