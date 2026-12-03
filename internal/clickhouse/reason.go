@@ -26,5 +26,13 @@ func (c *Client) safeMessage(msg string) string {
 			msg = strings.ReplaceAll(msg, secret, "[已隐藏]")
 		}
 	}
+	// Connection parameter values may carry secrets of their own; redact any
+	// long enough to act as one. Keys are configuration names and stay visible
+	// so an unknown-setting diagnostic can be acted on.
+	for _, param := range c.params {
+		if len(param.Value) >= 4 {
+			msg = strings.ReplaceAll(msg, param.Value, "[已隐藏]")
+		}
+	}
 	return SafeReason(msg)
 }

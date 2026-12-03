@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -35,13 +37,22 @@ type DateRange struct {
 	To     time.Time
 }
 
+// Param is a connection-level key/value pair sent with every request of its
+// connection. Values may be sensitive: they are never written to logs and are
+// redacted from diagnostics.
+type Param struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
 type Config struct {
-	TLS      bool   `json:"tls,omitempty"`
-	Verify   bool   `json:"verify,omitempty"`
-	URL      string `json:"url"`
-	Database string `json:"database"`
-	Username string `json:"username"`
-	Password string `json:"password"`
+	TLS      bool    `json:"tls,omitempty"`
+	Verify   bool    `json:"verify,omitempty"`
+	URL      string  `json:"url"`
+	Database string  `json:"database"`
+	Username string  `json:"username"`
+	Password string  `json:"password"`
+	Params   []Param `json:"params,omitempty"`
 }
 
 type Client struct {
@@ -49,7 +60,11 @@ type Client struct {
 	baseURL  *url.URL
 	username string
 	password string
+	params   []Param
 	http     *http.Client
+
+	mu       sync.Mutex
+	excluded map[string]bool
 }
 
 func Normalize(cfg Config) (Config, error) {
@@ -82,6 +97,15 @@ func Normalize(cfg Config) (Config, error) {
 	if (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "clickhouse") || u.User != nil {
 		return Config{}, errors.New("请使用 HTTP、HTTPS 或 clickhouse:// 地址")
 	}
+	var params []Param
+	for _, p := range cfg.Params {
+		key := strings.TrimSpace(p.Key)
+		if key == "" {
+			return Config{}, errors.New("连接参数名不能为空")
+		}
+		params = append(params, Param{Key: key, Value: p.Value})
+	}
+	cfg.Params = params
 	cfg.URL = u.String()
 	return cfg, nil
 }
@@ -91,7 +115,48 @@ func NewClient(cfg Config) (*Client, error) {
 		return nil, err
 	}
 	u, _ := url.Parse(cfg.URL)
-	return &Client{cfg: cfg, baseURL: u, username: cfg.Username, password: cfg.Password, http: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	return &Client{cfg: cfg, baseURL: u, username: cfg.Username, password: cfg.Password, params: slices.Clone(cfg.Params), excluded: map[string]bool{}, http: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+}
+
+var unknownSettingRE = regexp.MustCompile(`(?i)unknown setting\s+'?([A-Za-z0-9_.]+)'?`)
+
+// unknownSetting extracts the rejected parameter name from a ClickHouse
+// "Unknown setting" error (Code 115). It reports the empty string when the
+// error carries another cause.
+func unknownSetting(message string) string {
+	match := unknownSettingRE.FindStringSubmatch(message)
+	if match == nil {
+		return ""
+	}
+	return match[1]
+}
+
+// exclude marks a connection parameter as unsupported by this server. Once
+// excluded the key is left out of every later request of this client, so a
+// learned exclusion never costs another failure.
+func (c *Client) exclude(key string) bool {
+	for _, p := range c.params {
+		if !strings.EqualFold(p.Key, key) {
+			continue
+		}
+		c.mu.Lock()
+		c.excluded[p.Key] = true
+		c.mu.Unlock()
+		return true
+	}
+	return false
+}
+
+func (c *Client) activeParams() []Param {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []Param
+	for _, p := range c.params {
+		if !c.excluded[p.Key] {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func (c *Client) RequireAtomicDatabase(ctx context.Context, db string) error {
@@ -181,10 +246,45 @@ func qualified(db, table string) (string, error) {
 }
 
 func (c *Client) request(ctx context.Context, query string, body io.Reader) (*http.Response, error) {
+	resp, err := c.roundtrip(ctx, query, body)
+	if err == nil {
+		return resp, nil
+	}
+	// Availability first: when the server rejects a connection parameter as an
+	// unknown setting, drop that key and retry once, provided the request body
+	// can be replayed. The retry outcome — success or its own verbatim error —
+	// is authoritative; a parameter the server cannot accept is never applied.
+	var failure *paramFailure
+	if errors.As(err, &failure) && c.exclude(failure.key) {
+		if body == nil {
+			return c.roundtrip(ctx, query, nil)
+		}
+		if seeker, ok := body.(io.Seeker); ok {
+			if _, seekErr := seeker.Seek(0, io.SeekStart); seekErr == nil {
+				return c.roundtrip(ctx, query, body)
+			}
+		}
+	}
+	return nil, err
+}
+
+// paramFailure marks a server diagnostic that names an unknown setting. The
+// key is the raw name the server reported; param values never appear in it.
+type paramFailure struct {
+	key string
+	err error
+}
+
+func (f *paramFailure) Error() string { return f.err.Error() }
+func (f *paramFailure) Unwrap() error { return f.err }
+
+func (c *Client) roundtrip(ctx context.Context, query string, body io.Reader) (*http.Response, error) {
 	u := *c.baseURL
 	q := u.Query()
+	for _, p := range c.activeParams() {
+		q.Set(p.Key, p.Value)
+	}
 	q.Set("wait_end_of_query", "1")
-	q.Set("session_timezone", "UTC")
 	q.Set("query", query)
 	u.RawQuery = q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), body)
@@ -212,14 +312,18 @@ func (c *Client) request(ctx context.Context, query string, body io.Reader) (*ht
 		// separate resource guard for malformed or unbounded HTTP responses;
 		// never present a partial (potentially unredactable) body as complete.
 		const maxDiagnostic = 8 << 20
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxDiagnostic+1))
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxDiagnostic+1))
 		if readErr != nil {
 			return nil, fmt.Errorf("ClickHouse HTTP %d：错误正文未完整接收", resp.StatusCode)
 		}
-		if len(body) > maxDiagnostic {
+		if len(raw) > maxDiagnostic {
 			return nil, fmt.Errorf("ClickHouse HTTP %d：错误正文超过 8 MiB 安全上限，未保存正文", resp.StatusCode)
 		}
-		return nil, fmt.Errorf("ClickHouse HTTP %d %s: %s", resp.StatusCode, http.StatusText(resp.StatusCode), c.safeMessage(strings.TrimSpace(string(body))))
+		diagnostic := fmt.Errorf("ClickHouse HTTP %d %s: %s", resp.StatusCode, http.StatusText(resp.StatusCode), c.safeMessage(strings.TrimSpace(string(raw))))
+		if key := unknownSetting(string(raw)); key != "" {
+			return nil, &paramFailure{key: key, err: diagnostic}
+		}
+		return nil, diagnostic
 	}
 	return resp, nil
 }
@@ -383,9 +487,11 @@ func (c *Client) ExistingTables(ctx context.Context, database string) (map[strin
 
 func (c *Client) Execute(ctx context.Context, query string) error {
 	if c.baseURL.Scheme == "clickhouse" {
-		db := c.nativeDB()
-		defer db.Close()
-		return c.nativeError(db.Exec(ctx, query))
+		return c.nativeRetry(func() error {
+			db := c.nativeDB()
+			defer db.Close()
+			return c.nativeError(db.Exec(ctx, query))
+		})
 	}
 	resp, err := c.request(ctx, query, nil)
 	if err != nil {

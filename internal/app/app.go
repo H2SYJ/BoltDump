@@ -238,6 +238,11 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 			}
 			p = Profile{Name: "手工连接 · " + time.Now().Format("20060102-150405.000000")}
 			if found && sameTarget(selected.Connection, normalized) {
+				// The wizard never edits connection parameters; keep the preset's
+				// parameters exactly like its stored password.
+				if len(c.ClickHouse.Params) == 0 {
+					c.ClickHouse.Params = selected.Connection.Params
+				}
 				// Keep a preset (and schedules bound to it) unchanged if this run overrides its fields.
 				if normalized.Database == selected.Connection.Database && normalized.Password == "" {
 					p = selected
@@ -295,10 +300,17 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 			id = *input.ProfileID
 		}
 		p, ok := cfg.profile(id)
-		if c.Password == "" && ok && c.Database == p.Connection.Database && sameTarget(c, p.Connection) {
-			c.Password = p.Connection.Password
-			if c.Password == "" && id == "legacy" {
-				c.Password = os.Getenv("BOLTDUMP_PASSWORD")
+		if ok && sameTarget(c, p.Connection) {
+			// The backup wizard never edits connection parameters; inherit them
+			// from the selected profile exactly like its stored password.
+			if len(c.Params) == 0 {
+				c.Params = p.Connection.Params
+			}
+			if c.Password == "" && c.Database == p.Connection.Database {
+				c.Password = p.Connection.Password
+				if c.Password == "" && id == "legacy" {
+					c.Password = os.Getenv("BOLTDUMP_PASSWORD")
+				}
 			}
 		}
 		client, err := clickhouse.NewClient(c)

@@ -26,7 +26,14 @@ func (c *Client) nativeOptions() *ch.Options {
 			port = "9440"
 		}
 	}
-	opt := &ch.Options{Addr: []string{net.JoinHostPort(host, port)}, Auth: ch.Auth{Database: c.cfg.Database, Username: c.username, Password: c.password}, DialTimeout: 10 * time.Second, Settings: ch.Settings{"session_timezone": "UTC"}}
+	opt := &ch.Options{Addr: []string{net.JoinHostPort(host, port)}, Auth: ch.Auth{Database: c.cfg.Database, Username: c.username, Password: c.password}, DialTimeout: 10 * time.Second}
+	settings := ch.Settings{}
+	for _, p := range c.activeParams() {
+		settings[p.Key] = p.Value
+	}
+	if len(settings) > 0 {
+		opt.Settings = settings
+	}
 	if c.cfg.TLS {
 		opt.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host, InsecureSkipVerify: !c.cfg.Verify}
 	}
@@ -50,68 +57,109 @@ func (c *Client) nativeError(err error) error {
 	return errors.New(detail)
 }
 
+// nativeRetry mirrors the HTTP fallback: when the server rejects a connection
+// parameter as an unknown setting, exclude the key and let the caller rerun
+// its operation once. Each call builds a fresh pool, so a retry re-dials with
+// the reduced settings and its outcome replaces the original failure.
+func (c *Client) nativeRetry(op func() error) error {
+	err := op()
+	if err == nil {
+		return nil
+	}
+	if key := unknownSetting(err.Error()); key != "" && c.exclude(key) {
+		return op()
+	}
+	return err
+}
+
 // Metadata queries each return one String column, including SHOW CREATE TABLE.
 func (c *Client) nativeMetadata(ctx context.Context, q string, decode func([]byte) error) error {
-	db := c.nativeDB()
-	defer db.Close()
-	rows, e := db.Query(ctx, q)
-	if e != nil {
-		return c.nativeError(e)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var s string
-		if e = rows.Scan(&s); e != nil {
+	return c.nativeRetry(func() error {
+		db := c.nativeDB()
+		defer db.Close()
+		rows, e := db.Query(ctx, q)
+		if e != nil {
 			return c.nativeError(e)
 		}
-		b, e := json.Marshal(map[string]string{rows.Columns()[0]: s})
-		if e != nil {
-			return e
+		defer rows.Close()
+		for rows.Next() {
+			var s string
+			if e = rows.Scan(&s); e != nil {
+				return c.nativeError(e)
+			}
+			b, e := json.Marshal(map[string]string{rows.Columns()[0]: s})
+			if e != nil {
+				return e
+			}
+			if e = decode(b); e != nil {
+				return e
+			}
 		}
-		if e = decode(b); e != nil {
-			return e
-		}
-	}
-	return c.nativeError(rows.Err())
+		return c.nativeError(rows.Err())
+	})
 }
 func (c *Client) nativeCount(ctx context.Context, name string) (int64, error) {
-	db := c.nativeDB()
-	defer db.Close()
 	var n uint64
-	e := db.QueryRow(ctx, "SELECT count() FROM "+name).Scan(&n)
-	return int64(n), c.nativeError(e)
+	err := c.nativeRetry(func() error {
+		db := c.nativeDB()
+		defer db.Close()
+		return c.nativeError(db.QueryRow(ctx, "SELECT count() FROM "+name).Scan(&n))
+	})
+	return int64(n), err
 }
 func (c *Client) nativeExport(ctx context.Context, q string, w io.Writer) (int64, int64, error) {
-	db := c.nativeDB()
-	defer db.Close()
-	rows, e := db.Query(ctx, "SELECT formatRow('JSONEachRow', *) FROM ("+q+")")
-	if e != nil {
-		return 0, 0, c.nativeError(e)
-	}
-	defer rows.Close()
 	var count, size int64
-	for rows.Next() {
-		var line string
-		if e = rows.Scan(&line); e != nil {
-			return count, size, c.nativeError(e)
-		}
-		n, e := io.WriteString(w, line)
-		size += int64(n)
+	err := c.nativeRetry(func() error {
+		db := c.nativeDB()
+		defer db.Close()
+		rows, e := db.Query(ctx, "SELECT formatRow('JSONEachRow', *) FROM ("+q+")")
 		if e != nil {
-			return count, size, e
+			return c.nativeError(e)
 		}
-		if n != len(line) {
-			return count, size, io.ErrShortWrite
+		defer rows.Close()
+		for rows.Next() {
+			var line string
+			if e = rows.Scan(&line); e != nil {
+				return c.nativeError(e)
+			}
+			n, e := io.WriteString(w, line)
+			size += int64(n)
+			if e != nil {
+				return e
+			}
+			if n != len(line) {
+				return io.ErrShortWrite
+			}
+			count++
 		}
-		count++
-	}
-	return count, size, c.nativeError(rows.Err())
+		return c.nativeError(rows.Err())
+	})
+	return count, size, err
 }
 
 // Let ClickHouse parse its own JSONEachRow with the destination's exact types.
 // Keep each insert bounded by a batch or a single large row. The caller writes
 // only to its private staging table and owns the final atomic rename.
 func (c *Client) nativeInsert(ctx context.Context, database, table, name string, r io.Reader) error {
+	// The exclusion probe already runs on the restore's earlier queries; retry
+	// here covers only a setting first exercised by this call. The batch reader
+	// is single-pass, so the retry must not have consumed data: the probe below
+	// is the first server contact and is replayable before any batch is read.
+	// Probe once before reading any data: an unknown setting fails at the
+	// handshake, so this absorbs the exclusion while the retry can still run.
+	// After the probe the single-pass reader is never replayed.
+	probe := c.nativeRetry(func() error {
+		db := c.nativeDB()
+		defer db.Close()
+		return c.nativeError(db.Exec(ctx, "SELECT 1"))
+	})
+	if probe != nil {
+		return probe
+	}
+	return c.nativeInsertOnce(ctx, database, table, name, r)
+}
+
+func (c *Client) nativeInsertOnce(ctx context.Context, database, table, name string, r io.Reader) error {
 	db := c.nativeDB()
 	defer db.Close()
 	rows, e := db.Query(ctx, "SELECT name,type FROM system.columns WHERE database=? AND table=? AND default_kind NOT IN ('ALIAS','MATERIALIZED','EPHEMERAL') ORDER BY position", database, table)
