@@ -140,20 +140,31 @@ func utcMidnight(t time.Time) bool {
 }
 
 // NormalizeLegacy rewrites a persisted date range carrying a time-of-day
-// into the smallest UTC-midnight-aligned range that still covers every
-// instant of the original interval: from floors down, to ceils up. The
-// pre-upgrade exporter formatted each bound as a full 'YYYY-MM-DD
-// HH:MM:SS' UTC literal (precise instant semantics — verified against
-// the pre-split baseline commit), so compatibility means never exporting
-// fewer rows than the original range did: a backup tool errs on the side
-// of including, never silently dropping, covered data. Ranges already
-// valid for the current contract are returned unchanged.
+// into a UTC-midnight-aligned range that provably covers every row the
+// original range exported. The pre-upgrade exporter formatted each bound
+// as a full 'YYYY-MM-DD HH:MM:SS' UTC literal, but ClickHouse interprets
+// that zone-less string in the COLUMN'S time zone (or the server's, for
+// columns without one), so the old query really selected the instant
+// window [from-Z, to-Z) where Z is the column zone's UTC offset — not
+// the stored UTC interval itself. Compatibility means never exporting
+// fewer rows than the old query did, yet the scheduler cannot know each
+// table's column zone when it normalizes. The conservative answer chosen
+// here is worst-offset expansion: real zone offsets span -12:00..+14:00
+// (Baker/Howland Islands −12:00, Kiritimati +14:00), so flooring
+// (from − 14h) and ceiling (to + 12h) yields the smallest single
+// zone-independent window covering every zone's effective selection.
+// This deliberately trades minimality for correctness — the export can
+// widen by up to one extra day per end beyond what the actual column
+// zone would need; the trade-off is documented per the dispatch ruling
+// (the superset must cover the real legacy export, minimality may yield:
+// a backup tool errs on the side of including, never silently dropping,
+// covered data). Ranges already valid for the current contract are
+// returned unchanged, so new rules (rejected unless midnight-aligned)
+// are never widened.
 //
-// The same-day degenerate edge (both bounds within one calendar day)
-// widens to that full day for free: ceil(to) is strictly after
-// floor(from) whenever from < to, so no special casing is needed, and
-// the widening direction matches the "export more, never less" principle
-// the review accepted.
+// The same-day degenerate edge widens to whole days for free, and the
+// widening direction matches the "export more, never less" principle the
+// review accepted.
 func (r *DateRange) NormalizeLegacy() {
 	if r == nil || !r.Enabled() {
 		return
@@ -171,8 +182,17 @@ func (r *DateRange) NormalizeLegacy() {
 		}
 		return floorDay(t).AddDate(0, 0, 1)
 	}
-	r.From, r.To = floorDay(r.From), ceilDay(r.To)
+	// Worst-case expansion: an effective instant is the stored instant
+	// minus the column zone offset Z (real offsets span −12h..+14h). The
+	// earliest possible effective `from` sits at Z = +14h, the latest
+	// possible effective `to` at Z = −12h.
+	r.From, r.To = floorDay(r.From.Add(-legacyEarliestEffectiveFrom)), ceilDay(r.To.Add(legacyLatestEffectiveTo))
 }
+
+const (
+	legacyEarliestEffectiveFrom = 14 * time.Hour
+	legacyLatestEffectiveTo     = 12 * time.Hour
+)
 
 type BackupRequest struct {
 	ProfileID   string       `json:"profileId,omitempty"`
