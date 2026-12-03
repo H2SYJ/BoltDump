@@ -120,7 +120,8 @@ func (c *Controller) installIcon() {
 		return
 	}
 	icon := notifyIconData{cbSize: uint32(unsafe.Sizeof(notifyIconData{})), hWnd: c.hwnd, uID: 1, uFlags: nifMessage | nifTip | 2, callbackMessage: wmTray}
-	icon.hIcon, _, _ = user32.NewProc("LoadIconW").Call(0, 32512)
+	instance, _, _ := getModuleHandle.Call(0)
+	icon.hIcon, _, _ = user32.NewProc("LoadIconW").Call(instance, 1)
 	copy(icon.tip[:], syscall.StringToUTF16("BoltDump 正在运行"))
 	shellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&icon)))
 }

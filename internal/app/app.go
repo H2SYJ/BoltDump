@@ -213,7 +213,10 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		return a.changeProfile(cfg, cmd)
 	case "/api/config":
-		var c Config
+		var c struct {
+			Config
+			ProfileID *string `json:"profileId"`
+		}
 		if e := decode(&c); e != nil {
 			return nil, e
 		}
@@ -223,6 +226,27 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		cfg.Destination = c.Destination
 		p, _ := cfg.profile(cfg.Active)
+		if c.ProfileID != nil {
+			selected, found := cfg.profile(*c.ProfileID)
+			normalized, err := clickhouse.Normalize(c.ClickHouse)
+			if err != nil {
+				return nil, err
+			}
+			c.ClickHouse = normalized
+			if *c.ProfileID != "" && !found {
+				return nil, errors.New("连接不存在")
+			}
+			p = Profile{Name: "手工连接 · " + time.Now().Format("20060102-150405.000000")}
+			if found && sameTarget(selected.Connection, normalized) {
+				// Keep a preset (and schedules bound to it) unchanged if this run overrides its fields.
+				if normalized.Database == selected.Connection.Database && normalized.Password == "" {
+					p = selected
+				} else if normalized.Password == "" {
+					c.ClickHouse.Password = selected.Connection.Password
+					if c.ClickHouse.Password == "" && selected.ID == "legacy" {c.ClickHouse.Password=os.Getenv("BOLTDUMP_PASSWORD")}
+				}
+			}
+		}
 		return a.changeProfile(cfg, profileCommand{Action: "save", ID: p.ID, Name: p.Name, Remember: p.Remember, Connection: c.ClickHouse})
 	case "/api/schedules":
 		var schedules []model.Schedule
@@ -255,19 +279,27 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		return true, nil
 	case "/api/tables":
-		var c clickhouse.Config
-		if err := decode(&c); err != nil {
+		var input struct {
+			clickhouse.Config
+			ProfileID *string `json:"profileId"`
+		}
+		if err := decode(&input); err != nil {
 			return nil, err
 		}
-		c, err := clickhouse.Normalize(c)
+		c, err := clickhouse.Normalize(input.Config)
 		if err != nil {
 			return nil, err
 		}
-		if c.Password == "" && c.URL == cfg.ClickHouse.URL && c.Username == cfg.ClickHouse.Username {
-			c.Password = cfg.ClickHouse.Password
+		id := cfg.Active
+		if input.ProfileID != nil {
+			id = *input.ProfileID
 		}
-		if c.Password == "" && cfg.Active == "legacy" && c.URL == cfg.ClickHouse.URL && c.Username == cfg.ClickHouse.Username {
-			c.Password = os.Getenv("BOLTDUMP_PASSWORD")
+		p, ok := cfg.profile(id)
+		if c.Password == "" && ok && c.Database == p.Connection.Database && sameTarget(c, p.Connection) {
+			c.Password = p.Connection.Password
+			if c.Password == "" && id == "legacy" {
+				c.Password = os.Getenv("BOLTDUMP_PASSWORD")
+			}
 		}
 		client, err := clickhouse.NewClient(c)
 		if err != nil {

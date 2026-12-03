@@ -23,6 +23,10 @@ type profileCommand struct {
 	Connection       clickhouse.Config
 }
 
+func sameTarget(a, b clickhouse.Config) bool {
+	return a.URL == b.URL && a.Username == b.Username && a.TLS == b.TLS && a.Verify == b.Verify
+}
+
 func (c Config) profile(id string) (Profile, bool) {
 	for _, p := range c.Profiles {
 		if p.ID == id {
@@ -124,7 +128,7 @@ func (a *App) changeProfile(c Config, cmd profileCommand) (Config, error) {
 			c.Profiles = append(c.Profiles, Profile{})
 		} else {
 			old := c.Profiles[i].Connection
-			same := conn.URL == old.URL && conn.Username == old.Username
+			same := sameTarget(conn, old)
 			if used && (!same || old.Database != conn.Database) {
 				return Config{}, errors.New("定时规则正在使用此连接，请新建连接")
 			}

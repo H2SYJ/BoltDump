@@ -40,7 +40,7 @@ func TestProfilesAcrossRestart(t *testing.T) {
 			fmt.Fprintf(w, `{"name":"%s_table"}`, db)
 		}))
 		defer srv.Close()
-		cfg, err := a.changeProfile(a.config(), profileCommand{Action: "save", Name: db, Remember: db == "alpha", Connection: clickhouse.Config{URL: "clickhouse://reader:" + pwd + "@" + strings.TrimPrefix(srv.URL, "http://") + "/" + db}})
+		cfg, err := a.changeProfile(a.config(), profileCommand{Action: "save", Name: db, Remember: db == "alpha", Connection: clickhouse.Config{URL: srv.URL, Username: "reader", Password: pwd, Database: db}})
 		if err != nil {
 			t.Fatal(err)
 		}

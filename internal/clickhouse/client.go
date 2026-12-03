@@ -36,6 +36,8 @@ type DateRange struct {
 }
 
 type Config struct {
+	TLS      bool   `json:"tls,omitempty"`
+	Verify   bool   `json:"verify,omitempty"`
 	URL      string `json:"url"`
 	Database string `json:"database"`
 	Username string `json:"username"`
@@ -43,6 +45,7 @@ type Config struct {
 }
 
 type Client struct {
+	cfg      Config
 	baseURL  *url.URL
 	username string
 	password string
@@ -59,7 +62,7 @@ func Normalize(cfg Config) (Config, error) {
 		return Config{}, errors.New("连接地址无效，请检查协议、主机与端口")
 	}
 	if u.Scheme == "clickhouse" {
-		u.Scheme = "http"
+
 		if u.User != nil {
 			cfg.Username = u.User.Username()
 			if p, ok := u.User.Password(); ok {
@@ -76,7 +79,7 @@ func Normalize(cfg Config) (Config, error) {
 		u.Path = ""
 		u.RawPath = ""
 	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+	if (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "clickhouse") || u.User != nil {
 		return Config{}, errors.New("请使用 HTTP、HTTPS 或 clickhouse:// 地址")
 	}
 	cfg.URL = u.String()
@@ -88,7 +91,7 @@ func NewClient(cfg Config) (*Client, error) {
 		return nil, err
 	}
 	u, _ := url.Parse(cfg.URL)
-	return &Client{baseURL: u, username: cfg.Username, password: cfg.Password, http: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	return &Client{cfg: cfg, baseURL: u, username: cfg.Username, password: cfg.Password, http: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
 func (c *Client) RequireAtomicDatabase(ctx context.Context, db string) error {
@@ -136,7 +139,16 @@ func (c *Client) TableUUID(ctx context.Context, db, table string) (string, error
 	}
 	return uuid, err
 }
+func (c *Client) endpointID() string {
+	if c.baseURL.Scheme == "clickhouse" && c.cfg.TLS {
+		return c.baseURL.String() + "?tls=true"
+	}
+	return c.baseURL.String()
+}
 func (c *Client) Name() string {
+	if c.baseURL.Scheme == "clickhouse" {
+		return fmt.Sprintf("clickhouse-native:%x", sha256.Sum256([]byte(c.endpointID())))
+	}
 	return fmt.Sprintf("clickhouse-http:%x", sha256.Sum256([]byte(c.baseURL.String())))
 }
 
@@ -146,7 +158,7 @@ func (c *Client) BackupOrigin(profileID string) string {
 	if profileID == "" {
 		return ""
 	}
-	return fmt.Sprintf("profile-v1:%x", sha256.Sum256([]byte(profileID+"\x00"+c.baseURL.String()+"\x00"+c.username)))
+	return fmt.Sprintf("profile-v1:%x", sha256.Sum256([]byte(profileID+"\x00"+c.endpointID()+"\x00"+c.username)))
 }
 
 func quoteIdentifier(value string) string {
@@ -213,6 +225,9 @@ func (c *Client) request(ctx context.Context, query string, body io.Reader) (*ht
 }
 
 func (c *Client) queryJSONLines(ctx context.Context, query string, decode func([]byte) error) error {
+	if c.baseURL.Scheme == "clickhouse" {
+		return c.nativeMetadata(ctx, query, decode)
+	}
 	resp, err := c.request(ctx, query+" FORMAT JSONEachRow", nil)
 	if err != nil {
 		return err
@@ -294,6 +309,9 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 		}
 		query += " WHERE " + quoteIdentifier(dateRange.Column) + " >= " + quoteLiteral(dateRange.From.UTC().Format("2006-01-02 15:04:05")) + " AND " + quoteIdentifier(dateRange.Column) + " < " + quoteLiteral(dateRange.To.UTC().Format("2006-01-02 15:04:05"))
 	}
+	if c.baseURL.Scheme == "clickhouse" {
+		return c.nativeExport(ctx, query, destination)
+	}
 	query += " FORMAT JSONEachRow"
 	resp, err := c.request(ctx, query, nil)
 	if err != nil {
@@ -336,6 +354,9 @@ func (c *Client) CountRows(ctx context.Context, db, table string) (int64, error)
 	if err != nil {
 		return 0, err
 	}
+	if c.baseURL.Scheme == "clickhouse" {
+		return c.nativeCount(ctx, name)
+	}
 	resp, err := c.request(ctx, "SELECT count() FROM "+name+" FORMAT TabSeparated", nil)
 	if err != nil {
 		return 0, err
@@ -361,6 +382,11 @@ func (c *Client) ExistingTables(ctx context.Context, database string) (map[strin
 }
 
 func (c *Client) Execute(ctx context.Context, query string) error {
+	if c.baseURL.Scheme == "clickhouse" {
+		db := c.nativeDB()
+		defer db.Close()
+		return c.nativeError(db.Exec(ctx, query))
+	}
 	resp, err := c.request(ctx, query, nil)
 	if err != nil {
 		return err
@@ -374,6 +400,9 @@ func (c *Client) InsertJSONEachRow(ctx context.Context, database, table string, 
 	qualifiedName, err := qualified(database, table)
 	if err != nil {
 		return err
+	}
+	if c.baseURL.Scheme == "clickhouse" {
+		return c.nativeInsert(ctx, database, table, qualifiedName, source)
 	}
 	resp, err := c.request(ctx, "INSERT INTO "+qualifiedName+" FORMAT JSONEachRow", source)
 	if err != nil {

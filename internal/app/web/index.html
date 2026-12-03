@@ -5,6 +5,24 @@
 <title>BoltDump</title>
 <link rel="stylesheet" href="desktop.css">
 <body>
+      <div class="titlebar">
+        <div class="titlebar-left">
+          <img src="boltdump.svg" width="22" height="22" alt="">
+          <span class="titlebar-title">BoltDump</span>
+          <span class="titlebar-tag">ClickHouse 单机版 · Windows Desktop</span>
+        </div>
+        <div class="titlebar-controls">
+          <button class="win-btn" title="最小化到托盘" aria-label="最小化到托盘" data-window="hide">
+            <svg width="12" height="12" viewBox="0 0 12 12"><line x1="2" y1="6" x2="10" y2="6" stroke="currentColor" stroke-width="1.4"/></svg>
+          </button>
+          <button class="win-btn" title="切换窗口大小" aria-label="切换窗口大小" data-window="maximize">
+            <svg width="12" height="12" viewBox="0 0 12 12"><rect x="2.2" y="2.2" width="7.6" height="7.6" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+          </button>
+          <button class="win-btn close" title="关闭主窗口" aria-label="关闭主窗口" data-window="hide">
+            <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" stroke-width="1.4"/></svg>
+          </button>
+        </div>
+      </div>
 <main class="window-body">        <aside class="sidebar" aria-label="主功能导航">
           <div>
             <div class="brandline">BoltDump<small>ClickHouse 单机版 · Windows Desktop</small>
@@ -63,7 +81,7 @@
                 <span id="navSchedDot" class="status-dot dot-ok" title="定时调度已启用">
 </span>
               </button>
-            <button class="nav-item" data-nav="settings">设置</button><button class="nav-item" data-nav="logs">日志</button></nav>
+            <button class="nav-item" data-nav="settings"><span class="nav-item-main"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true" focusable="false"><path d="M3 7h5m5 0h8M3 17h11m5 0h2"/><circle cx="10.5" cy="7" r="2.5"/><circle cx="16.5" cy="17" r="2.5"/></svg>设置</span></button><button class="nav-item" data-nav="logs"><span class="nav-item-main"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true" focusable="false"><path d="M5 3h10l4 4v14H5zM14 3v5h5M8 12h8M8 16h6"/></svg>日志</span></button></nav>
           </div>
 
           <div class="sidebar-arch-card">
@@ -93,7 +111,7 @@
           </div>
         </aside>
 <div class="workspace">
-<aside id="error" hidden class="callout danger error" role="alert"><span id="reason"></span> <button class="btn" data-go="logs">查看日志</button></aside>
+<aside id="error" hidden class="callout danger error" role="alert"><div class="toast-head"><strong id="toastTitle">操作失败</strong><button id="dismiss" aria-label="关闭提示">×</button></div><div id="reason"></div> <button class="btn" data-go="logs">查看日志</button></aside>
 <section id="overview" hidden>
 <header class="page-head">
 <div>
@@ -176,13 +194,14 @@
 </div>
 <div class="form-grid">
 <label class="form-field">
-<span class="field-label">HTTP(S) 或 clickhouse:// 地址</span>
+<span class="field-label">已保存连接</span><select class="select" id="preset"></select></label><label class="form-field"><span class="field-label">HTTP(S) 或 clickhouse:// 地址</span>
 <input class="input" id="chUrl" type="url" >
 </label>
 <label class="form-field">
 <span class="field-label">源数据库</span>
 <input class="input" id="db" type="text" >
 </label>
+<div id="chSecurity" class="security" hidden><label><input type="checkbox" id="chTLS">使用 TLS 加密</label><div id="chOptions" hidden><label><input type="checkbox" id="chVerify">校验服务器证书</label><p class="field-hint" id="chHint"></p></div></div>
 <label class="form-field">
 <span class="field-label">用户名</span>
 <input class="input" id="user" type="text" >
@@ -339,8 +358,8 @@
 </section>
 <section id="logs" hidden><h1 class="page-title">操作日志</h1><p class="page-subtitle">最近 30 天，最新记录在前。</p><div class="card" id="logRows"></div></section>
 <section id="settings" hidden><h1 class="page-title">桌面设置</h1><div class="card"><h2 class="card-title">外观</h2><button class="btn" id="theme">切换深色</button></div>
-<div class="card"><h2 class="card-title">ClickHouse 连接</h2><p>选择已有连接后，备份与恢复将使用该连接。定时规则仍使用创建时的连接。</p><label>当前连接 <select id="profiles" class="select"></select></label> <button id="newProfile" class="btn">新增连接</button><div class="form-grid">
-<label>名称<input class="input" id="pName"></label><label>连接地址<input class="input" id="pUrl" placeholder="clickhouse://user@host:8123/db"></label><label>数据库<input class="input" id="pDb"></label><label>用户名<input class="input" id="pUser"></label><label>密码<input type="password" class="input" id="pPassword" placeholder="留空沿用当前密码"></label><label><input type="checkbox" id="pRemember">在 Windows 中记住密码</label></div><div class="toolbar"><button id="saveProfile" class="btn btn-primary">保存并使用</button><button id="deleteProfile" class="btn">删除连接</button></div></div></section>
+<div class="card"><h2 class="card-title">连接管理</h2><p class="field-hint">选择已有连接后，备份与恢复将使用该连接。定时规则仍使用创建时的连接。</p><label>当前连接 <select id="profiles" class="select"></select></label> <button id="newProfile" class="btn">新增连接</button></div><div class="card"><h2 class="card-title">连接配置</h2><p class="field-hint">地址决定传输协议。修改服务器或账户后，请重新输入密码。</p><div class="form-grid">
+<label>名称<input class="input" id="pName"></label><label>连接地址<input class="input" id="pUrl" placeholder="clickhouse://host:9000/db"></label><label>数据库<input class="input" id="pDb"></label><div id="pSecurity" class="security" hidden><label><input type="checkbox" id="pTLS">使用 TLS 加密</label><div id="pOptions" hidden><label><input type="checkbox" id="pVerify">校验服务器证书</label><p class="field-hint" id="pHint"></p></div></div><label>用户名<input class="input" id="pUser"></label><label>密码<input type="password" class="input" id="pPassword" placeholder="留空沿用当前密码"></label><label><input type="checkbox" id="pRemember">在 Windows 中记住密码</label></div><div class="toolbar"><button id="saveProfile" class="btn btn-primary">保存并使用</button><button id="deleteProfile" class="btn">删除连接</button></div></div></section>
 <section id="schedules" hidden>
 <header class="page-head">
 <div>
