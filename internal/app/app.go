@@ -141,9 +141,27 @@ func New() (*App, error) {
 		defer end()
 		a.msg("定时备份正在启动")
 		defer a.msg("")
+		// 兼容旧规则：升级前持久化的规则可能带有时分秒。旧查询按列时区
+		// 解释无时区字面量，因此归一化按最坏时区偏移外扩取整（见
+		// model.NormalizeLegacy 的论证），保证旧规则升级后覆盖真实旧导出、
+		// 不静默少导、也不整体校验失败。归一化已在加载时统一完成（见
+		// New），此处是防御性兜底；新建的规则在保存接口已被零点对齐
+		// 校验拦住，归一化对它们是无操作。
+		if schedule.Backup.DateRange != nil {
+			schedule.Backup.DateRange.NormalizeLegacy()
+		}
 		_, e := a.backup(ctx, schedule.Backup)
 		return e
 	})
+	for i := range a.cfg.Schedules {
+		// 加载即归一化旧规则（启用与禁用一视同仁）：保存接口对整个规则
+		// 列表做零点对齐校验，只在定时任务触发时才归一化会让从未触发或
+		// 已禁用的旧规则永久阻塞其他规则的新增与修改。归一化是幂等的，
+		// 合法的新规则不受影响。
+		if r := a.cfg.Schedules[i].Backup.DateRange; r != nil {
+			r.NormalizeLegacy()
+		}
+	}
 	for _, v := range a.cfg.Schedules {
 		v.NextRun = time.Time{}
 		a.sched.Add(v)
@@ -363,6 +381,11 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		for _, s := range schedules {
 			if s.Hour < 0 || s.Hour > 23 || s.Minute < 0 || s.Minute > 59 || s.Backup.Database == "" || !filepath.IsAbs(s.Backup.Destination) {
 				return nil, errors.New("计划配置无效")
+			}
+			if r := s.Backup.DateRange; r != nil {
+				if err := r.Valid(); err != nil {
+					return nil, fmt.Errorf("规则 %s 的日期范围无效：%s", s.ID, err)
+				}
 			}
 		}
 		cfg.Schedules = schedules

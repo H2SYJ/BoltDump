@@ -234,14 +234,36 @@
 <input class="input" id="column" type="text" >
 </label>
 <label class="form-field">
-<span class="field-label">起始时间（含）</span>
-<input class="input" id="from" type="datetime-local" >
+<span class="field-label">起始日期（含）</span>
+<input class="input" id="from" type="date" >
 </label>
 <label class="form-field">
-<span class="field-label">结束时间（不含）</span>
-<input class="input" id="to" type="datetime-local" >
+<span class="field-label">结束日期（不含）</span>
+<input class="input" id="to" type="date" >
 </label>
 </div>
+<div class="form-grid" id="splitFields">
+<label class="check-row"><input type="checkbox" id="splitEnabled" checked><span>按时间片拆分执行（默认开启）</span></label>
+<label class="form-field">
+<span class="field-label">拆分粒度</span>
+<select class="select" id="sliceHours">
+<option value="24" selected>按天（24 小时）</option>
+<option value="12">12 小时</option>
+<option value="6">6 小时</option>
+<option value="1">1 小时</option>
+</select>
+</label>
+<label class="form-field">
+<span class="field-label">分片并发数</span>
+<select class="select" id="sliceConcurrency">
+<option value="1">1（串行）</option>
+<option value="2" selected>2（默认，兼顾源端压力）</option>
+<option value="4">4</option>
+<option value="8">8（上限）</option>
+</select>
+</label>
+</div>
+<p class="field-hint" id="splitHint">拆分后按天片逐个导出、可并发，中断续接以「表 × 天片」为粒度复核；关闭后回到一次性范围查询。</p>
 </div>
 </div>
 </div>

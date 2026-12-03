@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -37,30 +38,200 @@ type DateRange struct {
 	To     time.Time `json:"to,omitempty"`
 }
 
+// SplitConfig controls slice-based export for date-range backups. Enabled
+// defaults to true when the key is absent from a request (see ResolveSplit);
+// SliceHours is the slice granularity in hours (24 = one day, aligned to UTC
+// midnight) and Concurrency caps how many slices export at once.
+type SplitConfig struct {
+	Enabled     bool `json:"enabled"`
+	SliceHours  int  `json:"sliceHours"`
+	Concurrency int  `json:"concurrency"`
+}
+
+const (
+	DefaultSliceHours      = 24
+	DefaultSliceConcurrent = 2
+	MaxSliceConcurrent     = 8
+)
+
+// ResolveSplit fills user-configurable defaults. A nil config means the caller
+// never expressed a choice: splitting stays on (the product default). An
+// explicit config keeps the user's enabled flag but still fills zero values.
+func ResolveSplit(split *SplitConfig, dateRange *DateRange) SplitConfig {
+	cfg := SplitConfig{Enabled: true, SliceHours: DefaultSliceHours, Concurrency: DefaultSliceConcurrent}
+	if split != nil {
+		cfg.Enabled = split.Enabled
+		if split.SliceHours != 0 {
+			cfg.SliceHours = split.SliceHours
+		}
+		if split.Concurrency != 0 {
+			cfg.Concurrency = split.Concurrency
+		}
+	}
+	if !dateRange.Enabled() {
+		cfg.Enabled = false
+	}
+	return cfg
+}
+
+func (c SplitConfig) Valid() error {
+	if c.SliceHours < 1 || c.SliceHours > 24*366 {
+		return errors.New("切片粒度须在 1 小时到 366 天之间")
+	}
+	if c.Concurrency < 1 || c.Concurrency > MaxSliceConcurrent {
+		return fmt.Errorf("切片并发数须在 1 到 %d 之间", MaxSliceConcurrent)
+	}
+	return nil
+}
+
+// SliceWindows partitions [from, to) into half-open windows of sliceHours,
+// aligned so that 24-hour slices always start at a UTC midnight. Adjacent
+// windows share exactly one boundary instant, so a row on a boundary belongs
+// to exactly one slice.
+func SliceWindows(from, to time.Time, sliceHours int) [][2]time.Time {
+	if sliceHours < 1 {
+		sliceHours = DefaultSliceHours
+	}
+	step := time.Duration(sliceHours) * time.Hour
+	start := from.UTC()
+	end := to.UTC()
+	var windows [][2]time.Time
+	for cur := start; cur.Before(end); {
+		next := cur.Add(step)
+		if sliceHours%24 == 0 {
+			// Re-align to UTC midnight so day slices are calendar days.
+			next = cur.Truncate(24 * time.Hour).Add(step)
+		}
+		if next.After(end) {
+			next = end
+		}
+		windows = append(windows, [2]time.Time{cur, next})
+		cur = next
+	}
+	return windows
+}
+
 func (r *DateRange) Enabled() bool {
 	return r != nil && r.Column != "" && !r.From.IsZero() && !r.To.IsZero()
 }
 
+// Valid reports why a range cannot be exported. Besides being enabled and
+// ordered, both bounds must sit exactly on a UTC midnight: the confirmed
+// product semantics only address whole days, and silently re-interpreting a
+// non-midnight bound would silently drop rows inside the range or export
+// rows outside it.
+func (r *DateRange) Valid() error {
+	switch {
+	case r == nil:
+		return errors.New("日期范围未提供")
+	case r.Column == "" || r.From.IsZero() || r.To.IsZero():
+		return errors.New("日期范围须包含日期字段与起止日期")
+	case !r.To.After(r.From):
+		return errors.New("结束日期须晚于开始日期")
+	case !utcMidnight(r.From) || !utcMidnight(r.To):
+		return errors.New("起止时间须对齐 UTC 零点（精确到日期），不支持带时分秒的范围")
+	}
+	return nil
+}
+
+func utcMidnight(t time.Time) bool {
+	u := t.UTC()
+	return u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0
+}
+
+// NormalizeLegacy rewrites a persisted date range carrying a time-of-day
+// into a UTC-midnight-aligned range that provably covers every row the
+// original range exported. The pre-upgrade exporter formatted each bound
+// as a full 'YYYY-MM-DD HH:MM:SS' UTC literal, but ClickHouse interprets
+// that zone-less string in the COLUMN'S time zone (or the server's, for
+// columns without one), so the old query really selected the instant
+// window [from-Z, to-Z) where Z is the column zone's UTC offset — not
+// the stored UTC interval itself. Compatibility means never exporting
+// fewer rows than the old query did, yet the scheduler cannot know each
+// table's column zone when it normalizes. The conservative answer chosen
+// here is worst-offset expansion: real zone offsets span -12:00..+14:00
+// (Baker/Howland Islands −12:00, Kiritimati +14:00), so flooring
+// (from − 14h) and ceiling (to + 12h) yields the smallest single
+// zone-independent window covering every zone's effective selection.
+// This deliberately trades minimality for correctness — the export can
+// widen by up to one extra day per end beyond what the actual column
+// zone would need; the trade-off is documented per the dispatch ruling
+// (the superset must cover the real legacy export, minimality may yield:
+// a backup tool errs on the side of including, never silently dropping,
+// covered data). Ranges already valid for the current contract are
+// returned unchanged, so new rules (rejected unless midnight-aligned)
+// are never widened.
+//
+// The same-day degenerate edge widens to whole days for free, and the
+// widening direction matches the "export more, never less" principle the
+// review accepted.
+func (r *DateRange) NormalizeLegacy() {
+	if r == nil || !r.Enabled() {
+		return
+	}
+	if utcMidnight(r.From) && utcMidnight(r.To) {
+		return
+	}
+	floorDay := func(t time.Time) time.Time {
+		u := t.UTC()
+		return time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
+	}
+	ceilDay := func(t time.Time) time.Time {
+		if utcMidnight(t) {
+			return t.UTC()
+		}
+		return floorDay(t).AddDate(0, 0, 1)
+	}
+	// Worst-case expansion: an effective instant is the stored instant
+	// minus the column zone offset Z (real offsets span −12h..+14h). The
+	// earliest possible effective `from` sits at Z = +14h, the latest
+	// possible effective `to` at Z = −12h.
+	r.From, r.To = floorDay(r.From.Add(-legacyEarliestEffectiveFrom)), ceilDay(r.To.Add(legacyLatestEffectiveTo))
+}
+
+const (
+	legacyEarliestEffectiveFrom = 14 * time.Hour
+	legacyLatestEffectiveTo     = 12 * time.Hour
+)
+
 type BackupRequest struct {
-	ProfileID   string     `json:"profileId,omitempty"`
-	ID          string     `json:"id,omitempty"`
-	Database    string     `json:"database"`
-	Tables      []string   `json:"tables"`
-	Destination string     `json:"destination"`
-	DateRange   *DateRange `json:"dateRange,omitempty"`
+	ProfileID   string       `json:"profileId,omitempty"`
+	ID          string       `json:"id,omitempty"`
+	Database    string       `json:"database"`
+	Tables      []string     `json:"tables"`
+	Destination string       `json:"destination"`
+	DateRange   *DateRange   `json:"dateRange,omitempty"`
+	Split       *SplitConfig `json:"split,omitempty"`
+}
+
+// SliceManifest records one table slice (a half-open time window). Completed
+// slices carry their sha256 so a resume can verify and skip them; the table's
+// final file is the concatenation of its slices in index order.
+type SliceManifest struct {
+	Digest      string      `json:"sha256"`
+	File        string      `json:"file"`
+	Status      TableStatus `json:"status"`
+	Index       int         `json:"index"`
+	Rows        int64       `json:"rows"`
+	Bytes       int64       `json:"bytes"`
+	From        time.Time   `json:"from"`
+	To          time.Time   `json:"to"`
+	StartedAt   time.Time   `json:"startedAt,omitempty"`
+	CompletedAt time.Time   `json:"completedAt,omitempty"`
 }
 
 type TableManifest struct {
-	Digest      string      `json:"sha256"`
-	Name        string      `json:"name"`
-	CreateSQL   string      `json:"createSql"`
-	DataFile    string      `json:"dataFile"`
-	Status      TableStatus `json:"status"`
-	Rows        int64       `json:"rows"`
-	Bytes       int64       `json:"bytes"`
-	Error       string      `json:"error,omitempty"`
-	StartedAt   time.Time   `json:"startedAt,omitempty"`
-	CompletedAt time.Time   `json:"completedAt,omitempty"`
+	Digest      string          `json:"sha256"`
+	Name        string          `json:"name"`
+	CreateSQL   string          `json:"createSql"`
+	DataFile    string          `json:"dataFile"`
+	Status      TableStatus     `json:"status"`
+	Rows        int64           `json:"rows"`
+	Bytes       int64           `json:"bytes"`
+	Error       string          `json:"error,omitempty"`
+	Slices      []SliceManifest `json:"slices,omitempty"`
+	StartedAt   time.Time       `json:"startedAt,omitempty"`
+	CompletedAt time.Time       `json:"completedAt,omitempty"`
 }
 
 type BackupManifest struct {
@@ -73,6 +244,7 @@ type BackupManifest struct {
 	Origin      string          `json:"origin,omitempty"`
 	Destination string          `json:"destination"`
 	DateRange   *DateRange      `json:"dateRange,omitempty"`
+	Split       *SplitConfig    `json:"split,omitempty"`
 	Status      BackupStatus    `json:"status"`
 	Tables      []TableManifest `json:"tables"`
 	Error       string          `json:"error,omitempty"`

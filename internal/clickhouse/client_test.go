@@ -3,10 +3,12 @@ package clickhouse
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A partial diagnostic must never masquerade as the complete server reason.
@@ -198,5 +200,147 @@ func TestEmptyAndDuplicateParamsDropped(t *testing.T) {
 	}
 	if !strings.Contains(raw, "max_threads=8") || strings.Contains(raw, "max_threads=2") {
 		t.Fatalf("duplicate key did not keep the later value: %s", raw)
+	}
+}
+
+// Date-range export filters must be half-open with single-quoted datetime
+// literals (>= 'YYYY-MM-DD HH:MM:SS' AND < 'YYYY-MM-DD HH:MM:SS'). The time
+// component is what lets sub-day slice windows actually split: a date-only
+// literal truncates to midnight and collapses same-day windows into empty
+// ranges. Midnight-aligned bounds keep whole-range semantics identical.
+// exportTestServer answers the metadata queries a ranged export issues
+// (column type from system.columns, timeZone() for undecorated DateTime
+// columns) and captures the export query itself.
+func exportTestServer(t *testing.T, colType, tz string) (*httptest.Server, *string) {
+	t.Helper()
+	var query string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		switch {
+		case strings.HasPrefix(q, "SELECT type FROM system.columns"):
+			fmt.Fprintf(w, `{"type":%q}`+"\n", colType)
+		case strings.HasPrefix(q, "SELECT timeZone()"):
+			fmt.Fprintf(w, `{"tz":%q}`+"\n", tz)
+		default:
+			query = q
+			fmt.Fprint(w, "")
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &query
+}
+
+func exportRangeQuery(t *testing.T, colType, tz string, from, to time.Time) string {
+	t.Helper()
+	srv, query := exportTestServer(t, colType, tz)
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := client.ExportTable(context.Background(), "qa", "events", &DateRange{Column: "created", From: from, To: to}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	return *query
+}
+
+func utcDate(y int, m time.Month, d int) time.Time { return time.Date(y, m, d, 0, 0, 0, 0, time.UTC) }
+
+func TestExportDateLiteralFormat(t *testing.T) {
+	query := exportRangeQuery(t, "DateTime", "UTC", utcDate(2026, 1, 1), utcDate(2027, 1, 1))
+	for _, want := range []string{"`created` >= '2026-01-01 00:00:00'", "`created` < '2027-01-01 00:00:00'"} {
+		if !strings.Contains(query, want) {
+			t.Fatalf("missing %q in query: %s", want, query)
+		}
+	}
+}
+
+// Date columns hold whole days only: literals must keep the date-only
+// contract, since any hour component would be a type mismatch.
+func TestExportDateColumnUsesDateLiterals(t *testing.T) {
+	for _, colType := range []string{"Date", "Date32", "Nullable(Date)"} {
+		query := exportRangeQuery(t, colType, "UTC", utcDate(2026, 1, 1), utcDate(2027, 1, 1))
+		for _, want := range []string{"`created` >= '2026-01-01'", "`created` < '2027-01-01'"} {
+			if !strings.Contains(query, want) {
+				t.Fatalf("%s: missing %q in query: %s", colType, want, query)
+			}
+		}
+		if strings.Contains(query, "00:00:00") {
+			t.Fatalf("%s: date-only literals must not carry time-of-day: %s", colType, query)
+		}
+	}
+}
+
+// A DateTime column in a non-UTC zone interprets literals in its own
+// zone, so UTC bounds must be converted before formatting: UTC midnight
+// is 08:00 in Asia/Shanghai, not 00:00.
+func TestExportConvertsBoundsIntoColumnZone(t *testing.T) {
+	query := exportRangeQuery(t, "DateTime('Asia/Shanghai')", "UTC", utcDate(2026, 1, 1), utcDate(2026, 1, 2))
+	for _, want := range []string{"`created` >= '2026-01-01 08:00:00'", "`created` < '2026-01-02 08:00:00'"} {
+		if !strings.Contains(query, want) {
+			t.Fatalf("missing %q in query: %s", want, query)
+		}
+	}
+	// A DateTime64 with scale and explicit zone converts the same way.
+	query = exportRangeQuery(t, "Nullable(DateTime64(3, 'Asia/Shanghai'))", "UTC", utcDate(2026, 1, 1), utcDate(2026, 1, 2))
+	if !strings.Contains(query, "'2026-01-01 08:00:00'") {
+		t.Fatalf("DateTime64 zone conversion missing: %s", query)
+	}
+	// Without a declared zone the server's timezone applies.
+	query = exportRangeQuery(t, "DateTime", "Asia/Shanghai", utcDate(2026, 1, 1), utcDate(2026, 1, 2))
+	if !strings.Contains(query, "'2026-01-01 08:00:00'") {
+		t.Fatalf("server-zone conversion missing: %s", query)
+	}
+}
+
+// Non-date columns cannot carry a date-range export at all.
+func TestExportRejectsNonDateColumn(t *testing.T) {
+	srv, _ := exportTestServer(t, "UInt64", "UTC")
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = client.ExportTable(context.Background(), "qa", "events", &DateRange{Column: "created", From: utcDate(2026, 1, 1), To: utcDate(2026, 1, 2)}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "UInt64") {
+		t.Fatalf("expected type rejection, got %v", err)
+	}
+}
+
+// Sub-day slice windows must produce literals that carry the hour, otherwise
+// consecutive same-day windows share identical literals and export nothing.
+func TestExportLiteralKeepsTimeOfDay(t *testing.T) {
+	from := time.Date(2026, 1, 1, 6, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	query := exportRangeQuery(t, "DateTime", "UTC", from, to)
+	for _, want := range []string{"`created` >= '2026-01-01 06:00:00'", "`created` < '2026-01-01 12:00:00'"} {
+		if !strings.Contains(query, want) {
+			t.Fatalf("missing %q in query: %s", want, query)
+		}
+	}
+}
+
+// A ranged export against a missing column must fail fast with a clear
+// message instead of issuing an unfiltered full-table scan.
+func TestExportMissingColumnFailsFast(t *testing.T) {
+	var query string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		if strings.HasPrefix(q, "SELECT type FROM system.columns") {
+			fmt.Fprint(w, "")
+			return
+		}
+		query = q
+		fmt.Fprint(w, "")
+	}))
+	defer srv.Close()
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = client.ExportTable(context.Background(), "qa", "events", &DateRange{Column: "created", From: utcDate(2026, 1, 1), To: utcDate(2026, 1, 2)}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected missing-column error, got %v", err)
+	}
+	if strings.Contains(query, "SELECT * FROM") {
+		t.Fatalf("export query must not run when the column type is unresolved: %s", query)
 	}
 }

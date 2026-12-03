@@ -77,6 +77,14 @@ type Client struct {
 
 	mu       sync.Mutex
 	excluded map[string]bool
+	// Predicate construction needs the column's declared type and, for
+	// DateTime columns without an explicit zone, the server's timezone.
+	// Both are stable for a connection's lifetime, so they are cached per
+	// client: one extra metadata query on the first ranged export of a
+	// column, none afterwards.
+	colTypes   map[string]string
+	tzName     string
+	tzResolved bool
 }
 
 func Normalize(cfg Config) (Config, error) {
@@ -280,6 +288,173 @@ var identifierRE = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
 func validIdentifier(value string) bool { return identifierRE.MatchString(value) }
 
+// columnType returns the declared type of a column, cached per client.
+// The lookup runs through the same transport as every other metadata
+// query (HTTP JSONEachRow or native), so it works for both protocols.
+func (c *Client) columnType(ctx context.Context, database, table, column string) (string, error) {
+	key := database + "." + table + "." + column
+	c.mu.Lock()
+	if c.colTypes == nil {
+		c.colTypes = map[string]string{}
+	}
+	if cached, ok := c.colTypes[key]; ok {
+		c.mu.Unlock()
+		return cached, nil
+	}
+	c.mu.Unlock()
+	query := "SELECT type FROM system.columns WHERE database=" + quoteLiteral(database) + " AND table=" + quoteLiteral(table) + " AND name=" + quoteLiteral(column)
+	var types []string
+	err := c.queryJSONLines(ctx, query, func(line []byte) error {
+		var row struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(line, &row); err != nil {
+			return err
+		}
+		if row.Type != "" {
+			types = append(types, row.Type)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(types) == 0 {
+		return "", fmt.Errorf("column %s.%s.%s not found", database, table, column)
+	}
+	colType := types[0]
+	c.mu.Lock()
+	c.colTypes[key] = colType
+	c.mu.Unlock()
+	return colType, nil
+}
+
+// serverZone resolves the server's timezone name once and caches it; a
+// missing zoneinfo name is reported to the caller, never assumed.
+func (c *Client) serverZone(ctx context.Context) (*time.Location, error) {
+	c.mu.Lock()
+	if c.tzResolved {
+		name := c.tzName
+		c.mu.Unlock()
+		return time.LoadLocation(name)
+	}
+	c.mu.Unlock()
+	var name string
+	err := c.queryJSONLines(ctx, "SELECT timeZone() AS tz", func(line []byte) error {
+		var row struct {
+			TZ string `json:"tz"`
+		}
+		if err := json.Unmarshal(line, &row); err != nil {
+			return err
+		}
+		if row.TZ != "" {
+			name = row.TZ
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read server timezone: %w", err)
+	}
+	if name == "" {
+		return nil, errors.New("server returned empty timezone")
+	}
+	c.mu.Lock()
+	c.tzName, c.tzResolved = name, true
+	c.mu.Unlock()
+	return time.LoadLocation(name)
+}
+
+// unwrapType strips Nullable/LowCardinality wrappers, returning the
+// underlying declared type.
+func unwrapType(declared string) string {
+	t := strings.TrimSpace(declared)
+	for {
+		if strings.HasPrefix(t, "Nullable(") && strings.HasSuffix(t, ")") {
+			t = t[len("Nullable(") : len(t)-1]
+			continue
+		}
+		if strings.HasPrefix(t, "LowCardinality(") && strings.HasSuffix(t, ")") {
+			t = t[len("LowCardinality(") : len(t)-1]
+			continue
+		}
+		break
+	}
+	return t
+}
+
+// baseDateType reports the date-family classification of an unwrapped
+// type: Date, Date32, DateTime or DateTime64. Anything else is reported
+// as "", letting the caller reject it.
+func baseDateType(t string) string {
+	if t == "Date" || t == "Date32" {
+		return t
+	}
+	if t == "DateTime" || strings.HasPrefix(t, "DateTime(") {
+		return "DateTime"
+	}
+	if t == "DateTime64" || strings.HasPrefix(t, "DateTime64(") {
+		return "DateTime64"
+	}
+	return ""
+}
+
+var datetimeZoneRE = regexp.MustCompile(`^DateTime(?:64)?\(\s*(?:\d+\s*,\s*)?'([A-Za-z0-9_./+-]+)'\s*\)`)
+
+// declaredZone extracts the explicit timezone of DateTime('Zone') or
+// DateTime64(P,'Zone'); returns "" when the type declares none, in which
+// case the server timezone applies.
+func declaredZone(unwrapped string) string {
+	m := datetimeZoneRE.FindStringSubmatch(unwrapped)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
+// datePredicate builds the WHERE predicate for a ranged export. The
+// literal shape and its interpretation zone both depend on the column's
+// declared type:
+//   - Date/Date32 columns hold whole days only; bounds are validated to
+//     be UTC-midnight-aligned upstream (model.DateRange.Valid), so plain
+//     'YYYY-MM-DD' literals reproduce the original contract. Hour-level
+//     literal components would be a type mismatch against Date.
+//   - DateTime/DateTime64 literal strings are interpreted in the column's
+//     timezone (declared, else the server's). Bounds are UTC instants;
+//     converting them into the column's zone keeps the time-of-day exact,
+//     so a 'Asia/Shanghai' column sees '... 08:00:00' for a UTC midnight.
+func (c *Client) datePredicate(ctx context.Context, r *DateRange, declaredType string) (string, error) {
+	col := quoteIdentifier(r.Column)
+	unwrapped := unwrapType(declaredType)
+	switch baseDateType(unwrapped) {
+	case "Date", "Date32":
+		from := r.From.UTC()
+		to := r.To.UTC()
+		// Bounds are midnight-aligned by contract, but defensively reject a
+		// bound carrying a time-of-day: a Date column cannot represent it.
+		if from.Hour() != 0 || from.Minute() != 0 || from.Second() != 0 || from.Nanosecond() != 0 ||
+			to.Hour() != 0 || to.Minute() != 0 || to.Second() != 0 || to.Nanosecond() != 0 {
+			return "", fmt.Errorf("column %s is %s (whole days); range bounds must be UTC-midnight aligned", r.Column, declaredType)
+		}
+		return col + " >= " + quoteLiteral(from.Format("2006-01-02")) + " AND " + col + " < " + quoteLiteral(to.Format("2006-01-02")), nil
+	case "DateTime", "DateTime64":
+		zone := declaredZone(unwrapped)
+		var loc *time.Location
+		var err error
+		if zone != "" {
+			loc, err = time.LoadLocation(zone)
+		} else {
+			loc, err = c.serverZone(ctx)
+		}
+		if err != nil {
+			return "", fmt.Errorf("resolve timezone for %s (%s): %w", r.Column, declaredType, err)
+		}
+		const layout = "2006-01-02 15:04:05"
+		return col + " >= " + quoteLiteral(r.From.In(loc).Format(layout)) + " AND " + col + " < " + quoteLiteral(r.To.In(loc).Format(layout)), nil
+	default:
+		return "", fmt.Errorf("column %s has type %s, expected Date/Date32/DateTime/DateTime64 for date-range export", r.Column, declaredType)
+	}
+}
+
 func qualified(db, table string) (string, error) {
 	if !validIdentifier(db) || !validIdentifier(table) {
 		return "", errors.New("database and table names must contain only letters, digits and underscore")
@@ -454,7 +629,15 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 		if !validIdentifier(dateRange.Column) || dateRange.From.IsZero() || dateRange.To.IsZero() || !dateRange.To.After(dateRange.From) {
 			return 0, 0, errors.New("invalid date range")
 		}
-		query += " WHERE " + quoteIdentifier(dateRange.Column) + " >= " + quoteLiteral(dateRange.From.UTC().Format("2006-01-02 15:04:05")) + " AND " + quoteIdentifier(dateRange.Column) + " < " + quoteLiteral(dateRange.To.UTC().Format("2006-01-02 15:04:05"))
+		columnType, typeErr := c.columnType(ctx, database, table, dateRange.Column)
+		if typeErr != nil {
+			return 0, 0, fmt.Errorf("resolve type of %s.%s: %w", table, dateRange.Column, typeErr)
+		}
+		predicate, predErr := c.datePredicate(ctx, dateRange, columnType)
+		if predErr != nil {
+			return 0, 0, predErr
+		}
+		query += " WHERE " + predicate
 	}
 	if c.baseURL.Scheme == "clickhouse" {
 		return c.nativeExport(ctx, query, destination)
