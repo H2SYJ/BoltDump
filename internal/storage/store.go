@@ -61,6 +61,20 @@ func (s *Store) TablePartPath(id, table string) string {
 func (s *Store) TablePath(id, table string) string {
 	return filepath.Join(s.TableDir(id), SafePart(table)+".jsonl")
 }
+
+// SliceName is the canonical filename (without directory) for one slice of a
+// table. The zero-padded index keeps lexicographic order equal to time order
+// and avoids collisions between slices.
+func SliceName(table string, index int) string {
+	return fmt.Sprintf("%s.slice%04d.jsonl", SafePart(table), index)
+}
+
+func (s *Store) SlicePartPath(id, table string, index int) string {
+	return filepath.Join(s.TableDir(id), SliceName(table, index)+".part")
+}
+func (s *Store) SlicePath(id, table string, index int) string {
+	return filepath.Join(s.TableDir(id), SliceName(table, index))
+}
 func (s *Store) RestoreDir(id string) string { return filepath.Join(s.Root, "restores", SafePart(id)) }
 func (s *Store) RestoreTaskPath(id string) string {
 	return filepath.Join(s.RestoreDir(id), "task.json")

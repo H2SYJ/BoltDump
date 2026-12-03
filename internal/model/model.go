@@ -1,6 +1,10 @@
 package model
 
-import "time"
+import (
+	"errors"
+	"fmt"
+	"time"
+)
 
 // BackupStatus is persisted in the manifest. A backup is restorable only when
 // status is completed and every table is completed.
@@ -28,30 +32,121 @@ type DateRange struct {
 	To     time.Time `json:"to,omitempty"`
 }
 
+// SplitConfig controls slice-based export for date-range backups. Enabled
+// defaults to true when the key is absent from a request (see ResolveSplit);
+// SliceHours is the slice granularity in hours (24 = one day, aligned to UTC
+// midnight) and Concurrency caps how many slices export at once.
+type SplitConfig struct {
+	Enabled     bool `json:"enabled"`
+	SliceHours  int  `json:"sliceHours"`
+	Concurrency int  `json:"concurrency"`
+}
+
+const (
+	DefaultSliceHours      = 24
+	DefaultSliceConcurrent = 2
+	MaxSliceConcurrent     = 8
+)
+
+// ResolveSplit fills user-configurable defaults. A nil config means the caller
+// never expressed a choice: splitting stays on (the product default). An
+// explicit config keeps the user's enabled flag but still fills zero values.
+func ResolveSplit(split *SplitConfig, dateRange *DateRange) SplitConfig {
+	cfg := SplitConfig{Enabled: true, SliceHours: DefaultSliceHours, Concurrency: DefaultSliceConcurrent}
+	if split != nil {
+		cfg.Enabled = split.Enabled
+		if split.SliceHours != 0 {
+			cfg.SliceHours = split.SliceHours
+		}
+		if split.Concurrency != 0 {
+			cfg.Concurrency = split.Concurrency
+		}
+	}
+	if !dateRange.Enabled() {
+		cfg.Enabled = false
+	}
+	return cfg
+}
+
+func (c SplitConfig) Valid() error {
+	if c.SliceHours < 1 || c.SliceHours > 24*366 {
+		return errors.New("切片粒度须在 1 小时到 366 天之间")
+	}
+	if c.Concurrency < 1 || c.Concurrency > MaxSliceConcurrent {
+		return fmt.Errorf("切片并发数须在 1 到 %d 之间", MaxSliceConcurrent)
+	}
+	return nil
+}
+
+// SliceWindows partitions [from, to) into half-open windows of sliceHours,
+// aligned so that 24-hour slices always start at a UTC midnight. Adjacent
+// windows share exactly one boundary instant, so a row on a boundary belongs
+// to exactly one slice.
+func SliceWindows(from, to time.Time, sliceHours int) [][2]time.Time {
+	if sliceHours < 1 {
+		sliceHours = DefaultSliceHours
+	}
+	step := time.Duration(sliceHours) * time.Hour
+	start := from.UTC()
+	end := to.UTC()
+	var windows [][2]time.Time
+	for cur := start; cur.Before(end); {
+		next := cur.Add(step)
+		if sliceHours%24 == 0 {
+			// Re-align to UTC midnight so day slices are calendar days.
+			next = cur.Truncate(24 * time.Hour).Add(step)
+		}
+		if next.After(end) {
+			next = end
+		}
+		windows = append(windows, [2]time.Time{cur, next})
+		cur = next
+	}
+	return windows
+}
+
 func (r *DateRange) Enabled() bool {
 	return r != nil && r.Column != "" && !r.From.IsZero() && !r.To.IsZero()
 }
 
 type BackupRequest struct {
-	ProfileID   string     `json:"profileId,omitempty"`
-	ID          string     `json:"id,omitempty"`
-	Database    string     `json:"database"`
-	Tables      []string   `json:"tables"`
-	Destination string     `json:"destination"`
-	DateRange   *DateRange `json:"dateRange,omitempty"`
+	ProfileID   string       `json:"profileId,omitempty"`
+	ID          string       `json:"id,omitempty"`
+	Database    string       `json:"database"`
+	Tables      []string     `json:"tables"`
+	Destination string       `json:"destination"`
+	DateRange   *DateRange   `json:"dateRange,omitempty"`
+	Split       *SplitConfig `json:"split,omitempty"`
+}
+
+// SliceManifest records one table slice (a half-open time window). Completed
+// slices carry their sha256 so a resume can verify and skip them; the table's
+// final file is the concatenation of its slices in index order.
+type SliceManifest struct {
+	Digest      string      `json:"sha256"`
+	File        string      `json:"file"`
+	Status      TableStatus `json:"status"`
+	Index       int         `json:"index"`
+	Rows        int64       `json:"rows"`
+	Bytes       int64       `json:"bytes"`
+	From        time.Time   `json:"from"`
+	To          time.Time   `json:"to"`
+	StartedAt   time.Time   `json:"startedAt,omitempty"`
+	CompletedAt time.Time   `json:"completedAt,omitempty"`
 }
 
 type TableManifest struct {
-	Digest      string      `json:"sha256"`
-	Name        string      `json:"name"`
-	CreateSQL   string      `json:"createSql"`
-	DataFile    string      `json:"dataFile"`
-	Status      TableStatus `json:"status"`
-	Rows        int64       `json:"rows"`
-	Bytes       int64       `json:"bytes"`
-	Error       string      `json:"error,omitempty"`
-	StartedAt   time.Time   `json:"startedAt,omitempty"`
-	CompletedAt time.Time   `json:"completedAt,omitempty"`
+	Digest      string          `json:"sha256"`
+	Name        string          `json:"name"`
+	CreateSQL   string          `json:"createSql"`
+	DataFile    string          `json:"dataFile"`
+	Status      TableStatus     `json:"status"`
+	Rows        int64           `json:"rows"`
+	Bytes       int64           `json:"bytes"`
+	Error       string          `json:"error,omitempty"`
+	Slices      []SliceManifest `json:"slices,omitempty"`
+	StartedAt   time.Time       `json:"startedAt,omitempty"`
+	CompletedAt time.Time       `json:"completedAt,omitempty"`
 }
 
 type BackupManifest struct {
@@ -64,6 +159,7 @@ type BackupManifest struct {
 	Origin      string          `json:"origin,omitempty"`
 	Destination string          `json:"destination"`
 	DateRange   *DateRange      `json:"dateRange,omitempty"`
+	Split       *SplitConfig    `json:"split,omitempty"`
 	Status      BackupStatus    `json:"status"`
 	Tables      []TableManifest `json:"tables"`
 	Error       string          `json:"error,omitempty"`

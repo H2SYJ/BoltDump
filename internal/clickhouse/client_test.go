@@ -3,10 +3,12 @@ package clickhouse
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A partial diagnostic must never masquerade as the complete server reason.
@@ -198,5 +200,34 @@ func TestEmptyAndDuplicateParamsDropped(t *testing.T) {
 	}
 	if !strings.Contains(raw, "max_threads=8") || strings.Contains(raw, "max_threads=2") {
 		t.Fatalf("duplicate key did not keep the later value: %s", raw)
+	}
+}
+
+// Date-range export filters must be half-open with date-only single-quoted
+// literals (>= 'YYYY-MM-DD' AND < 'YYYY-MM-DD'), matching the UI's date-only
+// input and the fixed left-closed/right-open boundary semantics.
+func TestExportDateLiteralFormat(t *testing.T) {
+	var query string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query = r.URL.Query().Get("query")
+		fmt.Fprint(w, "")
+	}))
+	defer srv.Close()
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, _, err := client.ExportTable(context.Background(), "qa", "events", &DateRange{Column: "created", From: from, To: to}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"`created` >= '2026-01-01'", "`created` < '2027-01-01'"} {
+		if !strings.Contains(query, want) {
+			t.Fatalf("missing %q in query: %s", want, query)
+		}
+	}
+	if strings.Contains(query, "15:04:05") || strings.Contains(query, "00:00:00") {
+		t.Fatalf("time-of-day leaked into date literal: %s", query)
 	}
 }

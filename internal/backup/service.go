@@ -36,6 +36,7 @@ type Service struct {
 	origin   string
 	progress ProgressFunc
 	mu       sync.Mutex
+	manifest sync.Mutex
 }
 
 func NewService(store *storage.Store, source clickhouse.Source, origin string, progress ProgressFunc) *Service {
@@ -82,11 +83,20 @@ func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model
 	if len(request.Tables) == 0 {
 		return model.BackupManifest{}, errors.New("no tables selected")
 	}
+	split := model.ResolveSplit(request.Split, request.DateRange)
+	if request.Split != nil || request.DateRange.Enabled() {
+		if err := split.Valid(); err != nil {
+			return model.BackupManifest{}, err
+		}
+	}
 	manifest := model.BackupManifest{
 		Version: 1, ID: request.ID, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 		Database: request.Database, Source: s.Source.Name(), Origin: s.origin, Destination: request.Destination,
 		DateRange: request.DateRange, Status: model.BackupRunning,
 		Tables: make([]model.TableManifest, 0, len(request.Tables)),
+	}
+	if request.DateRange.Enabled() {
+		manifest.Split = &split
 	}
 	seen := map[string]bool{}
 	for _, table := range request.Tables {
@@ -107,8 +117,10 @@ func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model
 }
 
 // Resume intentionally reuses the persisted destination and source metadata.
-// It never marks a partial table complete: its .part file is discarded and that
-// table is exported again, while already verified tables are left untouched.
+// It never marks a partial unit complete: slice-level backups verify each
+// completed slice's digest and re-export only the slices still pending, while
+// a whole-table backup discards its .part file and exports again. Already
+// verified tables are left untouched.
 func (s *Service) Resume(ctx context.Context, destination, id string) (model.BackupManifest, error) {
 	store, err := storage.NewStore(destination)
 	if err != nil {
@@ -139,26 +151,55 @@ func (s *Service) Resume(ctx context.Context, destination, id string) (model.Bac
 }
 
 func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.BackupManifest) (model.BackupManifest, error) {
-	completed := 0
+	split := manifest.Split != nil && manifest.Split.Enabled && manifest.DateRange.Enabled()
+	done := 0
 	for _, table := range manifest.Tables {
-		if table.Status == model.TableCompleted {
-			f, err := os.Open(store.TablePath(manifest.ID, table.Name))
-			if err != nil {
-				return manifest, err
-			}
-			h := sha256.New()
-			_, err = io.Copy(h, f)
-			f.Close()
-			if err != nil || hex.EncodeToString(h.Sum(nil)) != table.Digest {
-				return manifest, errors.New("completed backup file failed checksum: " + table.Name)
-			}
-			completed++
+		if table.Status != model.TableCompleted {
+			continue
 		}
+		f, err := os.Open(store.TablePath(manifest.ID, table.Name))
+		if err != nil {
+			return manifest, err
+		}
+		h := sha256.New()
+		_, err = io.Copy(h, f)
+		f.Close()
+		if err != nil || hex.EncodeToString(h.Sum(nil)) != table.Digest {
+			return manifest, errors.New("completed backup file failed checksum: " + table.Name)
+		}
+		done++
+	}
+	// Progress units: a completed table counts once; with slicing enabled an
+	// unfinished table contributes one unit per slice, so the UI shows
+	// slice-level progress. Slice plans are materialized here (idempotently)
+	// and persisted, so a resume reuses the exact same windows.
+	total := len(manifest.Tables)
+	if split {
+		total = done
+		for index := range manifest.Tables {
+			table := &manifest.Tables[index]
+			if table.Status == model.TableCompleted {
+				continue
+			}
+			s.planSlices(manifest, table)
+			for i := range table.Slices {
+				slice := &table.Slices[i]
+				if slice.Status == model.TableCompleted && s.sliceDigestOK(store, manifest.ID, table.Name, slice) {
+					done++
+					continue
+				}
+				slice.Status = model.TablePending
+				slice.Digest = ""
+				total++
+			}
+		}
+		manifest.UpdatedAt = time.Now().UTC()
+		_ = store.SaveManifest(manifest)
 	}
 	for index := range manifest.Tables {
 		table := &manifest.Tables[index]
 		if table.Status == model.TableCompleted {
-			s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: completed, Total: len(manifest.Tables), Message: "已校验"})
+			s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: done, Total: total, Message: "已校验"})
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -169,53 +210,30 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		table.Error = ""
 		manifest.UpdatedAt = time.Now().UTC()
 		_ = store.SaveManifest(manifest)
-		s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: completed, Total: len(manifest.Tables), Message: "正在读取 ClickHouse"})
+		s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: done, Total: total, Message: "正在读取 ClickHouse"})
 
 		createSQL, err := s.Source.CreateStatement(ctx, manifest.Database, table.Name)
 		if err != nil {
 			return s.failed(store, manifest, table, fmt.Errorf("get schema for %s: %w", table.Name, err))
 		}
 		table.CreateSQL = createSQL
-		partPath := store.TablePartPath(manifest.ID, table.Name)
-		if err := os.Remove(partPath); err != nil && !os.IsNotExist(err) {
-			return s.failed(store, manifest, table, err)
-		}
-		part, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-		if err != nil {
-			return s.failed(store, manifest, table, fmt.Errorf("open partial table file: %w", err))
-		}
-		dateRange := toClickHouseRange(manifest.DateRange)
-		h := sha256.New()
-		rows, bytes, exportErr := s.Source.ExportTable(ctx, manifest.Database, table.Name, dateRange, io.MultiWriter(part, h))
-		if exportErr == nil {
-			exportErr = part.Sync()
-		}
-		closeErr := part.Close()
-		if exportErr == nil {
-			exportErr = closeErr
+
+		var exportErr error
+		if split {
+			exportErr = s.exportSliced(ctx, store, &manifest, table, &done, total)
+		} else {
+			exportErr = s.exportWhole(ctx, store, &manifest, table)
+			if exportErr == nil {
+				done++
+			}
 		}
 		if exportErr != nil {
-			_ = os.Remove(partPath)
 			if errors.Is(exportErr, context.Canceled) || errors.Is(exportErr, context.DeadlineExceeded) || ctx.Err() != nil {
 				return s.interrupted(store, manifest, exportErr)
 			}
-			return s.failed(store, manifest, table, fmt.Errorf("export %s: %w", table.Name, exportErr))
+			return s.failed(store, manifest, table, exportErr)
 		}
-		finalPath := store.TablePath(manifest.ID, table.Name)
-		if err := os.Rename(partPath, finalPath); err != nil {
-			return s.failed(store, manifest, table, fmt.Errorf("commit table %s: %w", table.Name, err))
-		}
-		table.DataFile = filepath.ToSlash(filepath.Join("tables", storage.SafePart(table.Name)+".jsonl"))
-		table.Digest = hex.EncodeToString(h.Sum(nil))
-		table.Rows, table.Bytes = rows, bytes
-		table.Status = model.TableCompleted
-		table.CompletedAt = time.Now().UTC()
-		completed++
-		manifest.UpdatedAt = time.Now().UTC()
-		if err := store.SaveManifest(manifest); err != nil {
-			return manifest, err
-		}
-		s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: completed, Total: len(manifest.Tables), Message: "已校验并保存"})
+		s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: done, Total: total, Message: "已校验并保存"})
 	}
 	manifest.Status = model.BackupCompleted
 	manifest.UpdatedAt = time.Now().UTC()
@@ -223,8 +241,232 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 	if err := store.SaveManifest(manifest); err != nil {
 		return manifest, err
 	}
-	s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Done: completed, Total: len(manifest.Tables), Message: "备份完成"})
+	s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Done: done, Total: total, Message: "备份完成"})
 	return manifest, nil
+}
+
+// planSlices materializes a table's half-open slice windows once. A resume
+// finds the plan already persisted and keeps it, so every resume exports the
+// identical [from, to) windows — no boundary can shift between attempts.
+func (s *Service) planSlices(manifest model.BackupManifest, table *model.TableManifest) {
+	if len(table.Slices) != 0 {
+		return
+	}
+	windows := model.SliceWindows(manifest.DateRange.From, manifest.DateRange.To, manifest.Split.SliceHours)
+	table.Slices = make([]model.SliceManifest, 0, len(windows))
+	for i, w := range windows {
+		table.Slices = append(table.Slices, model.SliceManifest{
+			Index: i, From: w[0], To: w[1], Status: model.TablePending,
+			File: filepath.ToSlash(filepath.Join("tables", storage.SliceName(table.Name, i))),
+		})
+	}
+}
+
+// sliceDigestOK re-verifies a persisted completed slice. A missing file or a
+// checksum mismatch marks the slice pending again so it is re-exported rather
+// than trusted.
+func (s *Service) sliceDigestOK(store *storage.Store, id, table string, slice *model.SliceManifest) bool {
+	f, err := os.Open(store.SlicePath(id, table, slice.Index))
+	if err != nil {
+		return false
+	}
+	h := sha256.New()
+	_, err = io.Copy(h, f)
+	f.Close()
+	return err == nil && hex.EncodeToString(h.Sum(nil)) == slice.Digest
+}
+
+// exportWhole is the unsplit path: one query streams the whole range into a
+// single .part file which is committed under the table's final name.
+func (s *Service) exportWhole(ctx context.Context, store *storage.Store, manifest *model.BackupManifest, table *model.TableManifest) error {
+	partPath := store.TablePartPath(manifest.ID, table.Name)
+	if err := os.Remove(partPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	part, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open partial table file: %w", err)
+	}
+	dateRange := toClickHouseRange(manifest.DateRange)
+	h := sha256.New()
+	rows, bytes, exportErr := s.Source.ExportTable(ctx, manifest.Database, table.Name, dateRange, io.MultiWriter(part, h))
+	if exportErr == nil {
+		exportErr = part.Sync()
+	}
+	closeErr := part.Close()
+	if exportErr == nil {
+		exportErr = closeErr
+	}
+	if exportErr != nil {
+		_ = os.Remove(partPath)
+		return fmt.Errorf("export %s: %w", table.Name, exportErr)
+	}
+	finalPath := store.TablePath(manifest.ID, table.Name)
+	if err := os.Rename(partPath, finalPath); err != nil {
+		return fmt.Errorf("commit table %s: %w", table.Name, err)
+	}
+	table.DataFile = filepath.ToSlash(filepath.Join("tables", storage.SafePart(table.Name)+".jsonl"))
+	table.Digest = hex.EncodeToString(h.Sum(nil))
+	table.Rows, table.Bytes = rows, bytes
+	table.Status = model.TableCompleted
+	table.CompletedAt = time.Now().UTC()
+	manifest.UpdatedAt = time.Now().UTC()
+	return store.SaveManifest(*manifest)
+}
+
+// exportSliced runs a table's pending slices concurrently (bounded by
+// Split.Concurrency), then assembles the final table file as the ordered
+// concatenation of its slices. Completed slices persist their digest in the
+// manifest after every commit, so an interruption loses at most the slices
+// still in flight.
+func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manifest *model.BackupManifest, table *model.TableManifest, done *int, total int) error {
+	sem := make(chan struct{}, manifest.Split.Concurrency)
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var firstErr error
+	setErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+	}
+	for idx := range table.Slices {
+		slice := &table.Slices[idx]
+		if slice.Status == model.TableCompleted {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			setErr(err)
+			break
+		}
+		errMu.Lock()
+		stopped := firstErr != nil
+		errMu.Unlock()
+		if stopped {
+			break
+		}
+		s.manifest.Lock()
+		slice.Status = model.TableInProgress
+		slice.StartedAt = time.Now().UTC()
+		manifest.UpdatedAt = time.Now().UTC()
+		_ = store.SaveManifest(*manifest)
+		s.manifest.Unlock()
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(slice *model.SliceManifest) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			rows, bytes, digest, err := s.exportSlice(ctx, store, manifest, table.Name, *slice)
+			s.manifest.Lock()
+			defer s.manifest.Unlock()
+			if err != nil {
+				slice.Status = model.TablePending
+				setErr(err)
+				return
+			}
+			slice.Rows, slice.Bytes, slice.Digest = rows, bytes, digest
+			slice.Status = model.TableCompleted
+			slice.CompletedAt = time.Now().UTC()
+			manifest.UpdatedAt = time.Now().UTC()
+			_ = store.SaveManifest(*manifest)
+			*done++
+			s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: *done, Total: total,
+				Message: fmt.Sprintf("分片 %d/%d 已导出 [%s, %s)", slice.Index+1, len(table.Slices), slice.From.Format("2006-01-02"), slice.To.Format("2006-01-02"))})
+		}(slice)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.assembleTable(store, manifest, table)
+}
+
+// exportSlice streams one [from, to) window through the source into its own
+// .part file and commits it under the slice's final name.
+func (s *Service) exportSlice(ctx context.Context, store *storage.Store, manifest *model.BackupManifest, table string, slice model.SliceManifest) (int64, int64, string, error) {
+	partPath := store.SlicePartPath(manifest.ID, table, slice.Index)
+	if err := os.Remove(partPath); err != nil && !os.IsNotExist(err) {
+		return 0, 0, "", err
+	}
+	part, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return 0, 0, "", fmt.Errorf("open partial slice file: %w", err)
+	}
+	rng := &clickhouse.DateRange{Column: manifest.DateRange.Column, From: slice.From, To: slice.To}
+	h := sha256.New()
+	rows, bytes, exportErr := s.Source.ExportTable(ctx, manifest.Database, table, rng, io.MultiWriter(part, h))
+	if exportErr == nil {
+		exportErr = part.Sync()
+	}
+	closeErr := part.Close()
+	if exportErr == nil {
+		exportErr = closeErr
+	}
+	if exportErr != nil {
+		_ = os.Remove(partPath)
+		return rows, bytes, "", fmt.Errorf("export %s slice [%s, %s): %w", table, slice.From.Format("2006-01-02"), slice.To.Format("2006-01-02"), exportErr)
+	}
+	if err := os.Rename(partPath, store.SlicePath(manifest.ID, table, slice.Index)); err != nil {
+		return 0, 0, "", fmt.Errorf("commit %s slice %d: %w", table, slice.Index, err)
+	}
+	return rows, bytes, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// assembleTable concatenates a table's committed slices in index order into
+// the final table file. Slice files are removed only after the commit
+// succeeds, so a crash mid-assembly can simply be retried by resume.
+func (s *Service) assembleTable(store *storage.Store, manifest *model.BackupManifest, table *model.TableManifest) error {
+	partPath := store.TablePartPath(manifest.ID, table.Name)
+	if err := os.Remove(partPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	out, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open partial table file: %w", err)
+	}
+	h := sha256.New()
+	var rows, bytes int64
+	for _, slice := range table.Slices {
+		f, err := os.Open(store.SlicePath(manifest.ID, table.Name, slice.Index))
+		if err != nil {
+			out.Close()
+			return fmt.Errorf("open %s slice %d: %w", table.Name, slice.Index, err)
+		}
+		_, copyErr := io.Copy(io.MultiWriter(out, h), f)
+		f.Close()
+		if copyErr != nil {
+			out.Close()
+			return fmt.Errorf("assemble %s slice %d: %w", table.Name, slice.Index, copyErr)
+		}
+		rows += slice.Rows
+		bytes += slice.Bytes
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	finalPath := store.TablePath(manifest.ID, table.Name)
+	if err := os.Rename(partPath, finalPath); err != nil {
+		return fmt.Errorf("commit table %s: %w", table.Name, err)
+	}
+	for _, slice := range table.Slices {
+		_ = os.Remove(store.SlicePath(manifest.ID, table.Name, slice.Index))
+		_ = os.Remove(store.SlicePartPath(manifest.ID, table.Name, slice.Index))
+	}
+	table.DataFile = filepath.ToSlash(filepath.Join("tables", storage.SafePart(table.Name)+".jsonl"))
+	table.Digest = hex.EncodeToString(h.Sum(nil))
+	table.Rows, table.Bytes = rows, bytes
+	table.Status = model.TableCompleted
+	table.CompletedAt = time.Now().UTC()
+	manifest.UpdatedAt = time.Now().UTC()
+	return store.SaveManifest(*manifest)
 }
 
 func toClickHouseRange(value *model.DateRange) *clickhouse.DateRange {

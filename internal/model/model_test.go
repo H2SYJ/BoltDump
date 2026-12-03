@@ -1,0 +1,97 @@
+package model
+
+import (
+	"testing"
+	"time"
+)
+
+func utc(y int, m time.Month, d int) time.Time { return time.Date(y, m, d, 0, 0, 0, 0, time.UTC) }
+
+// Adjacent windows must share exactly one boundary instant ([start, next)):
+// a row exactly on a boundary belongs to exactly one slice, and the union of
+// all windows covers [from, to) with no gap.
+func TestSliceWindowsPartition(t *testing.T) {
+	from := utc(2026, 1, 1)
+	to := utc(2026, 1, 4) // exactly three days
+	windows := SliceWindows(from, to, 24)
+	if len(windows) != 3 {
+		t.Fatalf("expected 3 daily windows, got %d", len(windows))
+	}
+	if !windows[0][0].Equal(from) || !windows[len(windows)-1][1].Equal(to) {
+		t.Fatalf("windows do not cover [from, to): %+v", windows)
+	}
+	for i := 1; i < len(windows); i++ {
+		if !windows[i-1][1].Equal(windows[i][0]) {
+			t.Fatalf("gap or overlap between window %d and %d: %+v", i-1, i, windows)
+		}
+	}
+	for _, w := range windows {
+		if !w[1].After(w[0]) {
+			t.Fatalf("empty or inverted window: %+v", w)
+		}
+		// 24-hour slices must start at a UTC midnight.
+		if w[0].Hour() != 0 || w[0].Minute() != 0 || w[0].Second() != 0 {
+			t.Fatalf("day slice not aligned to UTC midnight: %+v", w[0])
+		}
+	}
+}
+
+func TestSliceWindowsPartialLastSlice(t *testing.T) {
+	windows := SliceWindows(utc(2026, 1, 1), utc(2026, 1, 3).Add(12*time.Hour), 24)
+	if len(windows) != 3 {
+		t.Fatalf("expected 3 windows, got %d", len(windows))
+	}
+	last := windows[len(windows)-1]
+	if !last[1].Equal(utc(2026, 1, 3).Add(12*time.Hour)) {
+		t.Fatalf("last window must end exactly at the range end: %+v", last)
+	}
+}
+
+// Day alignment is anchored at UTC midnight even when the range start is not.
+func TestSliceWindowsAlignsToMidnight(t *testing.T) {
+	from := utc(2026, 1, 1).Add(6 * time.Hour)
+	windows := SliceWindows(from, utc(2026, 1, 4), 24)
+	if len(windows) < 2 {
+		t.Fatalf("expected multiple windows, got %+v", windows)
+	}
+	if !windows[0][0].Equal(from) {
+		t.Fatalf("first window must start at the range start: %+v", windows[0])
+	}
+	if windows[0][1].Hour() != 0 {
+		t.Fatalf("first window must end at the next UTC midnight: %+v", windows[0])
+	}
+}
+
+func TestResolveSplitDefaults(t *testing.T) {
+	dr := &DateRange{Column: "created", From: utc(2026, 1, 1), To: utc(2026, 1, 2)}
+	cfg := ResolveSplit(nil, dr)
+	if !cfg.Enabled || cfg.SliceHours != DefaultSliceHours || cfg.Concurrency != DefaultSliceConcurrent {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+	// Explicit user intent wins; zero fields still get defaults.
+	explicit := &SplitConfig{Enabled: false}
+	cfg = ResolveSplit(explicit, dr)
+	if cfg.Enabled || cfg.SliceHours != DefaultSliceHours || cfg.Concurrency != DefaultSliceConcurrent {
+		t.Fatalf("explicit off not respected: %+v", cfg)
+	}
+	// No date range: splitting never applies.
+	if ResolveSplit(nil, nil).Enabled {
+		t.Fatal("splitting must stay off without a date range")
+	}
+}
+
+func TestSplitConfigValidation(t *testing.T) {
+	valid := SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 2}
+	if err := valid.Valid(); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []SplitConfig{
+		{Enabled: true, SliceHours: 0, Concurrency: 2},
+		{Enabled: true, SliceHours: 24, Concurrency: 0},
+		{Enabled: true, SliceHours: 24, Concurrency: MaxSliceConcurrent + 1},
+	} {
+		if err := bad.Valid(); err == nil {
+			t.Fatalf("expected rejection of %+v", bad)
+		}
+	}
+}

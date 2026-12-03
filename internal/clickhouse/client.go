@@ -454,7 +454,7 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 		if !validIdentifier(dateRange.Column) || dateRange.From.IsZero() || dateRange.To.IsZero() || !dateRange.To.After(dateRange.From) {
 			return 0, 0, errors.New("invalid date range")
 		}
-		query += " WHERE " + quoteIdentifier(dateRange.Column) + " >= " + quoteLiteral(dateRange.From.UTC().Format("2006-01-02 15:04:05")) + " AND " + quoteIdentifier(dateRange.Column) + " < " + quoteLiteral(dateRange.To.UTC().Format("2006-01-02 15:04:05"))
+		query += " WHERE " + quoteIdentifier(dateRange.Column) + " >= " + quoteLiteral(dateRange.From.UTC().Format("2006-01-02")) + " AND " + quoteIdentifier(dateRange.Column) + " < " + quoteLiteral(dateRange.To.UTC().Format("2006-01-02"))
 	}
 	if c.baseURL.Scheme == "clickhouse" {
 		return c.nativeExport(ctx, query, destination)
