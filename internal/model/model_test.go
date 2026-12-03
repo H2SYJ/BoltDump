@@ -124,3 +124,59 @@ func TestDateRangeValid(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeLegacy(t *testing.T) {
+	// UTC-midnight ranges are already valid: normalization is a no-op.
+	valid := &DateRange{Column: "created", From: utc(2026, 1, 1), To: utc(2026, 1, 4)}
+	valid.NormalizeLegacy()
+	if !valid.From.Equal(utc(2026, 1, 1)) || !valid.To.Equal(utc(2026, 1, 4)) {
+		t.Fatalf("valid range must be untouched: %+v", valid)
+	}
+	// A persisted time-of-day range floors to the UTC midnights of the days
+	// its bounds fell on — the coverage the pre-upgrade date literal had.
+	legacy := &DateRange{Column: "created", From: utc(2026, 1, 1).Add(6 * time.Hour), To: utc(2026, 1, 4).Add(18 * time.Hour)}
+	legacy.NormalizeLegacy()
+	if err := legacy.Valid(); err != nil {
+		t.Fatalf("normalized range must pass validation: %v", err)
+	}
+	if !legacy.From.Equal(utc(2026, 1, 1)) || !legacy.To.Equal(utc(2026, 1, 4)) {
+		t.Fatalf("expected [01-01, 01-04), got [%v, %v)", legacy.From, legacy.To)
+	}
+	// A local-midnight range in a non-UTC zone (the pre-upgrade UI wrote
+	// these) normalizes onto the UTC midnight of the same calendar dates.
+	local := time.FixedZone("UTC+8", 8*3600)
+	zoned := &DateRange{
+		Column: "created",
+		From:   time.Date(2026, 1, 1, 0, 0, 0, 0, local),
+		To:     time.Date(2026, 1, 3, 0, 0, 0, 0, local),
+	}
+	zoned.NormalizeLegacy()
+	if err := zoned.Valid(); err != nil {
+		t.Fatalf("normalized local-midnight range must pass validation: %v", err)
+	}
+	if !zoned.From.Equal(utc(2026, 1, 1)) || !zoned.To.Equal(utc(2026, 1, 3)) {
+		t.Fatalf("expected [01-01, 01-03) UTC, got [%v, %v)", zoned.From, zoned.To)
+	}
+	// A sub-day legacy range collapses onto one day; widening to that full
+	// day keeps the range valid instead of failing the schedule outright.
+	tiny := &DateRange{Column: "created", From: utc(2026, 1, 1).Add(6 * time.Hour), To: utc(2026, 1, 1).Add(18 * time.Hour)}
+	tiny.NormalizeLegacy()
+	if err := tiny.Valid(); err != nil {
+		t.Fatalf("collapsed range must stay valid: %v", err)
+	}
+	if !tiny.From.Equal(utc(2026, 1, 1)) || !tiny.To.Equal(utc(2026, 1, 2)) {
+		t.Fatalf("collapsed range must widen to its day: [%v, %v)", tiny.From, tiny.To)
+	}
+	// Idempotence: normalizing twice changes nothing.
+	again := tiny
+	again.NormalizeLegacy()
+	if !again.From.Equal(utc(2026, 1, 1)) || !again.To.Equal(utc(2026, 1, 2)) {
+		t.Fatalf("normalization must be idempotent: [%v, %v)", again.From, again.To)
+	}
+	// Disabled or incomplete ranges are left alone.
+	empty := &DateRange{}
+	empty.NormalizeLegacy()
+	if empty.Column != "" || !empty.From.IsZero() {
+		t.Fatalf("disabled range must be untouched: %+v", empty)
+	}
+}

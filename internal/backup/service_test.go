@@ -2,9 +2,12 @@ package backup
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -599,4 +602,512 @@ func (f *cancelAfterCountSource) ExistingTables(context.Context, string) (map[st
 func (f *cancelAfterCountSource) Execute(context.Context, string) error { return nil }
 func (f *cancelAfterCountSource) InsertJSONEachRow(context.Context, string, string, io.Reader) error {
 	return nil
+}
+
+// A stop that lands while the table is being assembled must interrupt the
+// task before the commit, discarding the partial table file and keeping the
+// per-slice files that resume will re-assemble from.
+func TestStopDuringAssemblyKeepsSlicesAndSkipsCommit(t *testing.T) {
+	store, err := storage.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := model.BackupManifest{ID: "bk-assembly", Database: "default", Status: model.BackupRunning}
+	manifest.Tables = []model.TableManifest{{Name: "events", Status: model.TableInProgress}}
+	table := &manifest.Tables[0]
+	table.Slices = []model.SliceManifest{
+		{Index: 0, From: utcTime(2026, 1, 1), To: utcTime(2026, 1, 2), Status: model.TableCompleted, Rows: 1, Bytes: 6},
+		{Index: 1, From: utcTime(2026, 1, 2), To: utcTime(2026, 1, 3), Status: model.TableCompleted, Rows: 1, Bytes: 6},
+	}
+	if err := store.CreateBackup(manifest.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, slice := range table.Slices {
+		if err := os.WriteFile(store.SlicePath(manifest.ID, "events", slice.Index), []byte("{}\n{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(model.ErrManuallyStopped)
+	service := NewService(nil, &fakeSource{}, "test-origin", nil)
+	if err := service.assembleTable(ctx, store, &manifest, table); !errors.Is(err, context.Canceled) {
+		t.Fatalf("assembly must report cancellation, got %v", err)
+	}
+	if _, err := os.Stat(store.TablePartPath(manifest.ID, "events")); !os.IsNotExist(err) {
+		t.Fatalf("partial table must be removed on cancellation: %v", err)
+	}
+	if _, err := os.Stat(store.TablePath(manifest.ID, "events")); !os.IsNotExist(err) {
+		t.Fatalf("table must not be committed on cancellation: %v", err)
+	}
+	for _, slice := range table.Slices {
+		if _, err := os.Stat(store.SlicePath(manifest.ID, "events", slice.Index)); err != nil {
+			t.Fatalf("completed slice %d must survive: %v", slice.Index, err)
+		}
+	}
+	if table.Status == model.TableCompleted {
+		t.Fatalf("table must not be marked completed: %+v", table)
+	}
+}
+
+// A failure persisting the completed-table state must roll forward: the
+// committed table file and its slices are all kept, so a retry re-assembles
+// from the same slices instead of finding a manifest that points at files
+// already deleted.
+func TestAssemblyPersistFailureKeepsSlicesForRetry(t *testing.T) {
+	store, err := storage.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := model.BackupManifest{ID: "bk-persist", Database: "default", Status: model.BackupRunning}
+	manifest.Tables = []model.TableManifest{{Name: "events", Status: model.TableInProgress}}
+	table := &manifest.Tables[0]
+	table.Slices = []model.SliceManifest{
+		{Index: 0, From: utcTime(2026, 1, 1), To: utcTime(2026, 1, 2), Status: model.TableCompleted, Rows: 1, Bytes: 3},
+		{Index: 1, From: utcTime(2026, 1, 2), To: utcTime(2026, 1, 3), Status: model.TableCompleted, Rows: 1, Bytes: 3},
+	}
+	if err := store.CreateBackup(manifest.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, slice := range table.Slices {
+		if err := os.WriteFile(store.SlicePath(manifest.ID, "events", slice.Index), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A directory where the manifest file belongs makes the atomic rename fail.
+	if err := os.Mkdir(store.ManifestPath(manifest.ID), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	service := NewService(nil, &fakeSource{}, "test-origin", nil)
+	if err := service.assembleTable(context.Background(), store, &manifest, table); err == nil {
+		t.Fatal("expected the manifest persist failure to surface")
+	}
+	for _, slice := range table.Slices {
+		if _, err := os.Stat(store.SlicePath(manifest.ID, "events", slice.Index)); err != nil {
+			t.Fatalf("slice %d must be kept until the completion is persisted: %v", slice.Index, err)
+		}
+	}
+	if _, err := os.Stat(store.TablePath(manifest.ID, "events")); err != nil {
+		t.Fatalf("committed table file must be kept: %v", err)
+	}
+	// Retry after the storage fault clears: assembly succeeds and the slices
+	// are cleaned up only now.
+	if err := os.RemoveAll(store.ManifestPath(manifest.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.assembleTable(context.Background(), store, &manifest, table); err != nil {
+		t.Fatalf("retry must succeed: %v", err)
+	}
+	if table.Status != model.TableCompleted {
+		t.Fatalf("retry must mark the table completed: %+v", table)
+	}
+	for _, slice := range table.Slices {
+		if _, err := os.Stat(store.SlicePath(manifest.ID, "events", slice.Index)); !os.IsNotExist(err) {
+			t.Fatalf("slice %d must be cleaned up after the persisted commit: %v", slice.Index, err)
+		}
+	}
+}
+
+// A slice whose file is committed but whose completion state cannot be
+// persisted must fall back to pending: resume re-exports it rather than
+// trusting a slice the manifest does not record as done.
+func TestSlicePersistFailureFallsBackToPending(t *testing.T) {
+	destination := t.TempDir()
+	source := &persistBreakSource{data: "{\"id\":1}\n", dest: destination}
+	service := NewService(nil, source, "test-origin", nil)
+	manifest, err := service.Start(context.Background(), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: destination, DateRange: dayRange(),
+		Split: &model.SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 1},
+	})
+	if err == nil {
+		t.Fatal("expected the manifest persist failure to surface")
+	}
+	if manifest.ID == "" {
+		t.Fatal("manifest id must be assigned before persisting")
+	}
+	if !strings.Contains(err.Error(), "persist slice") {
+		t.Fatalf("error should name the failed slice persist, got %v", err)
+	}
+	store, storeErr := storage.NewStore(destination)
+	if storeErr != nil {
+		t.Fatal(storeErr)
+	}
+	// The slice file was committed before the failed persist; the manifest
+	// must not claim it is done.
+	if _, statErr := os.Stat(store.SlicePath(manifest.ID, "events", 0)); statErr != nil {
+		t.Fatalf("committed slice file must be kept: %v", statErr)
+	}
+	if manifest.Tables[0].Slices[0].Status == model.TableCompleted {
+		t.Fatalf("slice must not be reported completed: %+v", manifest.Tables[0].Slices[0])
+	}
+	if manifest.Status == model.BackupCompleted {
+		t.Fatalf("backup must not be reported completed: %+v", manifest)
+	}
+}
+
+// persistBreakSource commits its first slice normally but first makes the
+// manifest file unwritable (replaced by a directory), so the completion
+// state of that slice cannot be persisted — fault injection for the
+// slice-commit ordering.
+type persistBreakSource struct {
+	data string
+	dest string
+	once sync.Once
+}
+
+func (f *persistBreakSource) Name() string { return "fake" }
+func (f *persistBreakSource) ListTables(context.Context, string) ([]string, error) {
+	return []string{"events"}, nil
+}
+func (f *persistBreakSource) CreateStatement(context.Context, string, string) (string, error) {
+	return "CREATE TABLE default.events (id UInt64)", nil
+}
+func (f *persistBreakSource) ExportTable(_ context.Context, _, _ string, _ *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
+	f.once.Do(func() {
+		// The backup root holds exactly one manifest directory by now; swap
+		// its manifest.json for a directory so the atomic rename fails.
+		entries, err := os.ReadDir(filepath.Join(f.dest, "backups"))
+		if err != nil || len(entries) != 1 {
+			return
+		}
+		manifestPath := filepath.Join(f.dest, "backups", entries[0].Name(), "manifest.json")
+		if err := os.Remove(manifestPath); err != nil {
+			return
+		}
+		_ = os.Mkdir(manifestPath, 0o755)
+	})
+	n, err := io.WriteString(dst, f.data)
+	return int64(1), int64(n), err
+}
+func (f *persistBreakSource) ExistingTables(context.Context, string) (map[string]bool, error) {
+	return map[string]bool{}, nil
+}
+func (f *persistBreakSource) Execute(context.Context, string) error { return nil }
+func (f *persistBreakSource) InsertJSONEachRow(context.Context, string, string, io.Reader) error {
+	return nil
+}
+
+// With concurrency above one, a manual stop landing while several slices
+// are in flight must interrupt every in-flight export without committing
+// any further slice, and resume must re-export exactly the pending windows.
+func TestConcurrentStopInterruptsInFlightSlices(t *testing.T) {
+	source := &blockingSliceSource{}
+	service := NewService(nil, source, "test-origin", nil)
+	destination := t.TempDir()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	source.mu.Lock()
+	source.cancel = func() { cancel(model.ErrManuallyStopped) }
+	source.blocking = true
+	source.mu.Unlock()
+	manifest, err := service.Start(ctx, model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: destination, DateRange: dayRange(),
+		Split: &model.SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 2},
+	})
+	if err == nil {
+		t.Fatal("expected stop error")
+	}
+	if manifest.Status != model.BackupInterrupted {
+		t.Fatalf("expected interrupted: %+v", manifest)
+	}
+	// Slice 0 committed before the concurrency window filled; nothing in
+	// flight at stop time may have committed afterwards.
+	completed := 0
+	for _, slice := range manifest.Tables[0].Slices {
+		if slice.Status == model.TableCompleted {
+			completed++
+		}
+	}
+	if completed != 1 {
+		t.Fatalf("exactly the pre-stop slice may be completed, got %d of %+v", completed, manifest.Tables[0].Slices)
+	}
+	store, storeErr := storage.NewStore(destination)
+	if storeErr != nil {
+		t.Fatal(storeErr)
+	}
+	for idx := 1; idx < len(manifest.Tables[0].Slices); idx++ {
+		if _, statErr := os.Stat(store.SlicePartPath(manifest.ID, "events", idx)); !os.IsNotExist(statErr) {
+			t.Fatalf("in-flight slice %d .part must be removed: %v", idx, statErr)
+		}
+	}
+	// Resume re-exports exactly the two pending windows.
+	source.mu.Lock()
+	source.blocking = false
+	source.cancel = nil
+	source.calls = nil
+	source.mu.Unlock()
+	resumed, err := service.Resume(context.Background(), destination, manifest.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Status != model.BackupCompleted {
+		t.Fatalf("resume must complete: %+v", resumed)
+	}
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	if len(source.calls) != 2 {
+		t.Fatalf("resume must re-export only the 2 pending slices, got %d calls", len(source.calls))
+	}
+	seen := map[string]bool{}
+	for _, call := range source.calls {
+		key := call.Range.From.UTC().Format("01-02") + "/" + call.Range.To.UTC().Format("01-02")
+		seen[key] = true
+	}
+	if seen["01-01/01-02"] {
+		t.Fatalf("completed slice 0 must not be re-exported: %+v", source.calls)
+	}
+	if !seen["01-02/01-03"] || !seen["01-03/01-04"] {
+		t.Fatalf("both pending windows must be re-exported: %+v", source.calls)
+	}
+}
+
+// blockingSliceSource blocks exports until cancellation arrives, simulating
+// slow queries in flight at stop time; the cancel hook fires once the
+// concurrency window is full.
+type blockingSliceSource struct {
+	mu       sync.Mutex
+	inflight int
+	calls    []exportCall
+	cancel   func()
+	blocking bool
+}
+
+func (f *blockingSliceSource) Name() string { return "fake" }
+func (f *blockingSliceSource) ListTables(context.Context, string) ([]string, error) {
+	return []string{"events"}, nil
+}
+func (f *blockingSliceSource) CreateStatement(context.Context, string, string) (string, error) {
+	return "CREATE TABLE default.events (id UInt64)", nil
+}
+func (f *blockingSliceSource) ExportTable(ctx context.Context, database, table string, r *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, exportCall{Database: database, Table: table, Range: r})
+	f.inflight++
+	inflight := f.inflight
+	blocking := f.blocking
+	cancel := f.cancel
+	f.mu.Unlock()
+	if blocking && inflight >= 2 && cancel != nil {
+		f.mu.Lock()
+		f.cancel = nil
+		f.mu.Unlock()
+		cancel()
+	}
+	if blocking && len(f.calls) > 1 {
+		// A slow query: it completes only when its context is canceled. The
+		// first call is exempt so one slice commits before the stop lands.
+		select {
+		case <-ctx.Done():
+			f.mu.Lock()
+			f.inflight--
+			f.mu.Unlock()
+			return 0, 0, ctx.Err()
+		}
+	}
+	data := "{\"id\":1}\n"
+	f.mu.Lock()
+	f.inflight--
+	f.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	n, err := io.WriteString(dst, data)
+	return int64(1), int64(n), err
+}
+func (f *blockingSliceSource) ExistingTables(context.Context, string) (map[string]bool, error) {
+	return map[string]bool{}, nil
+}
+func (f *blockingSliceSource) Execute(context.Context, string) error { return nil }
+func (f *blockingSliceSource) InsertJSONEachRow(context.Context, string, string, io.Reader) error {
+	return nil
+}
+
+// The checksum contract is per-file integrity plus row-multiset equality
+// across export shapes, not byte-identical files: there is no ORDER BY in
+// the export, so split and unsplit modes may emit the same rows in
+// different byte order. A static dataset whose whole-range order differs
+// from its per-slice order must compare as equal multisets while both
+// files pass their own checksum.
+func TestSplitAndWholeExportShareRowMultiset(t *testing.T) {
+	rows := []string{
+		"{\"id\":1,\"day\":\"2026-01-01\"}\n",
+		"{\"id\":2,\"day\":\"2026-01-02\"}\n",
+		"{\"id\":3,\"day\":\"2026-01-03\"}\n",
+	}
+	runShape := func(split *model.SplitConfig) (model.BackupManifest, *storage.Store) {
+		source := &orderedSource{rows: rows}
+		service := NewService(nil, source, "test-origin", nil)
+		destination := t.TempDir()
+		manifest, err := service.Start(context.Background(), model.BackupRequest{
+			Database: "default", Tables: []string{"events"}, Destination: destination,
+			DateRange: dayRange(), Split: split,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if manifest.Status != model.BackupCompleted {
+			t.Fatalf("backup must complete: %+v", manifest)
+		}
+		store, storeErr := storage.NewStore(destination)
+		if storeErr != nil {
+			t.Fatal(storeErr)
+		}
+		// Per-file checksum verification: the digest in the manifest must
+		// match the file on disk.
+		data, readErr := os.ReadFile(store.TablePath(manifest.ID, "events"))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != manifest.Tables[0].Digest {
+			t.Fatal("file must pass its recorded checksum")
+		}
+		return manifest, store
+	}
+	whole, wholeStore := runShape(&model.SplitConfig{Enabled: false})
+	split, splitStore := runShape(&model.SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 1})
+	readRows := func(store *storage.Store, manifest model.BackupManifest) []string {
+		data, err := os.ReadFile(store.TablePath(manifest.ID, "events"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			out = append(out, strings.TrimSpace(line))
+		}
+		return out
+	}
+	wholeRows := readRows(wholeStore, whole)
+	splitRows := readRows(splitStore, split)
+	counts := map[string]int{}
+	for _, row := range wholeRows {
+		counts[row]++
+	}
+	for _, row := range splitRows {
+		counts[row]--
+	}
+	for row, c := range counts {
+		if c != 0 {
+			t.Fatalf("row multiset mismatch for %q (imbalance %d): whole %v vs split %v", row, c, wholeRows, splitRows)
+		}
+	}
+	if len(splitRows) != 3 {
+		t.Fatalf("split export must carry the 3 day rows exactly once, got %v", splitRows)
+	}
+	// The fixture emits whole-range rows in reverse order, so the byte-level
+	// digests of the two shapes genuinely differ — demonstrating why the
+	// contract is multiset equality plus per-file integrity, never a
+	// cross-shape byte comparison.
+	if whole.Tables[0].Digest == split.Tables[0].Digest {
+		t.Fatalf("fixture must produce differing byte order: %s == %s", whole.Tables[0].Digest, split.Tables[0].Digest)
+	}
+}
+
+// orderedSource exports rows in forward order per slice but reverse order
+// for a whole-range export, producing different byte layouts for the same
+// logical rows.
+type orderedSource struct {
+	mu    sync.Mutex
+	rows  []string
+	calls []exportCall
+}
+
+func (f *orderedSource) Name() string { return "fake" }
+func (f *orderedSource) ListTables(context.Context, string) ([]string, error) {
+	return []string{"events"}, nil
+}
+func (f *orderedSource) CreateStatement(context.Context, string, string) (string, error) {
+	return "CREATE TABLE default.events (id UInt64)", nil
+}
+func (f *orderedSource) ExportTable(_ context.Context, database, table string, r *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, exportCall{Database: database, Table: table, Range: r})
+	f.mu.Unlock()
+	var emit []string
+	dayCount := int(r.To.Sub(r.From).Hours() / 24)
+	if dayCount >= 3 {
+		for i := len(f.rows) - 1; i >= 0; i-- {
+			emit = append(emit, f.rows[i])
+		}
+	} else {
+		day := r.From.UTC().Day()
+		emit = append(emit, f.rows[day-1])
+	}
+	var total int64
+	for _, row := range emit {
+		n, err := io.WriteString(dst, row)
+		if err != nil {
+			return 0, 0, err
+		}
+		total += int64(n)
+	}
+	return int64(len(emit)), total, nil
+}
+func (f *orderedSource) ExistingTables(context.Context, string) (map[string]bool, error) {
+	return map[string]bool{}, nil
+}
+func (f *orderedSource) Execute(context.Context, string) error { return nil }
+func (f *orderedSource) InsertJSONEachRow(context.Context, string, string, io.Reader) error {
+	return nil
+}
+
+// Progress counting: with slicing enabled, a resume that verifies
+// already-finished slices counts them in BOTH done and total, so the ratio
+// never reads like the pre-fix skew (1/2 growing into 3/2 for a 3-slice
+// table). Events must satisfy done <= total throughout and finish at 3/3.
+func TestProgressCountsVerifiedSlicesInTotal(t *testing.T) {
+	var mu sync.Mutex
+	var events []Progress
+	collect := func(p Progress) {
+		mu.Lock()
+		events = append(events, p)
+		mu.Unlock()
+	}
+	source := &flakyCountSource{data: "{\"id\":1}\n", failCall: 2}
+	service := NewService(nil, source, "test-origin", collect)
+	destination := t.TempDir()
+	manifest, err := service.Start(context.Background(), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: destination, DateRange: dayRange(),
+		Split: &model.SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 1},
+	})
+	if err == nil {
+		t.Fatal("expected the injected slice failure")
+	}
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+	// Slice 0 is already verified on disk; resume re-exports slices 1 and 2.
+	resumed, err := service.Resume(context.Background(), destination, manifest.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Status != model.BackupCompleted {
+		t.Fatalf("resume must complete: %+v", resumed)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) == 0 {
+		t.Fatal("progress events expected")
+	}
+	for _, p := range events {
+		if p.Total == 0 {
+			continue
+		}
+		if p.Done > p.Total {
+			t.Fatalf("done must never exceed total: event %+v", p)
+		}
+	}
+	last := events[len(events)-1]
+	if last.Done != 3 || last.Total != 3 {
+		t.Fatalf("final progress must read 3/3, got %d/%d (events: %+v)", last.Done, last.Total, events)
+	}
+	// The very first slice-counted event must already include the verified
+	// slice in total: 1/3, not the pre-fix 1/2.
+	for _, p := range events {
+		if p.Total == 0 || p.Done == 0 {
+			continue
+		}
+		if p.Total != 3 {
+			t.Fatalf("total must include verified slices from the start: event %+v (all: %+v)", p, events)
+		}
+		break
+	}
 }

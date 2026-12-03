@@ -139,6 +139,38 @@ func utcMidnight(t time.Time) bool {
 	return u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0
 }
 
+// NormalizeLegacy rewrites a persisted date range carrying a time-of-day
+// into the UTC-midnight-aligned range that reproduces what the pre-upgrade
+// exporter covered: the old binary formatted each bound as a bare
+// 'YYYY-MM-DD' literal of the day the stored time fell on, which behaves
+// exactly like the UTC midnight of that day. Ranges already valid for the
+// current contract are returned unchanged.
+//
+// The one unavoidable edge is a range collapsing to a single instant or
+// reversing after flooring (both bounds landing on the same day): the old
+// literal comparison exported nothing for it, and the empty half-open
+// range has no valid representation. Rather than failing the schedule
+// outright — losing the upgrade — the empty day widens to that full day;
+// this deviates only for a range that never exported anything and is
+// documented in the delivery notes.
+func (r *DateRange) NormalizeLegacy() {
+	if r == nil || !r.Enabled() {
+		return
+	}
+	if utcMidnight(r.From) && utcMidnight(r.To) {
+		return
+	}
+	floorDay := func(t time.Time) time.Time {
+		return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	}
+	from := floorDay(r.From)
+	to := floorDay(r.To)
+	if !to.After(from) {
+		to = from.AddDate(0, 0, 1)
+	}
+	r.From, r.To = from, to
+}
+
 type BackupRequest struct {
 	ProfileID   string       `json:"profileId,omitempty"`
 	ID          string       `json:"id,omitempty"`

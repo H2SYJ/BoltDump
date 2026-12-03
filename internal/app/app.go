@@ -141,6 +141,13 @@ func New() (*App, error) {
 		defer end()
 		a.msg("定时备份正在启动")
 		defer a.msg("")
+		// 兼容旧规则：升级前持久化的规则可能带有时分秒（旧导出按日期字面量
+		// 截断执行）。这里归一化到其覆盖的 UTC 零点区间，保证旧规则升级后
+		// 按原区间继续执行而不是整体校验失败；新建的规则在保存接口已被
+		// 零点对齐校验拦住，归一化对它们是无操作。
+		if schedule.Backup.DateRange != nil {
+			schedule.Backup.DateRange.NormalizeLegacy()
+		}
 		_, e := a.backup(ctx, schedule.Backup)
 		return e
 	})
@@ -363,6 +370,11 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		for _, s := range schedules {
 			if s.Hour < 0 || s.Hour > 23 || s.Minute < 0 || s.Minute > 59 || s.Backup.Database == "" || !filepath.IsAbs(s.Backup.Destination) {
 				return nil, errors.New("计划配置无效")
+			}
+			if r := s.Backup.DateRange; r != nil {
+				if err := r.Valid(); err != nil {
+					return nil, fmt.Errorf("规则 %s 的日期范围无效：%s", s.ID, err)
+				}
 			}
 		}
 		cfg.Schedules = schedules

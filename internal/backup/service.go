@@ -171,10 +171,12 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		}
 		done++
 	}
-	// Progress units: a completed table counts once; with slicing enabled an
-	// unfinished table contributes one unit per slice, so the UI shows
-	// slice-level progress. Slice plans are materialized here (idempotently)
-	// and persisted, so a resume reuses the exact same windows.
+	// Progress units: a completed table counts once; with slicing enabled a
+	// table contributes one unit per slice, so the UI shows slice-level
+	// progress. Verified slices already done count in total as well, so
+	// 「N/M」 never starts at a skewed ratio (2 completed of 5 slices reads
+	// 2/5, not 2/3). Slice plans are materialized here (idempotently) and
+	// persisted, so a resume reuses the exact same windows.
 	total := len(manifest.Tables)
 	if split {
 		total = done
@@ -186,17 +188,19 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			s.planSlices(manifest, table)
 			for i := range table.Slices {
 				slice := &table.Slices[i]
+				total++
 				if slice.Status == model.TableCompleted && s.sliceDigestOK(store, manifest.ID, table.Name, slice) {
 					done++
 					continue
 				}
 				slice.Status = model.TablePending
 				slice.Digest = ""
-				total++
 			}
 		}
 		manifest.UpdatedAt = time.Now().UTC()
-		_ = store.SaveManifest(manifest)
+		if err := store.SaveManifest(manifest); err != nil {
+			return s.interrupted(ctx, store, manifest, fmt.Errorf("persist slice plan: %w", err))
+		}
 	}
 	for index := range manifest.Tables {
 		table := &manifest.Tables[index]
@@ -211,7 +215,9 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		table.StartedAt = time.Now().UTC()
 		table.Error = ""
 		manifest.UpdatedAt = time.Now().UTC()
-		_ = store.SaveManifest(manifest)
+		if err := store.SaveManifest(manifest); err != nil {
+			return s.interrupted(ctx, store, manifest, fmt.Errorf("persist table state for %s: %w", table.Name, err))
+		}
 		s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: done, Total: total, Message: "正在读取 ClickHouse"})
 
 		createSQL, err := s.Source.CreateStatement(ctx, manifest.Database, table.Name)
@@ -376,8 +382,16 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 		slice.Status = model.TableInProgress
 		slice.StartedAt = time.Now().UTC()
 		manifest.UpdatedAt = time.Now().UTC()
-		_ = store.SaveManifest(*manifest)
+		saveErr := store.SaveManifest(*manifest)
 		s.manifest.Unlock()
+		if saveErr != nil {
+			<-sem
+			s.manifest.Lock()
+			slice.Status = model.TablePending
+			s.manifest.Unlock()
+			setErr(fmt.Errorf("persist slice %d state: %w", slice.Index, saveErr))
+			break
+		}
 		wg.Add(1)
 		go func(slice *model.SliceManifest) {
 			defer wg.Done()
@@ -394,7 +408,13 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 			slice.Status = model.TableCompleted
 			slice.CompletedAt = time.Now().UTC()
 			manifest.UpdatedAt = time.Now().UTC()
-			_ = store.SaveManifest(*manifest)
+			if err := store.SaveManifest(*manifest); err != nil {
+				// The slice file is committed but its completion state is not,
+				// so resume re-exports this slice rather than trusting it.
+				slice.Status = model.TablePending
+				setErr(fmt.Errorf("persist slice %d state: %w", slice.Index, err))
+				return
+			}
 			*done++
 			s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: *done, Total: total,
 				Message: fmt.Sprintf("分片 %d/%d 已导出 [%s, %s)", slice.Index+1, len(table.Slices), sliceBoundLabel(slice.From), sliceBoundLabel(slice.To))})
@@ -407,7 +427,7 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.assembleTable(store, manifest, table)
+	return s.assembleTable(ctx, store, manifest, table)
 }
 
 // exportSlice streams one [from, to) window through the source into its own
@@ -442,9 +462,14 @@ func (s *Service) exportSlice(ctx context.Context, store *storage.Store, manifes
 }
 
 // assembleTable concatenates a table's committed slices in index order into
-// the final table file. Slice files are removed only after the commit
-// succeeds, so a crash mid-assembly can simply be retried by resume.
-func (s *Service) assembleTable(store *storage.Store, manifest *model.BackupManifest, table *model.TableManifest) error {
+// the final table file. It stays cancelable: a stop arriving during the
+// copy discards the partial file and reports interruption instead of
+// letting the task commit and claim a completed table. The completed state
+// is persisted before slice files are removed — an orphaned slice file is
+// harmless (a completed table is never re-read), whereas removing them
+// first would strand a manifest that still points at slices which no
+// longer exist.
+func (s *Service) assembleTable(ctx context.Context, store *storage.Store, manifest *model.BackupManifest, table *model.TableManifest) error {
 	partPath := store.TablePartPath(manifest.ID, table.Name)
 	if err := os.Remove(partPath); err != nil && !os.IsNotExist(err) {
 		return err
@@ -453,37 +478,49 @@ func (s *Service) assembleTable(store *storage.Store, manifest *model.BackupMani
 	if err != nil {
 		return fmt.Errorf("open partial table file: %w", err)
 	}
+	discard := func() {
+		out.Close()
+		_ = os.Remove(partPath)
+	}
 	h := sha256.New()
 	var rows, bytes int64
 	for _, slice := range table.Slices {
+		if err := ctx.Err(); err != nil {
+			discard()
+			return err
+		}
 		f, err := os.Open(store.SlicePath(manifest.ID, table.Name, slice.Index))
 		if err != nil {
-			out.Close()
+			discard()
 			return fmt.Errorf("open %s slice %d: %w", table.Name, slice.Index, err)
 		}
 		_, copyErr := io.Copy(io.MultiWriter(out, h), f)
 		f.Close()
 		if copyErr != nil {
-			out.Close()
+			discard()
 			return fmt.Errorf("assemble %s slice %d: %w", table.Name, slice.Index, copyErr)
 		}
 		rows += slice.Rows
 		bytes += slice.Bytes
 	}
 	if err := out.Sync(); err != nil {
-		out.Close()
+		discard()
 		return err
 	}
 	if err := out.Close(); err != nil {
+		_ = os.Remove(partPath)
+		return err
+	}
+	// Last cancellation gate: after the rename the table is committed and
+	// cannot be reported as interrupted, so a pending stop must win here.
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(partPath)
 		return err
 	}
 	finalPath := store.TablePath(manifest.ID, table.Name)
 	if err := os.Rename(partPath, finalPath); err != nil {
+		_ = os.Remove(partPath)
 		return fmt.Errorf("commit table %s: %w", table.Name, err)
-	}
-	for _, slice := range table.Slices {
-		_ = os.Remove(store.SlicePath(manifest.ID, table.Name, slice.Index))
-		_ = os.Remove(store.SlicePartPath(manifest.ID, table.Name, slice.Index))
 	}
 	table.DataFile = filepath.ToSlash(filepath.Join("tables", storage.SafePart(table.Name)+".jsonl"))
 	table.Digest = hex.EncodeToString(h.Sum(nil))
@@ -491,7 +528,14 @@ func (s *Service) assembleTable(store *storage.Store, manifest *model.BackupMani
 	table.Status = model.TableCompleted
 	table.CompletedAt = time.Now().UTC()
 	manifest.UpdatedAt = time.Now().UTC()
-	return store.SaveManifest(*manifest)
+	if err := store.SaveManifest(*manifest); err != nil {
+		return fmt.Errorf("persist completed table %s: %w", table.Name, err)
+	}
+	for _, slice := range table.Slices {
+		_ = os.Remove(store.SlicePath(manifest.ID, table.Name, slice.Index))
+		_ = os.Remove(store.SlicePartPath(manifest.ID, table.Name, slice.Index))
+	}
+	return nil
 }
 
 // sliceBoundLabel renders a window bound for progress and error messages.
