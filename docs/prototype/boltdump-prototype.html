@@ -540,6 +540,40 @@
     .input:disabled, .select:disabled { background: var(--win-surface-2); color: var(--text-muted); cursor: not-allowed; }
     .input.error { border-color: var(--danger); }
 
+    /* 连接参数键值对列表（APP-9 需求3） */
+    .params-list {
+      border: 1px solid var(--win-border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .param-row {
+      display: grid;
+      grid-template-columns: minmax(160px, 1fr) minmax(160px, 1.6fr) 64px;
+      gap: 8px;
+      align-items: center;
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--win-border);
+      background: var(--win-surface);
+    }
+    .param-row:last-child { border-bottom: none; }
+    .param-row.param-head {
+      background: var(--win-surface-2);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      padding: 6px 10px;
+    }
+    .param-row .input { padding: 5px 8px; font-size: 12px; }
+    .param-row .input.error { border-color: var(--danger); box-shadow: 0 0 0 1px var(--danger-border); }
+    .param-empty {
+      padding: 14px 16px;
+      font-size: 12px;
+      color: var(--text-muted);
+      text-align: center;
+      background: var(--win-surface);
+    }
+    .param-error-text { font-size: 11.5px; color: var(--danger); margin-top: 6px; }
+
     .choice-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
     .choice-card {
       border: 1px solid var(--win-border-strong);
@@ -999,6 +1033,15 @@
           <li><strong>NAS 路径断连或无权限</strong>：目标路径检测阶段拦截；若运行中途掉线，保留已校验进度进入「中断可续接」。</li>
           <li><strong>磁盘空间不足</strong>：写入前预估对比可用空间，写入中空间耗尽安全暂停写入并提示更换/清理空间后续接。</li>
           <li><strong>未完成备份被用于恢复</strong>：物理禁用恢复入口，引导先完成续接。</li>
+          <li><strong>连接参数未配置 / 键为空或重复</strong>（APP-9）：默认不携带任何参数；键为空或重复的行即时标红并在列表下方提示，修正前不随请求发送。</li>
+          <li><strong>实例不支持某连接参数（Unknown setting，Code 115）</strong>（APP-9）：自动去除该参数重试以保证流程可用，不再额外提示；若去除后仍失败或其他未知参数错误，连接卡片顶部原样透出错误原文（含参数名），便于用户定位修正。</li>
+        </ul>
+        <h3 style="margin:6px 0 2px;font-size:13.5px;">APP-9 连接参数键值对交互</h3>
+        <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px;">
+          <li><strong>位置</strong>：备份向导 Step1「连接配置」卡片内，位于密码字段之后的整行区域；连接参数归属连接预设，切换预设时随之切换并重置测试状态。</li>
+          <li><strong>展示</strong>：参数名 / 参数值两列等宽网格 + 操作列，等宽字体；空列表展示「未配置连接参数」占位说明（不携带任何参数为默认状态）。</li>
+          <li><strong>增删编辑</strong>：「+ 添加参数」追加空白行并聚焦参数名输入框；行内即改即存（失焦生效）；「删除」立即移除该行，无二次确认（可重新添加，代价低）。</li>
+          <li><strong>安全约束</strong>：参数明文本地保存、不做加密，但绝不写入日志与工单；界面不预置任何参数、不做参数白名单预校验。</li>
         </ul>
       </div>
     </div>
@@ -1032,6 +1075,9 @@
         password: '••••••••••••',
         connStatus: 'ok',
         connMsg: '连接成功 · ClickHouse 24.8（示例） (延迟 2ms)',
+        connParams: [
+          { key: 'max_execution_time', value: '600' }
+        ],
         mode: 'full',
         dateField: 'event_date',
         dateStart: '2026-11-01',
@@ -1785,6 +1831,9 @@
 
     function renderWorkspace() {
       const ws = document.getElementById('workspace');
+      const active = document.activeElement;
+      const focusId = active && active.dataset ? active.dataset.focusid : null;
+      const caretPos = focusId && typeof active.selectionStart === 'number' ? active.selectionStart : null;
       let html = '';
 
       if (state.activeTask && state.activeTask.status === 'interrupted') {
@@ -1829,11 +1878,19 @@
       else if (state.view === 'restore') html += renderRestoreView();
       else if (state.view === 'history') html += renderHistoryView();
       else if (state.view === 'schedules') html += renderSchedulesView();
-
       setHTML(ws, html);
       document.querySelectorAll('.nav-item').forEach(btn => {
         btn.classList.toggle('active', btn.dataset.nav === state.view);
       });
+      if (focusId) {
+        const el = ws.querySelector(`[data-focusid="${focusId}"]`);
+        if (el) {
+          el.focus();
+          if (caretPos !== null && typeof el.setSelectionRange === 'function') {
+            try { el.setSelectionRange(caretPos, caretPos); } catch (_) {}
+          }
+        }
+      }
     }
 
     function discardInterruptedTask() {
@@ -2097,11 +2154,39 @@
                 <label class="field-label">密码 <span class="field-hint">本地加密保存，不写入工单/日志</span></label>
                 <input class="input mono" type="password" value="${bw.password}" oninput="state.backupWizard.password=esc(this.value)" />
               </div>
+              <div class="form-field full">
+                <div class="field-label">
+                  <span>连接参数 <span class="field-hint" style="font-weight:400;">随该连接全部请求（测试 / 列举 / 备份 / 恢复）携带 · 不默认携带任何参数 · 明文存储、不写入日志</span></span>
+                  <button class="btn btn-sm" onclick="addConnParam()">+ 添加参数</button>
+                </div>
+                <div class="params-list">
+                  ${bw.connParams.length === 0 ? `
+                    <div class="param-empty">未配置连接参数，请求将不携带任何自定义参数</div>
+                  ` : `
+                    <div class="param-row param-head">
+                      <span>参数名</span><span>参数值</span><span>操作</span>
+                    </div>
+                    ${bw.connParams.map((p, i) => `
+                      <div class="param-row">
+                        <input class="input mono ${validateConnParamKey(bw.connParams, i) ? 'error' : ''}" data-focusid="cp-key-${i}" placeholder="如 session_timezone" value="${esc(p.key)}" onchange="updateConnParam(${i}, 'key', this.value)" aria-label="参数名 第${i+1}行" />
+                        <input class="input mono" data-focusid="cp-val-${i}" placeholder="参数值" value="${esc(p.value)}" onchange="updateConnParam(${i}, 'value', this.value)" aria-label="参数值 第${i+1}行" />
+                        <button class="btn btn-sm" onclick="removeConnParam(${i})" aria-label="删除第${i+1}行参数">删除</button>
+                      </div>
+                    `).join('')}
+                  `}
+                </div>
+                ${bw.connParams.some((p, i) => validateConnParamKey(bw.connParams, i)) ? `
+                  <div class="param-error-text">参数名不能为空且不可重复，请修正后再测试连接。</div>
+                ` : `
+                  <div class="field-hint" style="margin-top:6px;">参数随连接级配置保存；实例不支持的参数报错时自动去除重试，去除失败则错误原文透出。键为空或重复的行不会随请求发送。</div>
+                `}
+              </div>
             </div>
             <div class="flex-between" style="margin-top:14px;">
               <div class="flex-row">
                 <button class="btn" onclick="testBackupConnection(true)">测试连接</button>
                 <button class="btn btn-sm" onclick="testBackupConnection(false)">模拟连接失败</button>
+                <button class="btn btn-sm" onclick="testBackupConnection('unknown_setting')">模拟未知参数报错</button>
               </div>
               <button class="btn btn-primary" ${bw.connStatus!=='ok'?'disabled':''} onclick="state.backupWizard.step=2;renderWorkspace()">下一步：选择库表与范围</button>
             </div>
@@ -2294,14 +2379,48 @@
     function selectBackupConn(id) {
       state.backupWizard.connId = id;
       state.backupWizard.host = id === 'conn_local' ? '127.0.0.1' : '192.168.10.24';
+      state.backupWizard.connParams = id === 'conn_local'
+        ? [{ key: 'max_execution_time', value: '600' }]
+        : [];
+      state.backupWizard.connStatus = 'idle';
+      state.backupWizard.connMsg = '';
+      renderWorkspace();
+    }
+
+    function validateConnParamKey(params, idx) {
+      const key = (params[idx].key || '').trim();
+      if (!key) return true;
+      return params.some((p, j) => j !== idx && (p.key || '').trim() === key);
+    }
+
+    function updateConnParam(idx, field, value) {
+      state.backupWizard.connParams[idx][field] = value;
+      renderWorkspace();
+    }
+
+    function addConnParam() {
+      state.backupWizard.connParams.push({ key: '', value: '' });
+      renderWorkspace();
+      const idx = state.backupWizard.connParams.length - 1;
+      const el = document.querySelector(`[data-focusid="cp-key-${idx}"]`);
+      if (el) el.focus();
+    }
+
+    function removeConnParam(idx) {
+      state.backupWizard.connParams.splice(idx, 1);
       renderWorkspace();
     }
 
     function testBackupConnection(ok) {
-      state.backupWizard.connStatus = ok ? 'ok' : 'error';
-      state.backupWizard.connMsg = ok
-        ? `连接成功 · ClickHouse 24.8（示例） (延迟 2ms，库 ${state.backupWizard.database} 可读)`
-        : `Code: 516. Authentication failed or connection refused (${state.backupWizard.host}:${state.backupWizard.port})`;
+      const bw = state.backupWizard;
+      bw.connStatus = ok === true ? 'ok' : 'error';
+      if (ok === true) {
+        bw.connMsg = `连接成功 · ClickHouse 24.8（示例） (延迟 2ms，库 ${bw.database} 可读)`;
+      } else if (ok === 'unknown_setting') {
+        bw.connMsg = `Code: 115. DB::Exception: Unknown setting session_timezone (UNKNOWN_SETTING) —— 自动去除该参数重试后仍失败，错误原文透出`;
+      } else {
+        bw.connMsg = `Code: 516. Authentication failed or connection refused (${bw.host}:${bw.port})`;
+      }
       renderWorkspace();
     }
 
