@@ -45,13 +45,19 @@ func (j *journal) open(path string) error {
 }
 
 func (j *journal) record(category string, err error) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	j.trim()
 	message := "成功"
 	if err != nil {
 		message = clickhouse.SafeReason(err.Error())
 	}
+	j.recordMessage(category, message)
+}
+
+// recordMessage writes an entry whose message is fixed UI wording, not a user
+// or error string, so it needs no redaction pass.
+func (j *journal) recordMessage(category, message string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.trim()
 	j.events = append(j.events, event{time.Now(), category, message})
 	if e := storage.AtomicWriteJSON(j.path, j.events); e != nil {
 		log.Printf("无法保存操作日志: %v", e)

@@ -6,6 +6,12 @@ import (
 	"time"
 )
 
+// ErrManuallyStopped is the cancel cause a user-initiated stop carries down a
+// task context (see context.WithCancelCause). Interrupted/paused persistence
+// distinguishes it from an external process interrupt so audit logs and the
+// manifest can say a task was stopped on purpose.
+var ErrManuallyStopped = errors.New("任务已手动停止")
+
 // BackupStatus is persisted in the manifest. A backup is restorable only when
 // status is completed and every table is completed.
 type BackupStatus string

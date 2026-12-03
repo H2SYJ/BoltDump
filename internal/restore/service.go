@@ -188,7 +188,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			return s.paused(store, task, err)
+			return s.paused(ctx, store, task, err)
 		}
 		state.Status = model.TableInProgress
 		state.StartedAt = time.Now().UTC()
@@ -301,9 +301,14 @@ func (s *Service) observeRows(ctx context.Context, db string, row *model.Restore
 	row.TargetRows = &n
 }
 
-func (s *Service) paused(store *storage.Store, task model.RestoreTask, err error) (model.RestoreTask, error) {
+func (s *Service) paused(ctx context.Context, store *storage.Store, task model.RestoreTask, err error) (model.RestoreTask, error) {
 	task.Status = model.RestorePaused
-	task.Error = "任务中断，可续接：" + err.Error()
+	if errors.Is(context.Cause(ctx), model.ErrManuallyStopped) {
+		task.Error = "任务已手动停止，可续接"
+		err = fmt.Errorf("%s: %w", task.Error, err)
+	} else {
+		task.Error = "任务中断，可续接：" + err.Error()
+	}
 	task.UpdatedAt = time.Now().UTC()
 	_ = store.SaveRestoreTask(task)
 	s.emit(Progress{ID: task.ID, Status: task.Status, Message: task.Error})
@@ -312,7 +317,7 @@ func (s *Service) paused(store *storage.Store, task model.RestoreTask, err error
 
 func (s *Service) pausedOrFailed(ctx context.Context, store *storage.Store, task model.RestoreTask, table *model.RestoreTable, err error) (model.RestoreTask, error) {
 	if ctx.Err() != nil {
-		return s.paused(store, task, err)
+		return s.paused(ctx, store, task, err)
 	}
 	return s.failed(store, task, table, err)
 }

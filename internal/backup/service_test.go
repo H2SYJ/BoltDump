@@ -196,31 +196,24 @@ func TestSplitBackupExportsDailySlices(t *testing.T) {
 // Resume after a mid-backup failure re-exports only the slices still pending;
 // verified completed slices are never re-read from the source.
 func TestSplitResumeSkipsCompletedSlices(t *testing.T) {
-	source := &recordingSource{}
+	// Deterministic failure injection: serial slice exports make call index
+	// unambiguous, so the second export fails and the first one commits.
+	source := &flakyCountSource{data: "{\"id\":1}\n", failCall: 2}
 	service := NewService(nil, source, "test-origin", nil)
 	dest := t.TempDir()
 	req := model.BackupRequest{
 		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
 		Split: &model.SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 1},
 	}
-	// Serial execution: the first slice commits, the second one fails.
-	source.mu.Lock()
-	source.failNext = nil
-	source.mu.Unlock()
-	callsBefore := 0
-	// Run with a hook: fail the second export by preloading failNext after the first completes.
-	// Simpler deterministic setup: complete slice 0 manually via a first run that
-	// fails on call 2.
-	source.failNext = errors.New("boom")
 	first, err := service.Start(context.Background(), req)
 	if err == nil {
 		t.Fatal("expected failure")
 	}
 	source.mu.Lock()
-	callsBefore = len(source.calls)
+	callsBefore := len(source.calls)
 	source.mu.Unlock()
-	if callsBefore < 1 {
-		t.Fatalf("expected at least one export attempt, got %d", callsBefore)
+	if callsBefore != 2 {
+		t.Fatalf("expected exactly 2 export attempts before the failure, got %d", callsBefore)
 	}
 	store, err := storage.NewStore(dest)
 	if err != nil {
@@ -230,15 +223,10 @@ func TestSplitResumeSkipsCompletedSlices(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	completedSlices := 0
-	for _, sl := range failed.Tables[0].Slices {
-		if sl.Status == model.TableCompleted {
-			completedSlices++
-		}
+	if failed.Tables[0].Slices[0].Status != model.TableCompleted {
+		t.Fatalf("slice 0 must have committed before the failure: %+v", failed.Tables[0].Slices)
 	}
-	if completedSlices == 0 {
-		t.Fatalf("expected at least one committed slice before failure: %+v", failed.Tables[0].Slices)
-	}
+	completedSlices := 1
 	// Resume: only the remaining slices are exported.
 	resumed, err := service.Resume(context.Background(), dest, first.ID)
 	if err != nil {
@@ -354,4 +342,261 @@ func TestSplitDisabledUsesWholeRangeExport(t *testing.T) {
 	if len(manifest.Tables[0].Slices) != 0 {
 		t.Fatalf("no slices expected with splitting disabled: %+v", manifest.Tables[0].Slices)
 	}
+}
+
+// flakyCountSource exports one fixed row per call, except exactly the
+// failCall-th export (1-based) which fails — deterministic failure injection
+// for serial (concurrency 1) slice runs.
+type flakyCountSource struct {
+	mu       sync.Mutex
+	data     string
+	calls    []exportCall
+	failCall int
+}
+
+func (f *flakyCountSource) Name() string { return "fake" }
+func (f *flakyCountSource) ListTables(context.Context, string) ([]string, error) {
+	return []string{"events"}, nil
+}
+func (f *flakyCountSource) CreateStatement(context.Context, string, string) (string, error) {
+	return "CREATE TABLE default.events (id UInt64)", nil
+}
+func (f *flakyCountSource) ExportTable(_ context.Context, database, table string, r *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, exportCall{Database: database, Table: table, Range: r})
+	fail := len(f.calls) == f.failCall
+	f.mu.Unlock()
+	if fail {
+		return 0, 0, errors.New("boom")
+	}
+	n, err := io.WriteString(dst, f.data)
+	return int64(1), int64(n), err
+}
+func (f *flakyCountSource) ExistingTables(context.Context, string) (map[string]bool, error) {
+	return map[string]bool{}, nil
+}
+func (f *flakyCountSource) Execute(context.Context, string) error { return nil }
+func (f *flakyCountSource) InsertJSONEachRow(context.Context, string, string, io.Reader) error {
+	return nil
+}
+
+// A user-initiated stop (cancel cause model.ErrManuallyStopped) must land as
+// interrupted with the manual-stop wording, the partial file removed, and a
+// resume must re-export only the unfinished tables.
+func TestManualStopIsMarkedAndResumable(t *testing.T) {
+	source := &fakeSource{}
+	service := NewService(nil, source, "test-origin", nil)
+	destination := t.TempDir()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(model.ErrManuallyStopped)
+	manifest, err := service.Start(ctx, model.BackupRequest{Database: "default", Tables: []string{"events"}, Destination: destination})
+	if err == nil {
+		t.Fatal("expected stop error")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("wrapped error must stay cancelable: %v", err)
+	}
+	if manifest.Status != model.BackupInterrupted {
+		t.Fatalf("expected interrupted, got %+v", manifest)
+	}
+	if !strings.Contains(manifest.Error, "手动停止") || strings.Contains(manifest.Error, "任务中断") {
+		t.Fatalf("manual-stop wording missing: %q", manifest.Error)
+	}
+	store, err := storage.NewStore(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(store.TablePartPath(manifest.ID, "events")); !os.IsNotExist(err) {
+		t.Fatalf("partial file must be gone: %v", err)
+	}
+	// Resume: the only table was never exported, so it is re-exported now and
+	// the version completes.
+	resumed, err := service.Resume(context.Background(), destination, manifest.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Status != model.BackupCompleted {
+		t.Fatalf("resume must complete: %+v", resumed)
+	}
+}
+
+// The same cancel without the manual cause keeps the process-interrupt
+// wording, so audit logs can tell the two apart.
+func TestProcessInterruptWordingDiffers(t *testing.T) {
+	source := &fakeSource{interrupted: true}
+	service := NewService(nil, source, "test-origin", nil)
+	manifest, err := service.Start(context.Background(), model.BackupRequest{Database: "default", Tables: []string{"events"}, Destination: t.TempDir()})
+	if err == nil {
+		t.Fatal("expected interruption error")
+	}
+	if strings.Contains(manifest.Error, "手动停止") || !strings.Contains(manifest.Error, "任务中断") {
+		t.Fatalf("process-interrupt wording wrong: %q", manifest.Error)
+	}
+}
+
+// After a manual stop following a completed table, resume verifies the
+// completed file by checksum without re-exporting it.
+func TestResumeAfterManualStopReexportsOnlyUnfinishedTables(t *testing.T) {
+	source := &cancelAfterFirstSource{data: "{\"id\":1}\n"}
+	service := NewService(nil, source, "test-origin", nil)
+	destination := t.TempDir()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	source.cancel = func() { cancel(model.ErrManuallyStopped) }
+	manifest, err := service.Start(ctx, model.BackupRequest{Database: "default", Tables: []string{"events", "users"}, Destination: destination})
+	if err == nil {
+		t.Fatal("expected stop error")
+	}
+	if manifest.Status != model.BackupInterrupted {
+		t.Fatalf("expected interrupted: %+v", manifest)
+	}
+	source.cancel = nil
+	source.exports = nil
+	resumed, err := service.Resume(context.Background(), destination, manifest.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Status != model.BackupCompleted {
+		t.Fatalf("resume must complete: %+v", resumed)
+	}
+	if len(source.exports) != 1 || source.exports[0] != "users" {
+		t.Fatalf("only the unfinished table may be re-exported, got %v", source.exports)
+	}
+}
+
+type cancelAfterFirstSource struct {
+	fakeSource
+	data    string
+	cancel  func()
+	exports []string
+}
+
+func (f *cancelAfterFirstSource) ExportTable(ctx context.Context, _, table string, _ *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
+	f.exports = append(f.exports, table)
+	if f.cancel != nil && len(f.exports) == 2 {
+		f.cancel()
+		return 0, 0, context.Canceled
+	}
+	n, err := io.WriteString(dst, f.data)
+	return int64(1), int64(n), err
+}
+
+// A manual stop mid-way through a split backup must keep cancellation
+// semantics at slice granularity: the committed slice is kept, the in-flight
+// slice falls back to pending with its .part removed, the manifest carries
+// the manual-stop wording, and a resume re-exports only the pending slices.
+func TestManualStopDuringSplitKeepsCompletedSlices(t *testing.T) {
+	source := &cancelAfterCountSource{data: "{\"id\":1}\n"}
+	service := NewService(nil, source, "test-origin", nil)
+	destination := t.TempDir()
+	// Serial slice exports: slice 0 commits, the cancel lands on slice 1,
+	// slice 2 is never attempted.
+	source.cancelAfter = 1
+	ctx, cancel := context.WithCancelCause(context.Background())
+	source.cancel = func() { cancel(model.ErrManuallyStopped) }
+	manifest, err := service.Start(ctx, model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: destination, DateRange: dayRange(),
+		Split: &model.SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 1},
+	})
+	if err == nil {
+		t.Fatal("expected stop error")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("wrapped error must stay cancelable: %v", err)
+	}
+	if manifest.Status != model.BackupInterrupted || manifest.Restorable() {
+		t.Fatalf("expected interrupted non-restorable manifest: %+v", manifest)
+	}
+	if !strings.Contains(manifest.Error, "手动停止") {
+		t.Fatalf("manual-stop wording missing: %q", manifest.Error)
+	}
+	slices := manifest.Tables[0].Slices
+	if len(slices) != 3 {
+		t.Fatalf("expected 3 daily slices, got %d", len(slices))
+	}
+	if slices[0].Status != model.TableCompleted {
+		t.Fatalf("slice 0 must stay completed, got %s", slices[0].Status)
+	}
+	for _, idx := range []int{1, 2} {
+		if slices[idx].Status != model.TablePending {
+			t.Fatalf("slice %d must fall back to pending, got %s", idx, slices[idx].Status)
+		}
+	}
+	source.mu.Lock()
+	if len(source.calls) != 2 {
+		t.Fatalf("slice 2 must not be exported after the stop, got %d calls", len(source.calls))
+	}
+	source.mu.Unlock()
+	store, err := storage.NewStore(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Slice 0's committed file survives; the interrupted slice's .part is gone.
+	if _, err := os.Stat(store.SlicePath(manifest.ID, "events", 0)); err != nil {
+		t.Fatalf("completed slice 0 file missing: %v", err)
+	}
+	if _, err := os.Stat(store.SlicePartPath(manifest.ID, "events", 1)); !os.IsNotExist(err) {
+		t.Fatalf("interrupted slice .part must be removed: %v", err)
+	}
+	// Resume: only the two pending slices are re-exported, then assembly runs.
+	source.cancel = nil
+	source.mu.Lock()
+	source.calls = nil
+	source.mu.Unlock()
+	resumed, err := service.Resume(context.Background(), destination, manifest.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Status != model.BackupCompleted || !resumed.Restorable() {
+		t.Fatalf("resume must complete: %+v", resumed)
+	}
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	if len(source.calls) != 2 {
+		t.Fatalf("resume must re-export only the 2 pending slices, got %d calls", len(source.calls))
+	}
+	for _, call := range source.calls {
+		if call.Range.From.Equal(utcTime(2026, 1, 1)) && call.Range.To.Equal(utcTime(2026, 1, 2)) {
+			t.Fatalf("completed slice 0 window was re-exported: %+v", source.calls)
+		}
+	}
+}
+
+// cancelAfterCountSource exports one fixed row per call until a configured
+// count, then invokes a cancel hook and reports the context as canceled —
+// modeling the ClickHouse query dropping out when its context is canceled.
+type cancelAfterCountSource struct {
+	mu          sync.Mutex
+	data        string
+	calls       []exportCall
+	cancelAfter int
+	cancel      func()
+}
+
+func (f *cancelAfterCountSource) Name() string { return "fake" }
+func (f *cancelAfterCountSource) ListTables(context.Context, string) ([]string, error) {
+	return []string{"events"}, nil
+}
+func (f *cancelAfterCountSource) CreateStatement(context.Context, string, string) (string, error) {
+	return "CREATE TABLE default.events (id UInt64)", nil
+}
+func (f *cancelAfterCountSource) ExportTable(ctx context.Context, database, table string, r *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, exportCall{Database: database, Table: table, Range: r})
+	count := len(f.calls)
+	f.mu.Unlock()
+	if f.cancel != nil && count > f.cancelAfter {
+		f.cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	n, err := io.WriteString(dst, f.data)
+	return int64(1), int64(n), err
+}
+func (f *cancelAfterCountSource) ExistingTables(context.Context, string) (map[string]bool, error) {
+	return map[string]bool{}, nil
+}
+func (f *cancelAfterCountSource) Execute(context.Context, string) error { return nil }
+func (f *cancelAfterCountSource) InsertJSONEachRow(context.Context, string, string, io.Reader) error {
+	return nil
 }
