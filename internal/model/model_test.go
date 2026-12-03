@@ -42,7 +42,7 @@ func TestSliceWindowsPartialLastSlice(t *testing.T) {
 		t.Fatalf("expected 3 windows, got %d", len(windows))
 	}
 	last := windows[len(windows)-1]
-	if !last[1].Equal(utc(2026, 1, 3).Add(12*time.Hour)) {
+	if !last[1].Equal(utc(2026, 1, 3).Add(12 * time.Hour)) {
 		t.Fatalf("last window must end exactly at the range end: %+v", last)
 	}
 }
@@ -110,14 +110,14 @@ func TestDateRangeValid(t *testing.T) {
 		t.Fatalf("same instant in another zone must stay valid: %v", err)
 	}
 	for name, bad := range map[string]*DateRange{
-		"nil":            nil,
-		"no column":      {From: utc(2026, 1, 1), To: utc(2026, 1, 2)},
-		"zero bounds":    {Column: "created"},
-		"inverted":       {Column: "created", From: utc(2026, 1, 2), To: utc(2026, 1, 1)},
-		"from 06:00":     {Column: "created", From: utc(2026, 1, 1).Add(6 * time.Hour), To: utc(2026, 1, 4)},
-		"to 06:00":       {Column: "created", From: utc(2026, 1, 1), To: utc(2026, 1, 4).Add(6 * time.Hour)},
-		"seconds":        {Column: "created", From: utc(2026, 1, 1), To: utc(2026, 1, 4).Add(time.Second)},
-		"non-utc noon":   {Column: "created", From: utc(2026, 1, 1).Add(12 * time.Hour).In(cet), To: utc(2026, 1, 2)},
+		"nil":          nil,
+		"no column":    {From: utc(2026, 1, 1), To: utc(2026, 1, 2)},
+		"zero bounds":  {Column: "created"},
+		"inverted":     {Column: "created", From: utc(2026, 1, 2), To: utc(2026, 1, 1)},
+		"from 06:00":   {Column: "created", From: utc(2026, 1, 1).Add(6 * time.Hour), To: utc(2026, 1, 4)},
+		"to 06:00":     {Column: "created", From: utc(2026, 1, 1), To: utc(2026, 1, 4).Add(6 * time.Hour)},
+		"seconds":      {Column: "created", From: utc(2026, 1, 1), To: utc(2026, 1, 4).Add(time.Second)},
+		"non-utc noon": {Column: "created", From: utc(2026, 1, 1).Add(12 * time.Hour).In(cet), To: utc(2026, 1, 2)},
 	} {
 		if err := bad.Valid(); err == nil {
 			t.Fatalf("%s: expected rejection", name)

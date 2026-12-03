@@ -107,8 +107,10 @@ func (f *recordingSource) ExportTable(_ context.Context, database, table string,
 func (f *recordingSource) ExistingTables(context.Context, string) (map[string]bool, error) {
 	return map[string]bool{}, nil
 }
-func (f *recordingSource) Execute(context.Context, string) error                              { return nil }
-func (f *recordingSource) InsertJSONEachRow(context.Context, string, string, io.Reader) error { return nil }
+func (f *recordingSource) Execute(context.Context, string) error { return nil }
+func (f *recordingSource) InsertJSONEachRow(context.Context, string, string, io.Reader) error {
+	return nil
+}
 
 func utcTime(y int, m time.Month, d int) time.Time {
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
