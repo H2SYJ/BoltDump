@@ -49,12 +49,12 @@ type Param struct {
 }
 
 type Config struct {
-	TLS      bool    `json:"tls,omitempty"`
-	Verify   bool    `json:"verify,omitempty"`
-	URL      string  `json:"url"`
-	Database string  `json:"database"`
-	Username string  `json:"username"`
-	Password string  `json:"password"`
+	TLS      bool   `json:"tls,omitempty"`
+	Verify   bool   `json:"verify,omitempty"`
+	URL      string `json:"url"`
+	Database string `json:"database"`
+	Username string `json:"username"`
+	Password string `json:"password"`
 	// Params are user-configured connection parameters: explicit user
 	// intent. A server rejection (Code 115 unknown setting) reaches the user
 	// verbatim — these parameters are never silently dropped.
