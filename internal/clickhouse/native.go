@@ -57,10 +57,12 @@ func (c *Client) nativeError(err error) error {
 	return errors.New(detail)
 }
 
-// nativeRetry mirrors the HTTP fallback: when the server rejects a connection
-// parameter as an unknown setting, exclude the key and let the caller rerun
-// its operation once. Each call builds a fresh pool, so a retry re-dials with
-// the reduced settings and its outcome replaces the original failure.
+// nativeRetry mirrors the HTTP fallback: when the server rejects a system-
+// level connection parameter as an unknown setting, exclude the key and let
+// the caller rerun its operation once. Each call builds a fresh pool, so a
+// retry re-dials with the reduced settings and its outcome replaces the
+// original failure. User-configured parameters are explicit intent: exclude
+// refuses them, so their errors reach the user verbatim without any retry.
 func (c *Client) nativeRetry(op func() error) error {
 	err := op()
 	if err == nil {

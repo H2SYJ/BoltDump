@@ -73,11 +73,43 @@ function syncSecurity(id){$(id+'Security').hidden=!/^clickhouse:\/\//i.test($(id
 function setSecurity(id,c){$(id+'TLS').checked=!!c?.tls;$(id+'Verify').checked=!!c?.verify;syncSecurity(id);}
 for(const id of ['ch','p']){for(const suffix of ['Url','TLS','Verify'])$(id+suffix).oninput=()=>{syncSecurity(id);$(id==='p'?'pPassword':'password').value='';};}
 function updatePresets(c){state.profiles=c.profiles;$('preset').replaceChildren(new Option('手工输入',''),...c.profiles.map(p=>new Option(p.name,p.id)));$('preset').value=c.active;}
+// 连接参数键值对编辑（APP-9）：行即时编辑，键为空或重复即时标红；invalid 行不随请求发送。
+let paramRows=[];
+function validateParamKey(rows,idx){const key=(rows[idx].key||'').trim();if(!key)return true;return rows.some((p,j)=>j!==idx&&(p.key||'').trim().toLowerCase()===key.toLowerCase());}
+function paramErrorCount(){return paramRows.reduce((n,p,i)=>n+(validateParamKey(paramRows,i)?1:0),0);}
+function markParamValidity(){document.querySelectorAll('#paramList .param-row input[data-key]').forEach(el=>{el.classList.toggle('error',validateParamKey(paramRows,Number(el.dataset.idx)));});const bad=paramErrorCount()>0;$('paramError').hidden=!bad;$('paramHint').hidden=bad;}
+// Only valid rows ride on requests; empty or duplicate keys are never sent.
+function paramsOut(){return paramRows.filter((p,i)=>!validateParamKey(paramRows,i)).map(p=>({key:p.key.trim(),value:p.value}));}
+function renderParams(){
+  const list=$('paramList');list.replaceChildren();
+  if(!paramRows.length){list.append(node('div','未配置连接参数，请求将不携带任何自定义参数','param-empty'));markParamValidity();return;}
+  const head=node('div',null,'param-row param-head');head.append(node('span','参数名'),node('span','参数值'),node('span','操作'));list.append(head);
+  paramRows.forEach((p,i)=>{
+    const row=node('div',null,'param-row');
+    const key=node('input',null,'input mono');key.placeholder='如 session_timezone';key.value=p.key;key.dataset.key='';key.dataset.idx=i;key.setAttribute('aria-label','参数名 第'+(i+1)+'行');
+    const val=node('input',null,'input mono');val.placeholder='参数值';val.value=p.value;val.dataset.idx=i;val.setAttribute('aria-label','参数值 第'+(i+1)+'行');
+    key.oninput=()=>{paramRows[i].key=key.value;markParamValidity();};
+    val.oninput=()=>{paramRows[i].value=val.value;};
+    row.append(key,val,action('删除',()=>{paramRows.splice(i,1);renderParams();}));
+    list.append(row);
+  });
+  markParamValidity();
+}
+$('addParam').onclick=()=>{paramRows.push({key:'',value:''});renderParams();const inputs=document.querySelectorAll('#paramList input[data-key]');const last=inputs[inputs.length-1];if(last)last.focus();};
 $('preset').onchange=()=>{const c=state.profiles.find(p=>p.id===$('preset').value)?.connection;$('chUrl').value=c?.url||'';$('db').value=c?.database||'default';$('user').value=c?.username||'default';$('password').value='';setSecurity('ch',c);$('tableChoices').replaceChildren();};
-function fields(p){editing=p?.id||'';$('pName').value=p?.name||'';$('pRemember').checked=!!p?.remember;$('pPassword').value='';const c=p?.connection||{};$('pUrl').value=c.url||'http://127.0.0.1:8123';$('pDb').value=c.database||'default';$('pUser').value=c.username||'default';setSecurity('p',c);$('deleteProfile').disabled=!p;}
+function fields(p){editing=p?.id||'';$('pName').value=p?.name||'';$('pRemember').checked=!!p?.remember;$('pPassword').value='';const c=p?.connection||{};$('pUrl').value=c.url||'http://127.0.0.1:8123';$('pDb').value=c.database||'default';$('pUser').value=c.username||'default';setSecurity('p',c);paramRows=(c.params||[]).map(x=>({key:x.key,value:x.value}));renderParams();$('deleteProfile').disabled=!p;}
 function applyConfig(c){updatePresets(c);const options=c.profiles.map(p=>new Option(p.name,p.id));$('profiles').replaceChildren(...options);$('profiles').value=c.active;fields(c.profiles.find(p=>p.id===c.active));$('chUrl').value=c.clickhouse.url;$('db').value=c.clickhouse.database;$('user').value=c.clickhouse.username;setSecurity('ch',c.clickhouse);$('password').value='';$('tableChoices').replaceChildren();steps('backup',1);state.selected=null;state.report=null;steps('restore',1);}
 async function profile(cmd){applyConfig(await api('profile',cmd));if(cmd.action!=='select')error('连接配置已更新。','success');}
-$('profiles').onchange=()=>profile({action:'select',id:$('profiles').value}).catch(async e=>{applyConfig(await api('config'));error(e.message);});$('newProfile').onclick=()=>{fields(null);$('pName').focus();};$('deleteProfile').onclick=()=>modal('删除连接？',$('pName').value,()=>profile({action:'delete',id:editing}));$('saveProfile').onclick=()=>profile({action:'save',id:editing,name:$('pName').value.trim(),remember:$('pRemember').checked,connection:{...security("p"),url:$('pUrl').value.trim(),database:$('pDb').value.trim(),username:$('pUser').value.trim(),password:$('pPassword').value}});
+$('profiles').onchange=()=>profile({action:'select',id:$('profiles').value}).catch(async e=>{applyConfig(await api('config'));error(e.message);});$('newProfile').onclick=()=>{fields(null);$('pName').focus();};$('deleteProfile').onclick=()=>modal('删除连接？',$('pName').value,()=>profile({action:'delete',id:editing}));$('saveProfile').onclick=()=>{if(paramErrorCount()){error('参数名不能为空且不可重复，请修正后再保存。');return;}profile({action:'save',id:editing,name:$('pName').value.trim(),remember:$('pRemember').checked,connection:{...security("p"),url:$('pUrl').value.trim(),database:$('pDb').value.trim(),username:$('pUser').value.trim(),password:$('pPassword').value,params:paramsOut()}});};
+$('testProfile').onclick=async()=>{
+  if(paramErrorCount()){error('参数名不能为空且不可重复，请修正后再测试连接。');return;}
+  const body={...security("p"),url:$('pUrl').value.trim(),database:$('pDb').value.trim(),username:$('pUser').value.trim(),password:$('pPassword').value,params:paramsOut(),profileId:editing||''};
+  $('testProfile').disabled=true;
+  try{
+    const list=await api('tables',body);
+    error('连接成功 · 库 '+body.database+' 可读，共 '+(list?.length||0)+' 张表。','success');
+  }finally{$('testProfile').disabled=false;}
+};
 $('chUrl').onchange=()=>{const raw=$('chUrl').value.trim();if(!/^clickhouse:\/\//i.test(raw))return;try{const u=new URL(raw);if(!u.hostname||u.search||u.hash)throw Error();const db=decodeURIComponent(u.pathname.slice(1)),user=decodeURIComponent(u.username),pwd=decodeURIComponent(u.password);if(db)$('db').value=db;if(user)$('user').value=user;if(pwd)$('password').value=pwd;$('chUrl').value='clickhouse://'+u.host;syncSecurity('ch');}catch{error(validation('v6','连接地址无效，请检查格式').message);}};
 const bar=document.querySelector('.titlebar');
 function windowAction(action){window.boltWindow?.(action);}

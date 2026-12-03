@@ -49,3 +49,14 @@
 
 .titlebar{flex:none;height:40px;box-sizing:border-box;user-select:none}.security{grid-column:1/-1}.security p{margin:4px 0}.security label{display:flex;align-items:center;gap:6px}#settings .form-grid>label{display:grid;gap:6px}#settings .form-grid>label.check-row{display:flex;flex-direction:row;align-items:center;gap:8px;grid-column:1/-1;font-size:12px;font-weight:600;color:var(--text-primary)}#settings .check-row input[type=checkbox]{width:14px;height:14px;margin:0;flex:none}.conn-row{display:flex;align-items:center;gap:10px;margin-top:8px}.conn-row .select{flex:1;min-width:0}.conn-row .btn{flex:none}.conn-label{font-size:12px;font-weight:600;color:var(--text-primary);flex:none}#settings .form-grid{margin:14px 0}#settings .input{width:100%}#logRows{min-width:0}
 #error{position:fixed;right:16px;bottom:42px;width:min(26rem,calc(100vw - 32px));z-index:5;padding:12px 16px;border:1px solid var(--win-border);border-left:4px solid var(--danger);border-radius:8px;background:var(--win-surface);color:var(--text-primary);box-shadow:0 3px 18px #0003;white-space:normal}#error[data-kind=success]{border-left-color:var(--success)}#error[data-kind=warning]{border-left-color:var(--warning)}.toast-head{display:flex;justify-content:space-between}.toast-head button{background:none;border:0;color:inherit;font-size:18px}#reason{max-height:18vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}
+/* 连接参数键值对列表（APP-9 需求3） */
+.params-editor{grid-column:1/-1;display:grid;gap:8px}
+.params-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.params-list{border:1px solid var(--win-border);border-radius:8px;overflow:hidden}
+.param-row{display:grid;grid-template-columns:minmax(140px,1fr) minmax(140px,1.6fr) 60px;gap:8px;align-items:center;padding:7px 10px;border-bottom:1px solid var(--win-border);background:var(--win-surface)}
+.param-row:last-child{border-bottom:none}
+.param-row.param-head{background:var(--win-surface-2);font-size:11.5px;font-weight:600;color:var(--text-secondary);padding:6px 10px}
+.param-row .input{padding:5px 8px;font-size:12px}
+.param-row .input.error{border-color:var(--danger);box-shadow:0 0 0 1px var(--danger-border)}
+.param-empty{padding:14px 16px;font-size:12px;color:var(--text-muted);text-align:center;background:var(--win-surface)}
+.param-error-text{font-size:11.5px;color:var(--danger)}

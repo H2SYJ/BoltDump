@@ -39,10 +39,13 @@ type DateRange struct {
 
 // Param is a connection-level key/value pair sent with every request of its
 // connection. Values may be sensitive: they are never written to logs and are
-// redacted from diagnostics.
+// redacted from diagnostics. The unexported system flag marks parameters the
+// client itself registered (see Config.SystemParams): only those may be
+// dropped and retried when the server reports them as unknown settings.
 type Param struct {
-	Key   string `json:"key"`
-	Value string `json:"value"`
+	Key    string `json:"key"`
+	Value  string `json:"value"`
+	system bool
 }
 
 type Config struct {
@@ -52,7 +55,16 @@ type Config struct {
 	Database string  `json:"database"`
 	Username string  `json:"username"`
 	Password string  `json:"password"`
-	Params   []Param `json:"params,omitempty"`
+	// Params are user-configured connection parameters: explicit user
+	// intent. A server rejection (Code 115 unknown setting) reaches the user
+	// verbatim — these parameters are never silently dropped.
+	Params []Param `json:"params,omitempty"`
+	// SystemParams is the architectural hook for parameters the client
+	// itself must send (never the UI): when the server rejects one as an
+	// unknown setting it is dropped and the request retried once, so an
+	// instance that lacks the setting stays usable. No system parameter is
+	// registered today; the field is never serialized or persisted.
+	SystemParams []Param `json:"-"`
 }
 
 type Client struct {
@@ -97,15 +109,38 @@ func Normalize(cfg Config) (Config, error) {
 	if (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "clickhouse") || u.User != nil {
 		return Config{}, errors.New("请使用 HTTP、HTTPS 或 clickhouse:// 地址")
 	}
-	var params []Param
-	for _, p := range cfg.Params {
-		key := strings.TrimSpace(p.Key)
-		if key == "" {
-			return Config{}, errors.New("连接参数名不能为空")
+	clean := func(in []Param) []Param {
+		// nil (the key absent from the request) is distinct from an explicit
+		// empty list: absence inherits the preset's parameters at the API
+		// boundary, emptiness is user intent and never inherits.
+		if in == nil {
+			return nil
 		}
-		params = append(params, Param{Key: key, Value: p.Value})
+		out := make([]Param, 0, len(in))
+		// Rows with an empty or duplicate key are left out of every request,
+		// mirroring the UI rule that such rows are never sent; a repeated key
+		// keeps the later value.
+		for _, p := range in {
+			key := strings.TrimSpace(p.Key)
+			if key == "" {
+				continue
+			}
+			kept := false
+			for i, prev := range out {
+				if strings.EqualFold(prev.Key, key) {
+					out[i] = Param{Key: key, Value: p.Value}
+					kept = true
+					break
+				}
+			}
+			if !kept {
+				out = append(out, Param{Key: key, Value: p.Value})
+			}
+		}
+		return out
 	}
-	cfg.Params = params
+	cfg.Params = clean(cfg.Params)
+	cfg.SystemParams = clean(cfg.SystemParams)
 	cfg.URL = u.String()
 	return cfg, nil
 }
@@ -115,7 +150,12 @@ func NewClient(cfg Config) (*Client, error) {
 		return nil, err
 	}
 	u, _ := url.Parse(cfg.URL)
-	return &Client{cfg: cfg, baseURL: u, username: cfg.Username, password: cfg.Password, params: slices.Clone(cfg.Params), excluded: map[string]bool{}, http: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	var params []Param
+	params = append(params, slices.Clone(cfg.Params)...)
+	for _, p := range cfg.SystemParams {
+		params = append(params, Param{Key: p.Key, Value: p.Value, system: true})
+	}
+	return &Client{cfg: cfg, baseURL: u, username: cfg.Username, password: cfg.Password, params: params, excluded: map[string]bool{}, http: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
 var unknownSettingRE = regexp.MustCompile(`(?i)unknown setting\s+'?([A-Za-z0-9_.]+)'?`)
@@ -131,12 +171,14 @@ func unknownSetting(message string) string {
 	return match[1]
 }
 
-// exclude marks a connection parameter as unsupported by this server. Once
-// excluded the key is left out of every later request of this client, so a
-// learned exclusion never costs another failure.
+// exclude marks a system-level connection parameter as unsupported by this
+// server. Once excluded the key is left out of every later request of this
+// client, so a learned exclusion never costs another failure. User-configured
+// parameters are explicit user intent: they are never excluded, their errors
+// reach the user verbatim.
 func (c *Client) exclude(key string) bool {
 	for _, p := range c.params {
-		if !strings.EqualFold(p.Key, key) {
+		if !strings.EqualFold(p.Key, key) || !p.system {
 			continue
 		}
 		c.mu.Lock()
@@ -250,10 +292,11 @@ func (c *Client) request(ctx context.Context, query string, body io.Reader) (*ht
 	if err == nil {
 		return resp, nil
 	}
-	// Availability first: when the server rejects a connection parameter as an
-	// unknown setting, drop that key and retry once, provided the request body
-	// can be replayed. The retry outcome — success or its own verbatim error —
-	// is authoritative; a parameter the server cannot accept is never applied.
+	// Availability first: when the server rejects a system-level connection
+	// parameter as an unknown setting, drop that key and retry once, provided
+	// the request body can be replayed. The retry outcome — success or its own
+	// verbatim error — is authoritative. User-configured parameters never take
+	// this path: exclude refuses them and the original error reaches the user.
 	var failure *paramFailure
 	if errors.As(err, &failure) && c.exclude(failure.key) {
 		if body == nil {

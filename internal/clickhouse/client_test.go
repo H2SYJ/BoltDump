@@ -38,8 +38,9 @@ func TestIncompleteDiagnostic(t *testing.T) {
 	}
 }
 
-// Unknown settings are dropped once and retried; the fallback's outcome is
-// authoritative and later requests never resend the rejected key.
+// System-level parameters (never user-configured ones) are dropped once and
+// retried; the fallback's outcome is authoritative and later requests never
+// resend the rejected key.
 func TestUnknownSettingAutoRetry(t *testing.T) {
 	var queries []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -53,7 +54,7 @@ func TestUnknownSettingAutoRetry(t *testing.T) {
 		fmt.Fprint(w, `{"name":"t1"}`+"\n")
 	}))
 	defer srv.Close()
-	client, err := NewClient(Config{URL: srv.URL, Params: []Param{{Key: "session_timezone", Value: "UTC"}, {Key: "max_threads", Value: "4"}}})
+	client, err := NewClient(Config{URL: srv.URL, SystemParams: []Param{{Key: "session_timezone", Value: "UTC"}}, Params: []Param{{Key: "max_threads", Value: "4"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,6 +105,33 @@ func TestUnknownSettingVerbatim(t *testing.T) {
 	}
 }
 
+// User-configured parameters are explicit intent: a server rejection is never
+// healed silently — no retry happens and the verbatim error reaches the user,
+// even when the rejected key is one of the configured parameters.
+func TestUserParamNeverAutoStripped(t *testing.T) {
+	attempts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.WriteHeader(404)
+		fmt.Fprint(w, "Code: 115. DB::Exception: Unknown setting session_timezone (UNKNOWN_SETTING)")
+	}))
+	defer srv.Close()
+	client, err := NewClient(Config{URL: srv.URL, Params: []Param{{Key: "session_timezone", Value: "UTC"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.ListTables(context.Background(), "qa")
+	if err == nil {
+		t.Fatal("expected the rejection to reach the user")
+	}
+	if !strings.Contains(err.Error(), "Unknown setting session_timezone") {
+		t.Fatalf("error not verbatim: %q", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("user parameter silently retried: %d attempts", attempts)
+	}
+}
+
 // Without any configured parameters the wire carries only structural keys.
 func TestNoDefaultParams(t *testing.T) {
 	var raw string
@@ -149,8 +177,26 @@ func TestParamInjection(t *testing.T) {
 	}
 }
 
-func TestEmptyParamKeyRejected(t *testing.T) {
-	if _, err := NewClient(Config{URL: "http://127.0.0.1:8123", Params: []Param{{Key: "  ", Value: "v"}}}); err == nil {
-		t.Fatal("empty parameter key accepted")
+// Rows with an empty key are never sent (mirroring the UI rule); a repeated
+// key keeps the later value.
+func TestEmptyAndDuplicateParamsDropped(t *testing.T) {
+	var raw string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw = r.URL.RawQuery
+		fmt.Fprint(w, `{"name":"t1"}`+"\n")
+	}))
+	defer srv.Close()
+	client, err := NewClient(Config{URL: srv.URL, Params: []Param{{Key: "  ", Value: "v"}, {Key: "max_threads", Value: "2"}, {Key: "max_threads", Value: "8"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ListTables(context.Background(), "qa"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(raw, "=v") {
+		t.Fatalf("empty-key parameter was sent: %s", raw)
+	}
+	if !strings.Contains(raw, "max_threads=8") || strings.Contains(raw, "max_threads=2") {
+		t.Fatalf("duplicate key did not keep the later value: %s", raw)
 	}
 }
