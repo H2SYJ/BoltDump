@@ -109,6 +109,30 @@ func (r *DateRange) Enabled() bool {
 	return r != nil && r.Column != "" && !r.From.IsZero() && !r.To.IsZero()
 }
 
+// Valid reports why a range cannot be exported. Besides being enabled and
+// ordered, both bounds must sit exactly on a UTC midnight: the confirmed
+// product semantics only address whole days, and silently re-interpreting a
+// non-midnight bound would silently drop rows inside the range or export
+// rows outside it.
+func (r *DateRange) Valid() error {
+	switch {
+	case r == nil:
+		return errors.New("日期范围未提供")
+	case r.Column == "" || r.From.IsZero() || r.To.IsZero():
+		return errors.New("日期范围须包含日期字段与起止日期")
+	case !r.To.After(r.From):
+		return errors.New("结束日期须晚于开始日期")
+	case !utcMidnight(r.From) || !utcMidnight(r.To):
+		return errors.New("起止时间须对齐 UTC 零点（精确到日期），不支持带时分秒的范围")
+	}
+	return nil
+}
+
+func utcMidnight(t time.Time) bool {
+	u := t.UTC()
+	return u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0
+}
+
 type BackupRequest struct {
 	ProfileID   string       `json:"profileId,omitempty"`
 	ID          string       `json:"id,omitempty"`

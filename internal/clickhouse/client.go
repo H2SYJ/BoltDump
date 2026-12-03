@@ -454,7 +454,12 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 		if !validIdentifier(dateRange.Column) || dateRange.From.IsZero() || dateRange.To.IsZero() || !dateRange.To.After(dateRange.From) {
 			return 0, 0, errors.New("invalid date range")
 		}
-		query += " WHERE " + quoteIdentifier(dateRange.Column) + " >= " + quoteLiteral(dateRange.From.UTC().Format("2006-01-02")) + " AND " + quoteIdentifier(dateRange.Column) + " < " + quoteLiteral(dateRange.To.UTC().Format("2006-01-02"))
+		// Literals carry the time-of-day so sub-day slice windows actually
+		// split: a date-only literal would truncate to midnight and collapse
+		// same-day windows into empty ranges. Midnight-aligned bounds still
+		// match exactly the rows a date-only literal would, so whole-range
+		// semantics are unchanged.
+		query += " WHERE " + quoteIdentifier(dateRange.Column) + " >= " + quoteLiteral(dateRange.From.UTC().Format("2006-01-02 15:04:05")) + " AND " + quoteIdentifier(dateRange.Column) + " < " + quoteLiteral(dateRange.To.UTC().Format("2006-01-02 15:04:05"))
 	}
 	if c.baseURL.Scheme == "clickhouse" {
 		return c.nativeExport(ctx, query, destination)

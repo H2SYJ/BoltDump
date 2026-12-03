@@ -252,6 +252,83 @@ func TestSplitResumeSkipsCompletedSlices(t *testing.T) {
 	}
 }
 
+// Non-midnight-aligned ranges must be rejected outright, not silently
+// truncated: exporting them with truncated literals would drop rows inside
+// the range and export rows outside it.
+func TestNonMidnightRangeIsRejected(t *testing.T) {
+	source := &recordingSource{}
+	service := NewService(nil, source, "test-origin", nil)
+	offsets := [][2]time.Duration{
+		{6 * time.Hour, 0}, // from not midnight-aligned
+		{0, 6 * time.Hour}, // to not midnight-aligned
+		{time.Minute, time.Minute},
+	}
+	for i, off := range offsets {
+		rng := &model.DateRange{Column: "created", From: utcTime(2026, 1, 1).Add(off[0]), To: utcTime(2026, 1, 4).Add(off[1])}
+		_, err := service.Start(context.Background(), model.BackupRequest{
+			Database: "default", Tables: []string{"events"}, Destination: t.TempDir(), DateRange: rng,
+		})
+		if err == nil {
+			t.Fatalf("case %d: non-midnight range must be rejected", i)
+		}
+		if !strings.Contains(err.Error(), "零点") {
+			t.Fatalf("case %d: rejection must explain the midnight alignment rule, got %q", i, err)
+		}
+	}
+	// Nothing may be exported for a rejected range.
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	if len(source.calls) != 0 {
+		t.Fatalf("rejected ranges must never export, got %d calls", len(source.calls))
+	}
+}
+
+// Sub-day granularity slices must carry their time-of-day into the export
+// windows, so each slice exports its own rows instead of collapsing into
+// empty same-day ranges (the date-literal truncation defect).
+func TestSubDaySlicesCarryTimeOfDay(t *testing.T) {
+	source := &recordingSource{}
+	service := NewService(nil, source, "test-origin", nil)
+	manifest, err := service.Start(context.Background(), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: t.TempDir(),
+		DateRange: &model.DateRange{Column: "created", From: utcTime(2026, 1, 1), To: utcTime(2026, 1, 2)},
+		Split:     &model.SplitConfig{Enabled: true, SliceHours: 6, Concurrency: 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := manifest.Tables[0]
+	if len(table.Slices) != 4 {
+		t.Fatalf("expected 4 six-hour slices, got %d", len(table.Slices))
+	}
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	if len(source.calls) != 4 {
+		t.Fatalf("expected 4 export calls, got %d", len(source.calls))
+	}
+	type window struct{ from, to time.Time }
+	seen := map[window]bool{}
+	for _, call := range source.calls {
+		if call.Range == nil {
+			t.Fatal("slice export must carry a date range")
+		}
+		w := window{call.Range.From, call.Range.To}
+		if seen[w] {
+			t.Fatalf("duplicate slice window: %+v", w)
+		}
+		seen[w] = true
+		if !w.to.After(w.from) {
+			t.Fatalf("empty or inverted slice window (same-day truncation regression): %+v", w)
+		}
+	}
+	for h := 0; h < 24; h += 6 {
+		want := window{utcTime(2026, 1, 1).Add(time.Duration(h) * time.Hour), utcTime(2026, 1, 1).Add(time.Duration(h+6) * time.Hour)}
+		if !seen[want] {
+			t.Fatalf("missing slice window %v; calls: %+v", want, source.calls)
+		}
+	}
+}
+
 // Explicitly disabled splitting falls back to one whole-range export.
 func TestSplitDisabledUsesWholeRangeExport(t *testing.T) {
 	source := &recordingSource{}

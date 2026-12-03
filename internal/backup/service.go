@@ -58,8 +58,10 @@ func (s *Service) emit(progress Progress) {
 }
 
 func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model.BackupManifest, error) {
-	if r := request.DateRange; r != nil && (!r.Enabled() || !r.To.After(r.From)) {
-		return model.BackupManifest{}, errors.New("invalid date range")
+	if r := request.DateRange; r != nil {
+		if err := r.Valid(); err != nil {
+			return model.BackupManifest{}, err
+		}
 	}
 	if request.Database == "" {
 		return model.BackupManifest{}, errors.New("database is required")
@@ -372,7 +374,7 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 			_ = store.SaveManifest(*manifest)
 			*done++
 			s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: *done, Total: total,
-				Message: fmt.Sprintf("分片 %d/%d 已导出 [%s, %s)", slice.Index+1, len(table.Slices), slice.From.Format("2006-01-02"), slice.To.Format("2006-01-02"))})
+				Message: fmt.Sprintf("分片 %d/%d 已导出 [%s, %s)", slice.Index+1, len(table.Slices), sliceBoundLabel(slice.From), sliceBoundLabel(slice.To))})
 		}(slice)
 	}
 	wg.Wait()
@@ -408,7 +410,7 @@ func (s *Service) exportSlice(ctx context.Context, store *storage.Store, manifes
 	}
 	if exportErr != nil {
 		_ = os.Remove(partPath)
-		return rows, bytes, "", fmt.Errorf("export %s slice [%s, %s): %w", table, slice.From.Format("2006-01-02"), slice.To.Format("2006-01-02"), exportErr)
+		return rows, bytes, "", fmt.Errorf("export %s slice [%s, %s): %w", table, sliceBoundLabel(slice.From), sliceBoundLabel(slice.To), exportErr)
 	}
 	if err := os.Rename(partPath, store.SlicePath(manifest.ID, table, slice.Index)); err != nil {
 		return 0, 0, "", fmt.Errorf("commit %s slice %d: %w", table, slice.Index, err)
@@ -467,6 +469,18 @@ func (s *Service) assembleTable(store *storage.Store, manifest *model.BackupMani
 	table.CompletedAt = time.Now().UTC()
 	manifest.UpdatedAt = time.Now().UTC()
 	return store.SaveManifest(*manifest)
+}
+
+// sliceBoundLabel renders a window bound for progress and error messages.
+// Midnight-aligned instants (whole-day boundaries) show as a plain date;
+// intra-day slice boundaries keep their time-of-day so sub-day granularity
+// progress is distinguishable.
+func sliceBoundLabel(t time.Time) string {
+	u := t.UTC()
+	if u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0 {
+		return u.Format("2006-01-02")
+	}
+	return u.Format("2006-01-02 15:04:05")
 }
 
 func toClickHouseRange(value *model.DateRange) *clickhouse.DateRange {
