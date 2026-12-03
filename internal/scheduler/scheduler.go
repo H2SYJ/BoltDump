@@ -8,7 +8,7 @@ import (
 	"github.com/H2SYJ/BoltDump/internal/model"
 )
 
-type Runner func(context.Context, model.BackupRequest) error
+type Runner func(context.Context, model.Schedule) error
 
 type Service struct {
 	mu        sync.Mutex
@@ -82,7 +82,7 @@ func (s *Service) tick(ctx context.Context) {
 		if s.runner == nil {
 			continue
 		}
-		if err := s.runner(ctx, schedule.Backup); err != nil {
+		if err := s.runner(ctx, schedule); err != nil {
 			s.mu.Lock()
 			value := s.schedules[schedule.ID]
 			value.LastError = err.Error()

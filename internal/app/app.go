@@ -32,6 +32,12 @@ type Config struct {
 	Destination string            `json:"destination"`
 	Schedules   []model.Schedule  `json:"schedules"`
 }
+type runningTask struct {
+	kind, source string
+	cancel       context.CancelCauseFunc
+	canceled     bool
+}
+
 type App struct {
 	journal   journal
 	cfg       Config
@@ -43,6 +49,61 @@ type App struct {
 	server    *http.Server
 	ctx       context.Context
 	cancel    context.CancelFunc
+	taskMu    sync.Mutex
+	task      *runningTask
+}
+
+// beginTask registers the current operation's cancelable context. The task
+// context derives from the application context, so shutting the app down
+// still interrupts a running task exactly as before.
+func (a *App) beginTask(kind, source string) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(a.ctx)
+	a.taskMu.Lock()
+	task := &runningTask{kind: kind, source: source, cancel: cancel}
+	a.task = task
+	a.taskMu.Unlock()
+	return ctx, func() {
+		a.taskMu.Lock()
+		if a.task == task {
+			a.task = nil
+		}
+		a.taskMu.Unlock()
+		cancel(nil)
+	}
+}
+
+// cancelTask stops the running backup or restore task, if any. It is
+// idempotent: an absent or already-finished task reports success without
+// touching anything. The bool reports whether this call is the first
+// cancellation of the task, so only that one is journaled.
+func (a *App) cancelTask() (runningTask, bool) {
+	a.taskMu.Lock()
+	t := a.task
+	first := false
+	if t != nil && !t.canceled {
+		t.canceled = true
+		first = true
+	}
+	var info runningTask
+	if t != nil {
+		info = *t
+	}
+	a.taskMu.Unlock()
+	if !first {
+		return info, false
+	}
+	t.cancel(model.ErrManuallyStopped)
+	return info, true
+}
+
+func (a *App) currentTask() *runningTask {
+	a.taskMu.Lock()
+	defer a.taskMu.Unlock()
+	if a.task == nil {
+		return nil
+	}
+	info := *a.task
+	return &info
 }
 
 func New() (*App, error) {
@@ -66,15 +127,21 @@ func New() (*App, error) {
 	if e = a.journal.open(filepath.Join(filepath.Dir(a.path), "events.json")); e != nil {
 		return nil, e
 	}
-	a.sched = scheduler.New(func(ctx context.Context, r model.BackupRequest) (err error) {
+	a.sched = scheduler.New(func(ctx context.Context, schedule model.Schedule) (err error) {
 		defer func() { a.journal.record("定时备份", err) }()
 		if !a.operation.TryLock() {
 			return errors.New("另一任务正在运行")
 		}
 		defer a.operation.Unlock()
+		name := schedule.Name
+		if name == "" {
+			name = schedule.ID
+		}
+		ctx, end := a.beginTask("backup", "定时规则 · "+name)
+		defer end()
 		a.msg("定时备份正在启动")
 		defer a.msg("")
-		_, e := a.backup(ctx, r)
+		_, e := a.backup(ctx, schedule.Backup)
 		return e
 	})
 	for _, v := range a.cfg.Schedules {
@@ -165,8 +232,14 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 			return a.journal.list(), nil
 		case "/api/status":
 			a.mu.RLock()
-			defer a.mu.RUnlock()
-			return map[string]any{"progress": a.progress, "busy": a.progress != "", "schedules": a.sched.List()}, nil
+			progress := a.progress
+			schedules := a.sched.List()
+			a.mu.RUnlock()
+			out := map[string]any{"progress": progress, "busy": progress != "", "schedules": schedules}
+			if task := a.currentTask(); task != nil {
+				out["task"] = map[string]any{"kind": task.kind, "source": task.source}
+			}
+			return out, nil
 		case "/api/history":
 			if cfg.Destination == "" {
 				return nil, nil
@@ -198,6 +271,22 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 			return true, nil
 		}
 		return nil, errors.New("未知提示")
+	}
+	if r.URL.Path == "/api/tasks/cancel" {
+		// The cancel endpoint must answer while the operation lock is held by
+		// the task it stops, so it never takes the lock itself.
+		task, first := a.cancelTask()
+		if task.kind == "" {
+			return map[string]any{"stopped": false}, nil
+		}
+		if first {
+			category := "备份"
+			if task.kind == "restore" {
+				category = "恢复"
+			}
+			a.journal.record(category+" · 用户手动停止", nil)
+		}
+		return map[string]any{"stopped": true, "kind": task.kind}, nil
 	}
 	if !a.operation.TryLock() {
 		return nil, errors.New("另一任务正在运行")
@@ -334,7 +423,9 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		req.ProfileID = cfg.Active
 		req.Destination = cfg.Destination
-		return a.backup(a.ctx, req)
+		ctx, end := a.beginTask("backup", "手动备份")
+		defer end()
+		return a.backup(ctx, req)
 	case "/api/restores":
 		a.msg("正在执行恢复预检")
 		defer a.msg("")
@@ -346,7 +437,9 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		if e != nil {
 			return nil, e
 		}
-		return service.Start(a.ctx, req)
+		ctx, end := a.beginTask("restore", "手动恢复")
+		defer end()
+		return service.Start(ctx, req)
 	case "/api/resume":
 		a.msg("正在核验断点")
 		defer a.msg("")
@@ -358,10 +451,16 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		if e != nil {
 			return nil, e
 		}
+		kind := "restore"
 		if req.Kind == "backup" {
-			return b.Resume(a.ctx, cfg.Destination, req.ID)
+			kind = "backup"
 		}
-		return t.Resume(a.ctx, req.Path, req.ID)
+		ctx, end := a.beginTask(kind, "手动续接")
+		defer end()
+		if req.Kind == "backup" {
+			return b.Resume(ctx, cfg.Destination, req.ID)
+		}
+		return t.Resume(ctx, req.Path, req.ID)
 	}
 	return nil, errors.New("unknown action")
 }

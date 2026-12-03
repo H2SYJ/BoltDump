@@ -2,9 +2,12 @@ package restore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -44,8 +47,10 @@ func testBackup(t *testing.T) (string, string) {
 	store, _ := storage.NewStore(root)
 	id := "backup-conflict"
 	_ = store.CreateBackup(id)
-	_ = os.WriteFile(store.TablePath(id, "events"), []byte("{\"id\":1}\n"), 0o600)
-	manifest := model.BackupManifest{Version: 1, ID: id, CreatedAt: time.Now(), Database: "default", Destination: root, Status: model.BackupCompleted, Tables: []model.TableManifest{{Name: "events", CreateSQL: "CREATE TABLE default.events (id UInt64)", DataFile: "tables/events.jsonl", Status: model.TableCompleted}}}
+	data := []byte("{\"id\":1}\n")
+	_ = os.WriteFile(store.TablePath(id, "events"), data, 0o600)
+	digest := sha256.Sum256(data)
+	manifest := model.BackupManifest{Version: 1, ID: id, CreatedAt: time.Now(), Database: "default", Destination: root, Status: model.BackupCompleted, Tables: []model.TableManifest{{Name: "events", CreateSQL: "CREATE TABLE default.events (id UInt64)", DataFile: "tables/events.jsonl", Digest: hex.EncodeToString(digest[:]), Status: model.TableCompleted}}}
 	if err := store.SaveManifest(manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -101,4 +106,94 @@ func TestConflictStopsByDefaultAndExplicitSkipCompletes(t *testing.T) {
 	if source.executed != before {
 		t.Fatal("skip must not write the conflicting table")
 	}
+}
+
+// A user-initiated stop during an insert must pause the task with the
+// manual-stop wording, and resuming must verify committed tables by UUID
+// without rewriting them.
+func TestManualStopPausesRestoreAndResumeCompletes(t *testing.T) {
+	root, backupPath := testBackup(t)
+	source := &pauseSource{existing: map[string]bool{}, uuids: map[string]string{"stage": "uuid-1", "events": "uuid-1"}}
+	service := NewService(source, nil)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	source.beforeInsert = func() { cancel(model.ErrManuallyStopped) }
+	task, err := service.Start(ctx, model.RestoreRequest{BackupPath: backupPath, TargetDB: "target"})
+	if err == nil {
+		t.Fatal("expected stop error")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("wrapped error must stay cancelable: %v", err)
+	}
+	if task.Status != model.RestorePaused {
+		t.Fatalf("expected paused, got %+v", task)
+	}
+	if !strings.Contains(task.Error, "手动停止") || strings.Contains(task.Error, "任务中断") {
+		t.Fatalf("manual-stop wording missing: %q", task.Error)
+	}
+	// Reload from disk: the paused checkpoint is persisted for resume.
+	store, err := storage.NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := store.LoadRestoreTask(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Status != model.RestorePaused {
+		t.Fatalf("persisted task not paused: %+v", persisted)
+	}
+	// Resume: no cancel in play — the table is re-staged (the temporary table
+	// is rebuilt under a new random name) and completes.
+	source.beforeInsert = nil
+	resumed, err := service.Resume(context.Background(), backupPath, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Status != model.RestoreCompleted {
+		t.Fatalf("resume must complete: %+v", resumed)
+	}
+	if resumed.Error != "" {
+		t.Fatalf("no error expected, got %q", resumed.Error)
+	}
+}
+
+// The same interruption without the manual cause keeps the process-interrupt
+// wording.
+func TestProcessInterruptRestoreWordingDiffers(t *testing.T) {
+	_, backupPath := testBackup(t)
+	source := &pauseSource{existing: map[string]bool{}, uuids: map[string]string{}}
+	service := NewService(source, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	source.beforeInsert = cancel
+	task, err := service.Start(ctx, model.RestoreRequest{BackupPath: backupPath, TargetDB: "target"})
+	if err == nil {
+		t.Fatal("expected interruption")
+	}
+	if strings.Contains(task.Error, "手动停止") || !strings.Contains(task.Error, "任务中断") {
+		t.Fatalf("process-interrupt wording wrong: %q", task.Error)
+	}
+}
+
+type pauseSource struct {
+	conflictSource
+	existing     map[string]bool
+	uuids        map[string]string
+	beforeInsert func()
+}
+
+func (f *pauseSource) ExistingTables(context.Context, string) (map[string]bool, error) {
+	return f.existing, nil
+}
+func (f *pauseSource) TableUUID(_ context.Context, _, table string) (string, error) {
+	return f.uuids[table], nil
+}
+func (f *pauseSource) InsertJSONEachRow(ctx context.Context, _, _ string, src io.Reader) error {
+	if f.beforeInsert != nil {
+		f.beforeInsert()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := io.Copy(io.Discard, src)
+	return err
 }
