@@ -140,19 +140,20 @@ func utcMidnight(t time.Time) bool {
 }
 
 // NormalizeLegacy rewrites a persisted date range carrying a time-of-day
-// into the UTC-midnight-aligned range that reproduces what the pre-upgrade
-// exporter covered: the old binary formatted each bound as a bare
-// 'YYYY-MM-DD' literal of the day the stored time fell on, which behaves
-// exactly like the UTC midnight of that day. Ranges already valid for the
-// current contract are returned unchanged.
+// into the smallest UTC-midnight-aligned range that still covers every
+// instant of the original interval: from floors down, to ceils up. The
+// pre-upgrade exporter formatted each bound as a full 'YYYY-MM-DD
+// HH:MM:SS' UTC literal (precise instant semantics — verified against
+// the pre-split baseline commit), so compatibility means never exporting
+// fewer rows than the original range did: a backup tool errs on the side
+// of including, never silently dropping, covered data. Ranges already
+// valid for the current contract are returned unchanged.
 //
-// The one unavoidable edge is a range collapsing to a single instant or
-// reversing after flooring (both bounds landing on the same day): the old
-// literal comparison exported nothing for it, and the empty half-open
-// range has no valid representation. Rather than failing the schedule
-// outright — losing the upgrade — the empty day widens to that full day;
-// this deviates only for a range that never exported anything and is
-// documented in the delivery notes.
+// The same-day degenerate edge (both bounds within one calendar day)
+// widens to that full day for free: ceil(to) is strictly after
+// floor(from) whenever from < to, so no special casing is needed, and
+// the widening direction matches the "export more, never less" principle
+// the review accepted.
 func (r *DateRange) NormalizeLegacy() {
 	if r == nil || !r.Enabled() {
 		return
@@ -161,14 +162,16 @@ func (r *DateRange) NormalizeLegacy() {
 		return
 	}
 	floorDay := func(t time.Time) time.Time {
-		return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+		u := t.UTC()
+		return time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
 	}
-	from := floorDay(r.From)
-	to := floorDay(r.To)
-	if !to.After(from) {
-		to = from.AddDate(0, 0, 1)
+	ceilDay := func(t time.Time) time.Time {
+		if utcMidnight(t) {
+			return t.UTC()
+		}
+		return floorDay(t).AddDate(0, 0, 1)
 	}
-	r.From, r.To = from, to
+	r.From, r.To = floorDay(r.From), ceilDay(r.To)
 }
 
 type BackupRequest struct {

@@ -9,6 +9,10 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	// Windows 部署形态为独立二进制，目标机器通常没有 Go 安装与 zoneinfo；
+	// 嵌入 tzdata 保证 time.LoadLocation 在任何干净环境可用（非 UTC 服务器
+	// 或声明时区列的日期范围导出依赖它）。
+	_ "time/tzdata"
 )
 
 func main() {

@@ -61,8 +61,10 @@ func TestScheduleSaveRejectsNonMidnightRange(t *testing.T) {
 }
 
 // A persisted legacy schedule carrying time-of-day bounds (written by a
-// pre-upgrade build) must normalize to the UTC-midnight interval its old
-// date literals covered, pass validation, and execute instead of failing.
+// pre-upgrade build) must normalize to the minimal UTC-midnight superset
+// of its original interval — the pre-upgrade exporter used precise-instant
+// literals, so compatibility means never exporting fewer rows than before.
+// Pass validation and execute instead of failing.
 func TestLegacyScheduleRangeNormalizesWithoutFailure(t *testing.T) {
 	legacy := &model.DateRange{
 		Column: "created",
@@ -77,8 +79,12 @@ func TestLegacyScheduleRangeNormalizesWithoutFailure(t *testing.T) {
 		t.Fatalf("normalized legacy range must validate: %v", err)
 	}
 	wantFrom := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	wantTo := time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC)
+	wantTo := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC) // to = 01-04T18:30 ceils to 01-05
 	if !legacy.From.Equal(wantFrom) || !legacy.To.Equal(wantTo) {
-		t.Fatalf("legacy range must cover its original days [%v, %v), got [%v, %v)", wantFrom, wantTo, legacy.From, legacy.To)
+		t.Fatalf("legacy range must cover its original interval as a minimal superset [%v, %v), got [%v, %v)", wantFrom, wantTo, legacy.From, legacy.To)
+	}
+	// Coverage proof: the original end instant 01-04T18:30 must be inside.
+	if legacy.To.Before(time.Date(2026, 1, 4, 18, 30, 0, 0, time.UTC)) {
+		t.Fatal("normalized range must not drop any covered instant")
 	}
 }

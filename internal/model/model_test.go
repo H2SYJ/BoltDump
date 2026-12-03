@@ -132,33 +132,56 @@ func TestNormalizeLegacy(t *testing.T) {
 	if !valid.From.Equal(utc(2026, 1, 1)) || !valid.To.Equal(utc(2026, 1, 4)) {
 		t.Fatalf("valid range must be untouched: %+v", valid)
 	}
-	// A persisted time-of-day range floors to the UTC midnights of the days
-	// its bounds fell on — the coverage the pre-upgrade date literal had.
+	// The pre-upgrade exporter used precise-instant UTC literals, so the
+	// normalized range must be the minimal midnight-aligned superset:
+	// from floors down, to ceils up. Every instant of the original range
+	// stays covered — a backup tool never silently exports fewer rows.
 	legacy := &DateRange{Column: "created", From: utc(2026, 1, 1).Add(6 * time.Hour), To: utc(2026, 1, 4).Add(18 * time.Hour)}
 	legacy.NormalizeLegacy()
 	if err := legacy.Valid(); err != nil {
 		t.Fatalf("normalized range must pass validation: %v", err)
 	}
-	if !legacy.From.Equal(utc(2026, 1, 1)) || !legacy.To.Equal(utc(2026, 1, 4)) {
-		t.Fatalf("expected [01-01, 01-04), got [%v, %v)", legacy.From, legacy.To)
+	if !legacy.From.Equal(utc(2026, 1, 1)) || !legacy.To.Equal(utc(2026, 1, 5)) {
+		t.Fatalf("expected minimal superset [01-01, 01-05), got [%v, %v)", legacy.From, legacy.To)
 	}
-	// A local-midnight range in a non-UTC zone (the pre-upgrade UI wrote
-	// these) normalizes onto the UTC midnight of the same calendar dates.
+	// Superset proof: every original instant lies within the result.
+	if legacy.From.After(utc(2026, 1, 1).Add(6*time.Hour)) || legacy.To.Before(utc(2026, 1, 4).Add(18*time.Hour)) {
+		t.Fatal("normalized range must cover the original interval exactly")
+	}
+	// A `to` already on midnight stays exactly there (ceil of a midnight
+	// is itself — no gratuitous extra day).
+	exact := &DateRange{Column: "created", From: utc(2026, 1, 1).Add(3 * time.Hour), To: utc(2026, 1, 4)}
+	exact.NormalizeLegacy()
+	if !exact.To.Equal(utc(2026, 1, 4)) {
+		t.Fatalf("midnight to must not extend: %v", exact.To)
+	}
+	if !exact.From.Equal(utc(2026, 1, 1)) {
+		t.Fatalf("from must floor: %v", exact.From)
+	}
+	// A local-midnight range in a non-UTC zone is not a UTC midnight: its
+	// bounds fall at 16:00 UTC of the previous days, so flooring/ceiling
+	// in UTC covers those instants and their neighbours.
 	local := time.FixedZone("UTC+8", 8*3600)
 	zoned := &DateRange{
 		Column: "created",
-		From:   time.Date(2026, 1, 1, 0, 0, 0, 0, local),
-		To:     time.Date(2026, 1, 3, 0, 0, 0, 0, local),
+		From:   time.Date(2026, 1, 1, 0, 0, 0, 0, local),  // 2025-12-31T16:00Z
+		To:     time.Date(2026, 1, 3, 0, 0, 0, 0, local),  // 2026-01-02T16:00Z
 	}
 	zoned.NormalizeLegacy()
 	if err := zoned.Valid(); err != nil {
 		t.Fatalf("normalized local-midnight range must pass validation: %v", err)
 	}
-	if !zoned.From.Equal(utc(2026, 1, 1)) || !zoned.To.Equal(utc(2026, 1, 3)) {
-		t.Fatalf("expected [01-01, 01-03) UTC, got [%v, %v)", zoned.From, zoned.To)
+	wantFrom := time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC)
+	wantTo := time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)
+	if !zoned.From.Equal(wantFrom) || !zoned.To.Equal(wantTo) {
+		t.Fatalf("expected [%v, %v), got [%v, %v)", wantFrom, wantTo, zoned.From, zoned.To)
 	}
-	// A sub-day legacy range collapses onto one day; widening to that full
-	// day keeps the range valid instead of failing the schedule outright.
+	// Coverage: the original UTC instants are inside the result.
+	if zoned.From.After(time.Date(2025, 12, 31, 16, 0, 0, 0, time.UTC)) || zoned.To.Before(time.Date(2026, 1, 2, 16, 0, 0, 0, time.UTC)) {
+		t.Fatal("local-midnight normalization must cover the original instants")
+	}
+	// A sub-day legacy range collapses onto one day and widens to that
+	// full day (ceil strictly after floor whenever from < to).
 	tiny := &DateRange{Column: "created", From: utc(2026, 1, 1).Add(6 * time.Hour), To: utc(2026, 1, 1).Add(18 * time.Hour)}
 	tiny.NormalizeLegacy()
 	if err := tiny.Valid(); err != nil {
