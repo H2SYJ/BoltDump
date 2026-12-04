@@ -11,7 +11,7 @@ function error(msg,kind='error'){const card=$('error');card.hidden=!msg;card.dat
 $('dismiss').onclick=()=>error('');
 async function logs(){const rows=await api('logs');$('logRows').replaceChildren(table(['时间','操作','结果'],(rows||[]).reverse().map(r=>[new Date(r.Time).toLocaleString(),r.Category,r.Message])));}
 window.addEventListener('unhandledrejection',e=>{error(e.reason?.message||String(e.reason),e.reason?.kind);});
-function show(view){state.view=view;error('');if(view==='logs')void logs();views.forEach(id=>$(id).hidden=id!==view);document.querySelectorAll('[data-nav]').forEach(n=>n.classList.toggle('active',n.dataset.nav===view));}
+function show(view){error('');if(view==='logs')void logs();views.forEach(id=>$(id).hidden=id!==view);document.querySelectorAll('[data-nav]').forEach(n=>n.classList.toggle('active',n.dataset.nav===view));if((view==='history'||view==='restore')&&state.view!==view)void refresh(true);state.view=view;}
 document.querySelectorAll('[data-nav],[data-go]').forEach(n=>n.onclick=()=>show(n.dataset.nav||n.dataset.go));
 function steps(which,n){const prefix=which==='backup'?'b':'r';state[which+'Step']=n;Array.from($(which+'Steps').children).forEach((el,i)=>{el.classList.toggle('current',i+1===n);el.classList.toggle('done',i+1<n);$(prefix+(i+1)).hidden=i+1!==n;});if(which==='backup'){$('back').hidden=n===1;$('next').hidden=n===5;$('next').textContent=n===1?'测试连接并选择库表':'下一步';}error('');}
 function connection(){return {...security("ch"),profileId:$("preset").value,url:$('chUrl').value.trim(),database:$('db').value.trim(),username:$('user').value.trim(),password:$('password').value};}
@@ -70,7 +70,30 @@ function showRecords(){history();$('navBadgeHistory').textContent=state.backups.
 function editRule(){const req=request();modal('新增每日定时规则',`使用 ${req.database} 的 ${req.tables.length} 张表，写入 ${req.destination}。`,async()=>{await save();const [hour,minute]=$('clock').value.split(':').map(Number);await api('schedules',[...state.schedules,{id:crypto.randomUUID(),name:$('ruleName').value.trim(),hour,minute,enabled:true,backup:req}]);await refresh(true);show('schedules');},true);}
 $('planBackup').onclick=editRule;$('addRule').onclick=()=>{steps('backup',1);show('backup');};
 function renderRules(){const schedules=state.schedules;const next=schedules.filter(s=>s.enabled).map(s=>new Date(s.nextRun)).sort((a,b)=>a-b)[0];$('navSchedDot').hidden=!next;$('nextRun').textContent='下次定时：'+(next?next.toLocaleString():'未设置');$('kpi2').textContent=schedules.length;$('rules').replaceChildren(table(['规则名称与范围','目标位置','下次执行','上次结果','操作'],schedules.map(s=>[s.name+' · '+s.backup.database,s.backup.destination,s.enabled?new Date(s.nextRun).toLocaleString():'已暂停',s.lastError||(!s.lastRun?.startsWith('0001')&&s.lastRun?new Date(s.lastRun).toLocaleString():'尚未执行'),action('删除',()=>modal('删除定时规则？',s.name,async()=>{await api('schedules',state.schedules.filter(x=>x.id!==s.id));await refresh(true);}))])));}
-let snapshot='',poll=Promise.resolve();function refresh(force=false){poll=poll.catch(()=>{}).then(async()=>{const s=await api('status');state.busy=s.busy;state.schedules=s.schedules||[];state.task=s.task||null;$('activeTask').textContent=s.progress||state.pending||'暂无运行中的任务';const stop=$('stopTask');if(state.task){stop.hidden=false;stop.textContent='停止'+(state.task.kind==='backup'?'备份':'恢复');}else{stop.hidden=true;}$('kpi3').textContent=s.busy?'执行中':'待命';$('statusText').textContent=s.busy?'当前任务：'+s.progress:'ClickHouse 单机 · 托盘调度待命';const match=/^(\d+)\/(\d+)/.exec(s.progress);$('progress').hidden=!match;if(match){$('progress').max=Number(match[2])||1;$('progress').value=Number(match[1]);}renderRules();const h=await api('history');const key=JSON.stringify([h,s.busy]);if(force||key!==snapshot){snapshot=key;state.backups=h?.backups||[];state.restores=h?.restores||[];showRecords();}});return poll;}
+// Steady-state polling only touches the in-memory /api/status endpoint. The
+// filesystem-scanning /api/history is fetched on first load, when the
+// server-side state-file version or the destination changes, and when a
+// completed action or navigation asks for it — never on every tick, so the
+// dashboard does not compete with backups for files on a network share.
+let snapshot='',histKey='',poll=Promise.resolve();
+function refresh(force=false){poll=poll.catch(()=>{}).then(async()=>{
+  const s=await api('status');
+  state.busy=s.busy;state.schedules=s.schedules||[];state.task=s.task||null;
+  $('activeTask').textContent=s.progress||state.pending||'暂无运行中的任务';
+  const stop=$('stopTask');if(state.task){stop.hidden=false;stop.textContent='停止'+(state.task.kind==='backup'?'备份':'恢复');}else{stop.hidden=true;}
+  $('kpi3').textContent=s.busy?'执行中':'待命';
+  $('statusText').textContent=s.busy?'当前任务：'+s.progress:'ClickHouse 单机 · 托盘调度待命';
+  const match=/^(\d+)\/(\d+)/.exec(s.progress);$('progress').hidden=!match;if(match){$('progress').max=Number(match[2])||1;$('progress').value=Number(match[1]);}
+  renderRules();
+  state.destination=s.destination||state.destination;
+  const key=String(s.historyVersion||0)+'|'+(s.destination||'');
+  if(!force&&key===histKey)return;
+  const h=await api('history');
+  if(h?.destination!==undefined&&(s.destination||'')!==(h.destination||''))return; // 慢响应属于旧目录，丢弃后下轮按新 key 重新拉取
+  const dataKey=JSON.stringify([h?.backups||[],h?.restores||[]]);
+  histKey=key;
+  if(force||dataKey!==snapshot){snapshot=dataKey;state.backups=h?.backups||[];state.restores=h?.restores||[];showRecords();}
+});return poll;}
 async function init(){const c=await api('config');applyConfig(c);$('dest').value=state.destination=c.destination||'';steps('backup',1);steps('restore',1);theme(false);show('overview');try{await refresh(true);}finally{async function tick(){try{await refresh();}catch(e){error(e.message);}finally{setTimeout(tick,2500);}}setTimeout(tick,2500);}}
 let editing;
 function security(id){const tls=!$(id+'Security').hidden && $(id+'TLS').checked;return {tls,verify:tls && $(id+'Verify').checked};}

@@ -10,8 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/H2SYJ/BoltDump/internal/model"
 )
@@ -35,6 +39,116 @@ func NewStore(root string) (*Store, error) {
 	}
 	return &Store{Root: filepath.Clean(root)}, nil
 }
+
+// pathLocks serializes read and write access to individual state files
+// (manifest.json, task.json) across all Store instances in this process. A
+// backup writer and the history scanner used to open the same file without
+// coordination, and on Windows an open reader makes the writer's rename
+// fail with Access is denied. The lock covers only the open/read/close and
+// the rename itself — never the backup or the full history scan — so a slow
+// share cannot stall unrelated work. It is strictly in-process: it is not
+// and must not be used as a cross-process or cross-machine lock.
+var pathLocks = struct {
+	sync.Mutex
+	entries map[string]*pathLockEntry
+}{entries: map[string]*pathLockEntry{}}
+
+type pathLockEntry struct {
+	mu   sync.RWMutex
+	refs int32
+}
+
+// canonicalPathKey normalizes a path so that different spellings of the same
+// file share one lock. Windows treats file names as case-insensitive, so the
+// key is folded there; other platforms compare paths byte-wise. The registry
+// holds one entry per distinct state file and entries are removed as soon as
+// their last user releases them, so it cannot grow without bound.
+func canonicalPathKey(path string) string {
+	key := filepath.Clean(path)
+	if runtime.GOOS == "windows" {
+		key = strings.ToUpper(key)
+	}
+	return key
+}
+
+func acquirePathLock(path string, write bool) func() {
+	key := canonicalPathKey(path)
+	pathLocks.Lock()
+	entry, ok := pathLocks.entries[key]
+	if !ok {
+		entry = &pathLockEntry{}
+		pathLocks.entries[key] = entry
+	}
+	atomic.AddInt32(&entry.refs, 1)
+	pathLocks.Unlock()
+	if write {
+		entry.mu.Lock()
+	} else {
+		entry.mu.RLock()
+	}
+	return func() {
+		if write {
+			entry.mu.Unlock()
+		} else {
+			entry.mu.RUnlock()
+		}
+		pathLocks.Lock()
+		if atomic.AddInt32(&entry.refs, -1) == 0 {
+			// Zero refs means no holder and no waiter: acquire increments refs
+			// while holding pathLocks before touching the entry lock.
+			delete(pathLocks.entries, key)
+		}
+		pathLocks.Unlock()
+	}
+}
+
+// renameWithRetry replaces target with the already-written temp file. On
+// Windows a transient reader or writer holding the target file makes the
+// rename fail with ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32);
+// these are retried with a short backoff, bounded by a fixed wait budget so
+// a persistently held file fails fast. Other errors — a conflicting
+// directory, missing permissions, share-level failures — are returned
+// immediately.
+func renameWithRetry(tmp, target string) error {
+	release := acquirePathLock(target, true)
+	defer release()
+	const budget = 800 * time.Millisecond
+	deadline := time.Now().Add(budget)
+	delay := 50 * time.Millisecond
+	for {
+		err := os.Rename(tmp, target)
+		if err == nil || !isTransientRenameError(err) {
+			return err
+		}
+		// Windows reports ERROR_ACCESS_DENIED both for a transient open handle
+		// and for a target that is an existing directory. The directory never
+		// turns into a file within the budget, so it is never retried.
+		if info, statErr := os.Stat(target); statErr == nil && info.IsDir() {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return err
+		}
+		time.Sleep(delay)
+		if delay < 200*time.Millisecond {
+			delay *= 2
+			if delay > 200*time.Millisecond {
+				delay = 200 * time.Millisecond
+			}
+		}
+	}
+}
+
+// historyVersion increments on every successful manifest or restore-task
+// write anywhere in this process. The dashboard polls the cheap in-memory
+// /api/status endpoint and fetches the filesystem-scanning /api/history only
+// when this version — or the configured destination — actually changed.
+var historyVersion atomic.Uint64
+
+// HistoryVersion is the process-wide state-file generation counter.
+func HistoryVersion() uint64 { return historyVersion.Load() }
+
+func bumpHistoryVersion() { historyVersion.Add(1) }
 
 func SafePart(value string) string {
 	value = safeName.ReplaceAllString(value, "_")
@@ -109,16 +223,25 @@ func AtomicWriteJSON(path string, value any) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, path)
+	// The write lock covers only the replacement itself, not the write and
+	// sync of the temp file. The temp file has a unique random name, so the
+	// unprotected phase cannot collide with readers of the target.
+	return renameWithRetry(tmpName, path)
 }
 
 func (s *Store) SaveManifest(manifest model.BackupManifest) error {
-	return AtomicWriteJSON(s.ManifestPath(manifest.ID), manifest)
+	if err := AtomicWriteJSON(s.ManifestPath(manifest.ID), manifest); err != nil {
+		return err
+	}
+	bumpHistoryVersion()
+	return nil
 }
 
 func (s *Store) LoadManifest(id string) (model.BackupManifest, error) {
 	var manifest model.BackupManifest
+	release := acquirePathLock(s.ManifestPath(id), false)
 	data, err := os.ReadFile(s.ManifestPath(id))
+	release()
 	if err != nil {
 		return manifest, err
 	}
@@ -176,12 +299,18 @@ func (s *Store) OpenTable(manifest model.BackupManifest, table model.TableManife
 }
 
 func (s *Store) SaveRestoreTask(task model.RestoreTask) error {
-	return AtomicWriteJSON(s.RestoreTaskPath(task.ID), task)
+	if err := AtomicWriteJSON(s.RestoreTaskPath(task.ID), task); err != nil {
+		return err
+	}
+	bumpHistoryVersion()
+	return nil
 }
 
 func (s *Store) LoadRestoreTask(id string) (model.RestoreTask, error) {
 	var task model.RestoreTask
+	release := acquirePathLock(s.RestoreTaskPath(id), false)
 	data, err := os.ReadFile(s.RestoreTaskPath(id))
+	release()
 	if err != nil {
 		return task, err
 	}

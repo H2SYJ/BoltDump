@@ -253,7 +253,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 			progress := a.progress
 			schedules := a.sched.List()
 			a.mu.RUnlock()
-			out := map[string]any{"progress": progress, "busy": progress != "", "schedules": schedules}
+			out := map[string]any{"progress": progress, "busy": progress != "", "schedules": schedules, "destination": cfg.Destination, "historyVersion": storage.HistoryVersion()}
 			if task := a.currentTask(); task != nil {
 				out["task"] = map[string]any{"kind": task.kind, "source": task.source}
 			}
@@ -271,7 +271,10 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 				return nil, e
 			}
 			t, e := s.ListRestoreTasks()
-			return map[string]any{"backups": b, "restores": t}, e
+			// The scanned destination rides along so the dashboard can discard a
+			// response that belongs to an older destination than the current
+			// config — a slow share must never surface the previous directory.
+			return map[string]any{"backups": b, "restores": t, "destination": cfg.Destination}, e
 		}
 		return nil, errors.New("unknown page")
 	}
