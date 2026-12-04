@@ -59,14 +59,23 @@ type pathLockEntry struct {
 }
 
 // canonicalPathKey normalizes a path so that different spellings of the same
-// file share one lock. Windows treats file names as case-insensitive, so the
-// key is folded there; other platforms compare paths byte-wise. The registry
-// holds one entry per distinct state file and entries are removed as soon as
-// their last user releases them, so it cannot grow without bound.
+// file share one lock. On Windows the spellings \\?\C:\x and C:\x, and
+// \\?\UNC\server\share\x and \\server\share\x, address the same file, so the
+// extended-length prefix is folded away after forward slashes and letter
+// case are normalized and the path is cleaned. Other platforms compare paths
+// byte-wise. Mapped drives and similar aliases are deliberately out of scope.
+// The registry holds one entry per distinct state file and entries are
+// removed as soon as their last user releases them, so it cannot grow
+// without bound.
 func canonicalPathKey(path string) string {
 	key := filepath.Clean(path)
 	if runtime.GOOS == "windows" {
-		key = strings.ToUpper(key)
+		key = strings.ToUpper(strings.ReplaceAll(key, "/", "\\"))
+		if rest, ok := strings.CutPrefix(key, `\\?\UNC\`); ok {
+			key = `\\` + rest
+		} else {
+			key = strings.TrimPrefix(key, `\\?\`)
+		}
 	}
 	return key
 }
@@ -112,24 +121,33 @@ func acquirePathLock(path string, write bool) func() {
 func renameWithRetry(tmp, target string) error {
 	release := acquirePathLock(target, true)
 	defer release()
+	// The budget caps cumulative sleep, not wall clock: slow SMB I/O between
+	// attempts does not consume it, and fast I/O cannot inflate the total
+	// sleep past ~800 ms because the final sleep is truncated to what is left.
 	const budget = 800 * time.Millisecond
-	deadline := time.Now().Add(budget)
+	remaining := budget
 	delay := 50 * time.Millisecond
 	for {
 		err := os.Rename(tmp, target)
 		if err == nil || !isTransientRenameError(err) {
 			return err
 		}
-		// Windows reports ERROR_ACCESS_DENIED both for a transient open handle
-		// and for a target that is an existing directory. The directory never
-		// turns into a file within the budget, so it is never retried.
-		if info, statErr := os.Stat(target); statErr == nil && info.IsDir() {
+		// Windows reports ERROR_ACCESS_DENIED for transient open handles but
+		// also for definitive target states: an existing directory never turns
+		// into a file, and a read-only file attribute survives until somebody
+		// clears it — far beyond any backoff budget. Neither is retried.
+		if info, statErr := os.Stat(target); statErr == nil && (info.IsDir() || isReadOnly(info)) {
 			return err
 		}
-		if !time.Now().Before(deadline) {
+		if remaining <= 0 {
 			return err
 		}
-		time.Sleep(delay)
+		sleep := delay
+		if sleep > remaining {
+			sleep = remaining
+		}
+		time.Sleep(sleep)
+		remaining -= sleep
 		if delay < 200*time.Millisecond {
 			delay *= 2
 			if delay > 200*time.Millisecond {

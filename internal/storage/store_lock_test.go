@@ -17,7 +17,7 @@ func sampleManifest(id, root string, round int) model.BackupManifest {
 	return model.BackupManifest{
 		Version: 1, ID: id, CreatedAt: time.Now(), Database: "default",
 		Destination: root, Status: model.BackupCompleted,
-		Error: fmt.Sprintf("round-%d", round),
+		Error:  fmt.Sprintf("round-%d", round),
 		Tables: []model.TableManifest{{Name: "events", Status: model.TableCompleted, CreateSQL: "CREATE TABLE events", DataFile: "tables/events.jsonl", Rows: int64(round)}},
 	}
 }

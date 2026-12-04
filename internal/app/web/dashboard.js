@@ -17,7 +17,7 @@ function steps(which,n){const prefix=which==='backup'?'b':'r';state[which+'Step'
 function connection(){return {...security("ch"),profileId:$("preset").value,url:$('chUrl').value.trim(),database:$('db').value.trim(),username:$('user').value.trim(),password:$('password').value};}
 function validation(id,message){void api('validation',id).catch(()=>{});return Object.assign(Error(message),{kind:"warning"});}
 function request(){const req={database:connection().database,destination:$('dest').value.trim(),tables:[...$('tableChoices').querySelectorAll(':checked')].map(n=>n.value)};if(!req.tables.length)throw validation('v0','请选择至少一张表');if($('range').value==='date'){const column=$('column').value.trim(),fromDay=$('from').value,toDay=$('to').value;if(!column||!fromDay||!toDay)throw validation('v1','请填写共用日期字段与起止日期。');const from=new Date(fromDay+'T00:00:00Z'),to=new Date(toDay+'T00:00:00Z');if(!(from<to))throw validation('v1','结束日期须晚于开始日期。');req.dateRange={column,from:from.toISOString(),to:to.toISOString()};req.split={enabled:$('splitEnabled').checked,sliceHours:Number($('sliceHours').value),concurrency:Number($('sliceConcurrency').value)};}return req;}
-async function save(){const c=connection();const config=await api('config',{profileId:c.profileId,clickhouse:c,destination:$('dest').value.trim()});updatePresets(config);fields(config.profiles.find(p=>p.id===config.active));$('profiles').replaceChildren(...config.profiles.map(p=>new Option(p.name,p.id)));$('profiles').value=config.active;$('password').value='';state.destination=$('dest').value.trim();}
+async function save(){const c=connection();const nd=$('dest').value.trim();const config=await api('config',{profileId:c.profileId,clickhouse:c,destination:nd});if(nd!==curDest){curDest=nd;state.destination=nd;invalidateHistory();}updatePresets(config);fields(config.profiles.find(p=>p.id===config.active));$('profiles').replaceChildren(...config.profiles.map(p=>new Option(p.name,p.id)));$('profiles').value=config.active;$('password').value='';state.destination=$('dest').value.trim();}
 $('range').onchange=()=>$('rangeFields').hidden=$('range').value!=='date';
 function syncSplitFields(){const off=!$('splitEnabled').checked;$('sliceHours').disabled=off;$('sliceConcurrency').disabled=off;$('splitHint').textContent=off?'已关闭拆分：整个日期范围将用一条查询导出。':'拆分后按时间片逐个导出、可并发，中断续接以「表 × 时间片」为粒度复核；关闭后回到一次性范围查询。';}
 $('splitEnabled').onchange=syncSplitFields;
@@ -71,13 +71,21 @@ function editRule(){const req=request();modal('新增每日定时规则',`使用
 $('planBackup').onclick=editRule;$('addRule').onclick=()=>{steps('backup',1);show('backup');};
 function renderRules(){const schedules=state.schedules;const next=schedules.filter(s=>s.enabled).map(s=>new Date(s.nextRun)).sort((a,b)=>a-b)[0];$('navSchedDot').hidden=!next;$('nextRun').textContent='下次定时：'+(next?next.toLocaleString():'未设置');$('kpi2').textContent=schedules.length;$('rules').replaceChildren(table(['规则名称与范围','目标位置','下次执行','上次结果','操作'],schedules.map(s=>[s.name+' · '+s.backup.database,s.backup.destination,s.enabled?new Date(s.nextRun).toLocaleString():'已暂停',s.lastError||(!s.lastRun?.startsWith('0001')&&s.lastRun?new Date(s.lastRun).toLocaleString():'尚未执行'),action('删除',()=>modal('删除定时规则？',s.name,async()=>{await api('schedules',state.schedules.filter(x=>x.id!==s.id));await refresh(true);}))])));}
 // Steady-state polling only touches the in-memory /api/status endpoint. The
-// filesystem-scanning /api/history is fetched on first load, when the
-// server-side state-file version or the destination changes, and when a
-// completed action or navigation asks for it — never on every tick, so the
-// dashboard does not compete with backups for files on a network share.
-let snapshot='',histKey='',poll=Promise.resolve();
+// filesystem-scanning /api/history runs as a decoupled, single-flight
+// background job triggered when the server-side state-file version or the
+// destination changes, on first load, after a completed action, or when the
+// user opens the history or restore views — never on every tick, so the
+// dashboard does not compete with backups for files on a network share, and
+// a hung share can never stall progress or the stop button.
+let snapshot='',histKey='',histDirty=true,curDest='',histBusy=false,histQueued=null,poll=Promise.resolve(),lastBusy=null;
+// Switching destination invalidates what is on screen immediately: records
+// of the previous directory must not render, be picked for restore, or be
+// resumed while the new directory's history is still loading.
+function invalidateHistory(){state.backups=[];state.restores=[];state.selected=null;state.report=null;histKey='';snapshot='';showRecords();}
+function requestHistory(key,force){histDirty=true;if(histBusy){histQueued={key,force:force||histQueued?.force||false};return;}histQueued=null;histBusy=true;(async()=>{try{for(;;){const h=await api('history');if((h?.destination??'')!==(curDest||'')){if(!histQueued)break;const q=histQueued;histQueued=null;key=q.key;force=q.force;continue;}const dataKey=JSON.stringify([h?.backups||[],h?.restores||[]]);histKey=key;const renderBusy=state.busy!==lastBusy;if(force||renderBusy||dataKey!==snapshot){snapshot=dataKey;state.backups=h?.backups||[];state.restores=h?.restores||[];showRecords();}if(histQueued){const q=histQueued;histQueued=null;key=q.key;force=q.force;}else{histDirty=false;break;}}}catch(e){/* key/dirty stay dirty: the next tick retries without user action */}finally{histBusy=false;}})();}
 function refresh(force=false){poll=poll.catch(()=>{}).then(async()=>{
   const s=await api('status');
+  lastBusy=state.busy;
   state.busy=s.busy;state.schedules=s.schedules||[];state.task=s.task||null;
   $('activeTask').textContent=s.progress||state.pending||'暂无运行中的任务';
   const stop=$('stopTask');if(state.task){stop.hidden=false;stop.textContent='停止'+(state.task.kind==='backup'?'备份':'恢复');}else{stop.hidden=true;}
@@ -85,14 +93,10 @@ function refresh(force=false){poll=poll.catch(()=>{}).then(async()=>{
   $('statusText').textContent=s.busy?'当前任务：'+s.progress:'ClickHouse 单机 · 托盘调度待命';
   const match=/^(\d+)\/(\d+)/.exec(s.progress);$('progress').hidden=!match;if(match){$('progress').max=Number(match[2])||1;$('progress').value=Number(match[1]);}
   renderRules();
-  state.destination=s.destination||state.destination;
-  const key=String(s.historyVersion||0)+'|'+(s.destination||'');
-  if(!force&&key===histKey)return;
-  const h=await api('history');
-  if(h?.destination!==undefined&&(s.destination||'')!==(h.destination||''))return; // 慢响应属于旧目录，丢弃后下轮按新 key 重新拉取
-  const dataKey=JSON.stringify([h?.backups||[],h?.restores||[]]);
-  histKey=key;
-  if(force||dataKey!==snapshot){snapshot=dataKey;state.backups=h?.backups||[];state.restores=h?.restores||[];showRecords();}
+  const dest=s.destination||'';
+  if(dest!==curDest){curDest=dest;state.destination=dest;invalidateHistory();}
+  const key=String(s.historyVersion||0)+'|'+dest;
+  if(force||key!==histKey||histDirty||state.busy!==lastBusy)requestHistory(key,force);
 });return poll;}
 async function init(){const c=await api('config');applyConfig(c);$('dest').value=state.destination=c.destination||'';steps('backup',1);steps('restore',1);theme(false);show('overview');try{await refresh(true);}finally{async function tick(){try{await refresh();}catch(e){error(e.message);}finally{setTimeout(tick,2500);}}setTimeout(tick,2500);}}
 let editing;
