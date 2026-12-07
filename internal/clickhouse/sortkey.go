@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -34,7 +35,7 @@ const (
 	keyInteger             // Int*/UInt*: exact big-int interval math, bare literals
 	keyFloat               // Float*/Decimal*: float64 interval math, bare literals
 	keyDateDays            // Date/Date32: toInt32 days, 'YYYY-MM-DD' literals
-	keyDateSeconds         // DateTime (any zone): toInt64 epoch seconds, 'YYYY-MM-DD HH:MM:SS' literals
+	keyDateSeconds         // DateTime (any zone): toInt64 epoch seconds, toDateTime(epoch) literals
 	keyText                // everything else: min/max + ordered offset sample, quoted literals
 )
 
@@ -94,9 +95,10 @@ func (k keyKind) numericBoundExpr(col string) string {
 // boundLiteral renders one computed boundary as a ClickHouse literal of the
 // column's comparison type. Integer/float bounds render bare (never quoted:
 // quoting would change a UInt64 band predicate into a string comparison and
-// void the index pruning this exists for); date-family and text bounds are
-// quoted strings, which ClickHouse converts against the column type in the
-// column's own timezone — the same rule datePredicate relies on.
+// void the index pruning this exists for); Date bounds are 'YYYY-MM-DD'
+// literals (whole days, no zone); DateTime bounds are toDateTime(epoch)
+// calls — a formatted string would be re-interpreted in the column's
+// timezone and shift the instant, while epoch conversion cannot.
 func (k keyKind) boundLiteral(v string) (string, error) {
 	switch k {
 	case keyInteger:
@@ -121,7 +123,12 @@ func (k keyKind) boundLiteral(v string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("invalid datetime bound %q", v)
 		}
-		return quoteLiteral(time.Unix(secs, 0).UTC().Format("2006-01-02 15:04:05")), nil
+		// Render as toDateTime(epoch), not a 'YYYY-MM-DD HH:MM:SS' string:
+		// a string is interpreted in the column's timezone, so a UTC
+		// formatted bound would shift by that offset on DateTime('Zone')
+		// columns and silently drop rows at the band edges. The integer
+		// expression compares epoch-to-epoch, zone-free and exact.
+		return "toDateTime(" + strconv.FormatInt(secs, 10) + ")", nil
 	}
 	return quoteLiteral(v), nil
 }
@@ -184,6 +191,17 @@ func (c *Client) SliceBounds(ctx context.Context, database, table string, dateRa
 	keyType, err := c.columnType(ctx, database, table, keyColumn)
 	if err != nil {
 		return nil, fmt.Errorf("resolve sorting key column %s: %w", keyColumn, err)
+	}
+	// A Nullable first key cannot be sliced by value bands: NULL matches no
+	// `key >= a AND key < b` band, so its rows would drop out of every
+	// slice. Fall back to date slicing for the whole table rather than
+	// trying to bolt a NULL slice onto the band plan — a special NULL
+	// slice would need its own non-overlap rule against every band and
+	// buys little, since MergeTree rejects Nullable keys by default
+	// anyway (allow_nullable_key opt-in only).
+	if strings.HasPrefix(strings.TrimSpace(keyType), "Nullable(") {
+		logging.Default().Infof("clickhouse", "表 %s.%s 首排序键 %s 为 Nullable，回退日期切片以避免遗漏 NULL 行", database, table, keyColumn)
+		return nil, nil
 	}
 	kind := boundKind(unwrapType(keyType))
 	if kind == keyUnsupported {
@@ -382,12 +400,18 @@ func (c *Client) sampledBounds(ctx context.Context, name, key, where string, par
 	}
 	out := make([]string, 0, parts+1)
 	last := ""
+	have := false
 	for i := 0; i <= parts; i++ {
-		v := rows[ranks[i]]
-		if v == "" {
+		// The map must be presence-checked, not value-checked: '' is a
+		// legitimate String key (bound ''), distinct from a rank that
+		// returned no row because it vanished between count() and sample.
+		v, ok := rows[ranks[i]]
+		if !ok {
 			v = last // row vanished between count() and sample: reuse the previous point
+		} else {
+			have = true
 		}
-		if v == "" {
+		if !have {
 			continue
 		}
 		last = v
@@ -442,17 +466,19 @@ func decodeQuotedInt(raw json.RawMessage) (int64, error) {
 
 // predicate renders the band predicate for export. Bounds arrive as literals
 // already rendered for the column's type by SliceBounds; they are trusted as
-// manifest state (the manifest is the task's own persisted plan), so only a
-// structural check — identifier column and non-empty, non-triple-quoted
-// bounds — is applied here. Anything malformed fails fast instead of
-// silently widening a slice into a full scan.
+// manifest state (the manifest is the task's own persisted plan), so a
+// structural check guards against a hand-edited or corrupted manifest —
+// but the check is by SHAPE, not content: a quoted bound may legally hold
+// semicolons, quotes and backslashes ('a;b', 'it\'s'), while a bare bound
+// may only be a number or toDateTime(<n>). Anything malformed fails fast
+// instead of silently widening a slice into a full scan.
 func (k *KeyRange) predicate() (string, error) {
 	if !validIdentifier(k.Column) || k.From == "" || k.To == "" {
 		return "", errors.New("invalid sort-key slice bounds")
 	}
 	for _, bound := range []string{k.From, k.To} {
-		if strings.ContainsAny(bound, ";") {
-			return "", errors.New("invalid sort-key bound literal")
+		if !validBoundLiteral(bound) {
+			return "", fmt.Errorf("invalid sort-key bound literal %q", bound)
 		}
 	}
 	key := quoteIdentifier(k.Column)
@@ -461,4 +487,35 @@ func (k *KeyRange) predicate() (string, error) {
 		upper = " <= "
 	}
 	return key + " >= " + k.From + " AND " + key + upper + k.To, nil
+}
+
+var (
+	// bareBoundRE covers every unquoted literal SliceBounds renders:
+	// signed integers, float64 (incl. exponent) and toDateTime(epoch).
+	bareBoundRE = regexp.MustCompile(`^(?:toDateTime\(-?\d+\)|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$`)
+)
+
+// validBoundLiteral accepts a bare numeric/toDateTime literal or a
+// well-formed single-quoted string produced by quoteLiteral: any character
+// may appear inside — semicolons included — with backslash escapes and no
+// unescaped quote. The grammar is exactly what quoteLiteral can emit, so a
+// rendered bound always validates and a tampered manifest field cannot
+// smuggle raw SQL through.
+func validBoundLiteral(bound string) bool {
+	if bareBoundRE.MatchString(bound) {
+		return true
+	}
+	if len(bound) < 2 || bound[0] != '\'' || bound[len(bound)-1] != '\'' {
+		return false
+	}
+	inner := bound[1 : len(bound)-1]
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '\\':
+			i++ // escape consumes the next byte, whatever it is
+		case '\'':
+			return false // a raw quote inside a quoted literal is malformed
+		}
+	}
+	return true
 }

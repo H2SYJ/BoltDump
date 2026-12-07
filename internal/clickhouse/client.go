@@ -800,10 +800,13 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 	// of a status code. Detect that tail rather than count the failed stream
 	// as a successful slice. Two shapes are possible: plain error text (the
 	// last line is then not valid JSONEachRow — a real data row always is),
-	// or a one-key {"exception": "Code: <n>. DB::Exception: ..."} record.
-	// The JSON shape is checked for the ClickHouse exception prefix on
-	// purpose: a table may legitimately hold a single "exception" column,
-	// and {"exception": "world"} is data, not a mid-stream failure.
+	// or a one-key {"exception": "Code: <n>. DB::..."} record. The JSON
+	// shape demands the ClickHouse exception format — Code:<digits>. DB:: —
+	// on purpose: {"exception": "world"} or {"exception": "Code: 7.
+	// ordinary data"} is legitimate data from a table whose only column is
+	// named exception. A row forged to the exact server format cannot be
+	// distinguished on bytes alone; the DB:: requirement keeps ordinary
+	// values out of the failure path.
 	if len(lastLine) > 0 {
 		var probe map[string]json.RawMessage
 		if err := json.Unmarshal(lastLine, &probe); err != nil {
@@ -820,11 +823,10 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 }
 
 // exceptionCodePrefix matches ClickHouse's exception text ("Code: <num>.
-// DB::Exception: ..." — server-generated, localized only after the code).
-// Requiring it is what keeps a data row {"exception": "world"} — a table
-// whose only column happens to be named exception — out of the failure
-// path.
-var exceptionCodePrefix = regexp.MustCompile(`^Code:\s*\d+\.`)
+// DB::Exception: ..." — server-generated). Requiring the DB:: component is
+// what keeps data like {"exception": "Code: 7. ordinary data"} out of
+// the failure path while still recognizing every real server exception.
+var exceptionCodePrefix = regexp.MustCompile(`^Code:\s*\d+\.\s*DB::`)
 
 // tailSnippet caps a non-JSON stream tail for error text without leaking a
 // large payload into the toast.

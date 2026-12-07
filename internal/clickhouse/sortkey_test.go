@@ -123,9 +123,10 @@ func TestSliceBoundsDateKey(t *testing.T) {
 	}
 }
 
-// A DateTime sorting key divides by epoch seconds and renders full
-// 'YYYY-MM-DD HH:MM:SS' literals (the column zone resolves seconds at
-// comparison time, so the text is always UTC-instant aligned).
+// A DateTime sorting key divides by epoch seconds and renders toDateTime()
+// expressions: the comparison is epoch-to-epoch, so the bound carries the
+// exact instant whatever timezone the column declares (a 'HH:MM:SS' string
+// would be re-parsed in the column zone and shift the band edges).
 func TestSliceBoundsDateTimeKey(t *testing.T) {
 	// 2026-01-01 00:00:00 UTC = 1767225600; +3 days.
 	srv, _ := boundsTestServer(t, "created", "DateTime", "DateTime",
@@ -138,7 +139,71 @@ func TestSliceBoundsDateTimeKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"'2026-01-01 00:00:00'", "'2026-01-02 12:00:00'", "'2026-01-04 00:00:00'"}
+	want := []string{"toDateTime(1767225600)", "toDateTime(1767355200)", "toDateTime(1767484800)"}
+	for i, b := range key.Bounds {
+		if b != want[i] {
+			t.Fatalf("bound %d: got %q want %q", i, b, want[i])
+		}
+	}
+}
+
+// A Nullable sorting key cannot be band-sliced: NULL rows match no value
+// interval, so the whole table falls back to date slicing instead of
+// dropping them silently.
+func TestSliceBoundsNullableKeyFallsBack(t *testing.T) {
+	srv, _ := boundsTestServer(t, "id", "Nullable(UInt64)", "DateTime",
+		map[string]string{"min(`id`)": "0", "max(`id`)": "9"}, nil)
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := client.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key != nil {
+		t.Fatalf("Nullable key must degrade to date slicing, got %+v", key)
+	}
+}
+
+// An empty string is a legitimate String bound (” at rank 1): it must
+// be emitted, not mistaken for a missing rank row and collapsed away.
+func TestSliceBoundsStringKeyEmptyBound(t *testing.T) {
+	var sample string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		switch {
+		case strings.HasPrefix(q, "SELECT sorting_key AS v FROM system.tables"):
+			fmt.Fprint(w, `{"v":"name"}`+"\n")
+		case strings.Contains(q, "system.columns") && strings.Contains(q, `'name'`):
+			fmt.Fprint(w, `{"type":"String"}`+"\n")
+		case strings.Contains(q, "system.columns") && strings.Contains(q, `'created'`):
+			fmt.Fprint(w, `{"type":"DateTime"}`+"\n")
+		case strings.HasPrefix(q, "SELECT timeZone()"):
+			fmt.Fprint(w, `{"tz":"UTC"}`+"\n")
+		case strings.Contains(q, "count()"):
+			fmt.Fprint(w, `{"v":"3"}`+"\n")
+		case strings.Contains(q, "row_number() OVER"):
+			sample = q
+			// parts=2, total=3 -> ranks 1,2,3 -> values '', 'm', 'z'
+			fmt.Fprint(w, `{"v":"","i":1}`+"\n"+`{"v":"m","i":2}`+"\n"+`{"v":"z","i":3}`+"\n")
+		default:
+			fmt.Fprint(w, "")
+		}
+	}))
+	defer srv.Close()
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := client.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"''", "'m'", "'z'"}
+	if len(key.Bounds) != len(want) {
+		t.Fatalf("empty-string bound must not collapse: %+v (sample %s)", key.Bounds, sample)
+	}
 	for i, b := range key.Bounds {
 		if b != want[i] {
 			t.Fatalf("bound %d: got %q want %q", i, b, want[i])
@@ -289,10 +354,30 @@ func TestKeyRangePredicate(t *testing.T) {
 	if p != "`name` >= 'a' AND `name` < 'm'" {
 		t.Fatalf("unexpected predicate: %s", p)
 	}
+	// Quoted bounds may legally contain semicolons, single quotes and
+	// backslashes — SliceBounds renders exactly these through quoteLiteral,
+	// and a value-shape check must not reject a real sorted string.
+	for _, good := range []KeyRange{
+		{Column: "name", From: "'a;b'", To: "'m;n'"},     // semicolons inside quotes
+		{Column: "name", From: "'it\\'s'", To: "'m\\''"}, // escaped quotes
+		{Column: "name", From: "'a\\b'", To: "'c\\d'"},   // escaped backslashes
+		{Column: "name", From: "''", To: "'z'"},          // empty-string bound
+		{Column: "created", From: "toDateTime(1767225600)", To: "toDateTime(1767484800)"},
+		{Column: "ratio", From: "1.5e+30", To: "-2.5E-3"}, // scientific float
+	} {
+		if _, err := good.predicate(); err != nil {
+			t.Fatalf("expected acceptance for %+v: %v", good, err)
+		}
+	}
 	for _, bad := range []KeyRange{
 		{Column: "id % 10", From: "0", To: "1"},
 		{Column: "id", From: "", To: "1"},
-		{Column: "id", From: "0; DROP TABLE x", To: "1"},
+		{Column: "id", From: "0; DROP TABLE x", To: "1"}, // bare bound with SQL
+		{Column: "name", From: "'a", To: "'m'"},          // unterminated quote
+		{Column: "name", From: "'a'x'", To: "'m'"},       // quote mid-literal
+		{Column: "name", From: "a'", To: "'m'"},          // unquoted head
+		{Column: "id", From: "toDateTime(1); DROP TABLE x", To: "1"},
+		{Column: "id", From: "1abc", To: "2"}, // malformed number
 	} {
 		if _, err := bad.predicate(); err == nil {
 			t.Fatalf("expected rejection for %+v", bad)
@@ -465,7 +550,9 @@ func TestExportFailsOnMidStreamException(t *testing.T) {
 // tail, otherwise a table whose only column is named exception could
 // never be exported.
 func TestExportDataRowWithExceptionColumn(t *testing.T) {
-	srv := exportErrServer(t, "{\"exception\":\"hello\"}\n{\"exception\":\"world\"}\n")
+	// "world" is plainly not a server exception; "Code: 7. ordinary data"
+	// wears the numeric prefix but not the DB:: component — both are data.
+	srv := exportErrServer(t, "{\"exception\":\"hello\"}\n{\"exception\":\"world\"}\n{\"exception\":\"Code: 7. ordinary data\"}\n")
 	client, err := NewClient(Config{URL: srv.URL})
 	if err != nil {
 		t.Fatal(err)
@@ -475,8 +562,46 @@ func TestExportDataRowWithExceptionColumn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exception-named column must export normally: %v", err)
 	}
-	if rows != 2 {
-		t.Fatalf("expected 2 rows, got %d", rows)
+	if rows != 3 {
+		t.Fatalf("expected 3 rows, got %d", rows)
+	}
+}
+
+// The mid-stream exception tail is inspected after gzip decoding, so a
+// compressed failure ends the export the same way an uncompressed one does.
+func TestExportFailsOnMidStreamExceptionGzip(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		if strings.HasPrefix(q, "SELECT type FROM system.columns") {
+			fmt.Fprint(w, `{"type":"DateTime"}`+"\n")
+			return
+		}
+		if strings.HasPrefix(q, "SELECT timeZone()") {
+			fmt.Fprint(w, `{"tz":"UTC"}`+"\n")
+			return
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		gz := gzip.NewWriter(w)
+		fmt.Fprint(gz, "{\"id\":1}\n{\"exception\":\"Code: 60. DB::Exception: Table missing\"}\n")
+		gz.Close()
+	}))
+	defer srv.Close()
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, srv.Listener.Addr().String())
+		},
+	}
+	client.http.Transport = transport
+	client.baseURL.Host = "clickhouse.example.com:8123"
+	var buf strings.Builder
+	_, _, err = client.ExportTable(context.Background(), "qa", "events", dayRangeForBounds(), &buf)
+	if err == nil || !strings.Contains(err.Error(), "中断") {
+		t.Fatalf("gzipped mid-stream exception must fail the export, got %v", err)
 	}
 }
 
