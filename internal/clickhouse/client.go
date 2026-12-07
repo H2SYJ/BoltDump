@@ -45,8 +45,10 @@ type DateRange struct {
 	From   time.Time
 	To     time.Time
 	// Zone, when set, declares the timezone in which From/To were computed
-	// (the date column's own timezone for new exports): bounds are instants
-	// aligned to loc's midnight and rendered in that same zone. A nil Zone
+	// (the date column's own timezone for new exports): day-aligned bounds
+	// are instants at the first valid instant of the local day — a local
+	// midnight except on skipped-midnight days — and are rendered in that
+	// same zone. A nil Zone
 	// keeps the legacy contract — UTC-midnight instants interpreted per
 	// column type — which resumed pre-upgrade manifests still rely on.
 	Zone *time.Location
@@ -465,9 +467,13 @@ func declaredZone(unwrapped string) string {
 //     column's own timezone for new exports), else it falls back to the
 //     legacy rule: UTC for Date/Date32 literals and the declared-or-server
 //     zone for DateTime/DateTime64 literals.
-//   - Date/Date32 columns hold whole days only, so bounds must sit exactly
-//     on a midnight of the interpretation zone; the literal is the day
-//     label 'YYYY-MM-DD' rendered in that zone.
+//   - Date/Date32 columns hold whole days only, so each bound only
+//     supplies a calendar-day label; the literal is 'YYYY-MM-DD' rendered
+//     in the interpretation zone. A bound must still sit on a day boundary
+//     in that zone — the first valid instant of a local day. That is a
+//     local midnight normally, but on a day whose midnight is skipped by a
+//     timezone shift (America/Sao_Paulo 2018-11-04) it is the first
+//     surviving instant, matching the planner's day windows.
 //   - DateTime/DateTime64 literal strings are interpreted by ClickHouse in
 //     the column's timezone, so rendering the bound instant in that same
 //     zone keeps the day boundary exact: a zone-midnight instant yields
@@ -481,8 +487,8 @@ func (c *Client) datePredicate(ctx context.Context, r *DateRange, declaredType s
 		if loc == nil {
 			loc = time.UTC
 		}
-		if !zoneMidnight(r.From, loc) || !zoneMidnight(r.To, loc) {
-			return "", fmt.Errorf("column %s is %s (whole days); range bounds must be midnight-aligned in the interpretation zone", r.Column, declaredType)
+		if !localDayStart(r.From, loc) || !localDayStart(r.To, loc) {
+			return "", fmt.Errorf("column %s is %s (whole days); range bounds must sit on a day boundary of the interpretation zone", r.Column, declaredType)
 		}
 		return col + " >= " + quoteLiteral(r.From.In(loc).Format("2006-01-02")) + " AND " + col + " < " + quoteLiteral(r.To.In(loc).Format("2006-01-02")), nil
 	case "DateTime", "DateTime64":
@@ -506,9 +512,17 @@ func (c *Client) datePredicate(ctx context.Context, r *DateRange, declaredType s
 	}
 }
 
-func zoneMidnight(t time.Time, loc *time.Location) bool {
-	l := t.In(loc)
-	return l.Hour() == 0 && l.Minute() == 0 && l.Second() == 0 && l.Nanosecond() == 0
+// localDayStart reports whether t is the first valid instant of its
+// calendar day in loc: rendering the instant just before it in the same
+// zone must land on a different calendar day. Unlike a 00:00 check this
+// accepts a day whose local midnight does not exist — Sao_Paulo 2018-11-04
+// starts at 01:00, Apia 2011-12-31 (after the whole skipped day) still
+// starts at 00:00 — while still rejecting a mid-day instant that would
+// silently truncate a caller's bound to a day label.
+func localDayStart(t time.Time, loc *time.Location) bool {
+	ly, lm, ld := t.In(loc).Date()
+	py, pm, pd := t.Add(-time.Nanosecond).In(loc).Date()
+	return ly != py || lm != pm || ld != pd
 }
 
 // DateColumn is the resolved day semantics of a date-range column: Base is

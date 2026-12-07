@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/H2SYJ/BoltDump/internal/model"
 )
 
 // A partial diagnostic must never masquerade as the complete server reason.
@@ -268,6 +270,116 @@ func TestExportDateColumnUsesDateLiterals(t *testing.T) {
 			t.Fatalf("%s: date-only literals must not carry time-of-day: %s", colType, query)
 		}
 	}
+}
+
+// On a day whose local midnight does not exist (America/Sao_Paulo
+// 2018-11-04), the planner emits that day's first valid instant (01:00)
+// as the boundary. Date/Date32 bounds only carry a calendar-day label, so
+// these instants must be accepted and rendered as their day label —
+// rejecting them as "not midnight" makes whole-day exports impossible in
+// a skipped-midnight timezone, for split slices and the split-off range
+// alike. DateTime/DateTime64 bounds remain instants rendered in the same
+// zone.
+func TestExportSkippedMidnightDayBounds(t *testing.T) {
+	sp, err := time.LoadLocation("America/Sao_Paulo")
+	if err != nil {
+		t.Skipf("tzdata unavailable: %v", err)
+	}
+	// The planner's actual output for the day range 2018-11-04..2018-11-06
+	// in Sao_Paulo: the DST day's first valid instant is 01:00.
+	windows, err := model.SliceWindows(context.Background(), utcDate(2018, 11, 4), utcDate(2018, 11, 6), 24, sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(windows) != 2 {
+		t.Fatalf("expected 2 windows, got %+v", windows)
+	}
+	first := windows[0]
+	if got := first[0].In(sp).Format("15:04"); got != "01:00" {
+		t.Fatalf("skipped-midnight day must open at its first valid instant 01:00, got %v", first[0].In(sp))
+	}
+	// Split-enabled window: [11-04 first instant, 11-05 first instant).
+	for _, colType := range []string{"Date", "Date32", "Nullable(Date)"} {
+		query := exportRangeQueryWithZone(t, colType, sp, first[0], first[1])
+		for _, want := range []string{"`created` >= '2018-11-04'", "`created` < '2018-11-05'"} {
+			if !strings.Contains(query, want) {
+				t.Fatalf("%s: missing %q in query: %s", colType, want, query)
+			}
+		}
+	}
+	// Split-disabled whole range: [11-04, 11-06) — same accepted bounds.
+	for _, colType := range []string{"Date", "Date32"} {
+		query := exportRangeQueryWithZone(t, colType, sp, first[0], windows[1][1])
+		for _, want := range []string{"`created` >= '2018-11-04'", "`created` < '2018-11-06'"} {
+			if !strings.Contains(query, want) {
+				t.Fatalf("%s split-off: missing %q in query: %s", colType, want, query)
+			}
+		}
+	}
+	// DateTime renders instants, not day labels, for the same bounds.
+	query := exportRangeQueryWithZone(t, "DateTime('America/Sao_Paulo')", sp, first[0], first[1])
+	for _, want := range []string{"`created` >= '2018-11-04 01:00:00'", "`created` < '2018-11-05 00:00:00'"} {
+		if !strings.Contains(query, want) {
+			t.Fatalf("DateTime must keep instant literals, missing %q: %s", want, query)
+		}
+	}
+}
+
+// Whole skipped days (Pacific/Apia 2011-12-30) also only shift the day
+// boundary instant: the day after the skip starts at a normal midnight,
+// which must still be accepted.
+func TestExportWholeSkippedDayBounds(t *testing.T) {
+	apia, err := time.LoadLocation("Pacific/Apia")
+	if err != nil {
+		t.Skipf("tzdata unavailable: %v", err)
+	}
+	windows, err := model.SliceWindows(context.Background(), utcDate(2011, 12, 29), utcDate(2011, 12, 31), 24, apia)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, colType := range []string{"Date", "Date32"} {
+		query := exportRangeQueryWithZone(t, colType, apia, windows[0][0], windows[len(windows)-1][1])
+		for _, want := range []string{"`created` >= '2011-12-29'", "`created` < '2011-12-31'"} {
+			if !strings.Contains(query, want) {
+				t.Fatalf("%s: missing %q in query: %s", colType, want, query)
+			}
+		}
+	}
+}
+
+// Day-boundary acceptance must not weaken into "any instant truncates to
+// its day": a mid-day bound is still a caller error for whole-day columns.
+func TestExportDateColumnRejectsMiddayBounds(t *testing.T) {
+	sp, err := time.LoadLocation("America/Sao_Paulo")
+	if err != nil {
+		t.Skipf("tzdata unavailable: %v", err)
+	}
+	srv, _ := exportTestServer(t, "Date", "America/Sao_Paulo")
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mid := time.Date(2018, 11, 5, 12, 30, 0, 0, sp)
+	end := time.Date(2018, 11, 6, 0, 0, 0, 0, sp)
+	_, _, err = client.ExportTable(context.Background(), "qa", "events", &DateRange{Column: "created", From: mid, To: end, Zone: sp}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "day boundary") {
+		t.Fatalf("mid-day bound must stay rejected, got %v", err)
+	}
+}
+
+// exportRangeQueryWithZone is exportRangeQuery with the range's
+// interpretation zone set, matching what toClickHouseRange produces.
+func exportRangeQueryWithZone(t *testing.T, colType string, zone *time.Location, from, to time.Time) string {
+	t.Helper()
+	srv, query := exportTestServer(t, colType, zone.String())
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := client.ExportTable(context.Background(), "qa", "events", &DateRange{Column: "created", From: from, To: to, Zone: zone}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	return *query
 }
 
 // A DateTime column in a non-UTC zone interprets literals in its own
