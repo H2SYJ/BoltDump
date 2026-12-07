@@ -15,9 +15,14 @@ import (
 	"time"
 
 	"github.com/H2SYJ/BoltDump/internal/clickhouse"
+	"github.com/H2SYJ/BoltDump/internal/logging"
 	"github.com/H2SYJ/BoltDump/internal/model"
 	"github.com/H2SYJ/BoltDump/internal/storage"
 )
+
+// module tags every restore-related log line so the UI's module filter can
+// scope a task's timeline without depending on message wording.
+const module = "恢复"
 
 type Progress struct {
 	ID      string
@@ -104,6 +109,8 @@ func (s *Service) Start(ctx context.Context, request model.RestoreRequest) (mode
 	if err := store.SaveRestoreTask(task); err != nil {
 		return task, err
 	}
+	logging.Default().Infof(module, "预检完成（任务 %s）：%d 张表 -> %s.%s，冲突 %d，跳过 %d（策略 %s）",
+		task.ID, len(task.Tables), request.BackupPath, request.TargetDB, len(task.Conflicts), len(task.Skipped), request.Policy)
 	if len(task.Conflicts) > 0 && request.Policy == model.ConflictStop {
 		return task, nil
 	}
@@ -136,6 +143,7 @@ func (s *Service) Resume(ctx context.Context, backupPath, id string) (model.Rest
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	logging.Default().Infof(module, "续接恢复（任务 %s）-> %s", task.ID, task.TargetDB)
 	if err := s.Source.RequireAtomicDatabase(ctx, task.TargetDB); err != nil {
 		return task, err
 	}
@@ -164,6 +172,7 @@ func openBackup(path string) (*storage.Store, model.BackupManifest, error) {
 }
 
 func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.BackupManifest, task model.RestoreTask) (model.RestoreTask, error) {
+	runStarted := time.Now()
 	task.Status = model.RestoreRunning
 	task.Error = ""
 	task.UpdatedAt = time.Now().UTC()
@@ -267,6 +276,11 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		if err := store.SaveRestoreTask(task); err != nil {
 			return task, err
 		}
+		var rows int64
+		if state.BackupRows != nil {
+			rows = *state.BackupRows
+		}
+		logging.Default().Debugf(module, "表已恢复 %s -> %s：%d 行，耗时 %s", state.Name, task.TargetDB, rows, state.CompletedAt.Sub(state.StartedAt).Round(time.Millisecond))
 		s.emit(Progress{ID: task.ID, Status: task.Status, Table: state.Name, Done: done, Total: len(task.Tables), Message: "已恢复"})
 	}
 	// Reconcile committed targets after normal execution and checkpoint recovery.
@@ -285,6 +299,8 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		return task, err
 	}
 	s.emit(Progress{ID: task.ID, Status: task.Status, Done: done, Total: len(task.Tables), Message: "恢复完成"})
+	logging.Default().Infof(module, "恢复完成（任务 %s）：%d/%d 张表 -> %s，跳过 %d，总耗时 %s",
+		task.ID, done, len(task.Tables), task.TargetDB, len(task.Skipped), time.Since(runStarted).Round(time.Second))
 	return task, nil
 }
 
@@ -312,6 +328,7 @@ func (s *Service) paused(ctx context.Context, store *storage.Store, task model.R
 	task.UpdatedAt = time.Now().UTC()
 	_ = store.SaveRestoreTask(task)
 	s.emit(Progress{ID: task.ID, Status: task.Status, Message: task.Error})
+	logging.Default().Warnf(module, "恢复暂停（任务 %s）：%s", task.ID, clickhouse.SafeReason(task.Error))
 	return task, err
 }
 
@@ -330,6 +347,7 @@ func (s *Service) failed(store *storage.Store, task model.RestoreTask, table *mo
 	task.UpdatedAt = time.Now().UTC()
 	_ = store.SaveRestoreTask(task)
 	s.emit(Progress{ID: task.ID, Status: task.Status, Table: table.Name, Message: err.Error()})
+	logging.Default().Errorf(module, "恢复失败（任务 %s）表 %s：%s", task.ID, table.Name, clickhouse.SafeReason(err.Error()))
 	return task, err
 }
 

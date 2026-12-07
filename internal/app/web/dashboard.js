@@ -9,9 +9,21 @@ function table(headers,rows){if(!rows.length)return node('p','暂无记录','fie
 async function api(name,data){const resp=await fetch('/api/'+name,data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const v=await resp.json();if(!resp.ok)throw Error(v.error||resp.statusText);return v;}
 function error(msg,kind='error'){const card=$('error');card.hidden=!msg;card.dataset.kind=kind;$('toastTitle').textContent={success:'已完成',warning:'请检查输入',error:'操作失败'}[kind];$('reason').textContent=msg||'';}
 $('dismiss').onclick=()=>error('');
-async function logs(){const rows=await api('logs');$('logRows').replaceChildren(table(['时间','操作','结果'],(rows||[]).reverse().map(r=>[new Date(r.Time).toLocaleString(),r.Category,r.Message])));}
+// 日志视图按「页」读取服务端分级日志：分页用 before 游标向后翻，增量用
+// 最新事件的 byteOff 向前补新行——任何一次刷新都不会整读日志文件。
+const logState={rows:[],more:false,busy:false,level:'info'};
+function renderLogs(){$('logMore').hidden=!logState.more;$('logRows').replaceChildren(table(['时间','级别','模块','消息'],logState.rows.map(r=>[new Date(r.Time).toLocaleString(),r.Level,r.Module,r.Message])));}
+async function loadLogs(){if(logState.busy)return;logState.busy=true;try{const page=await api('logs?level='+logState.level+'&limit=200');logState.rows=page?.events||[];logState.more=!!page?.more;renderLogs();}finally{logState.busy=false;}}
+async function loadOlderLogs(){if(logState.busy||!logState.more)return;logState.busy=true;try{const cursor=logState.rows.length?logState.rows[logState.rows.length-1].byteOff:0;const page=await api(`logs?level=${logState.level}&limit=200&before=${cursor}`);if(page?.events?.length)logState.rows=logState.rows.concat(page.events);logState.more=!!page?.more;renderLogs();}finally{logState.busy=false;}}
+// 增量尾部拉取：取最新一页，只保留比当前最新行更新的条目；若一页装不下
+// 新条目则回退到整页重载（下一次轮询再向前补齐）。
+async function tailLogs(){if(logState.busy||!logState.rows.length)return loadLogs();logState.busy=true;try{const newest=logState.rows[0].byteOff;const page=await api('logs?level='+logState.level+'&limit=200');const events=page?.events||[];const fresh=events.filter(e=>e.byteOff>newest);const oldest=events.length?events[events.length-1]:null;if(oldest&&oldest.byteOff>newest){return loadLogs();}if(fresh.length){logState.rows=fresh.concat(logState.rows);renderLogs();}logState.more=logState.more||!!page?.more;}finally{logState.busy=false;}}
+function pollLogs(sig){const key=JSON.stringify(sig||{});if(pollLogs.last===key)return;pollLogs.last=key;if(state.view==='logs')void tailLogs();}
+$('logLevel').onchange=()=>{logState.level=$('logLevel').value;void loadLogs();};
+$('logRefresh').onclick=()=>loadLogs();
+$('logMore').onclick=()=>loadOlderLogs();
 window.addEventListener('unhandledrejection',e=>{error(e.reason?.message||String(e.reason),e.reason?.kind);});
-function show(view){error('');if(view==='logs')void logs();views.forEach(id=>$(id).hidden=id!==view);document.querySelectorAll('[data-nav]').forEach(n=>n.classList.toggle('active',n.dataset.nav===view));if((view==='history'||view==='restore')&&state.view!==view)void refresh(true);state.view=view;}
+function show(view){error('');if(view==='logs')void loadLogs();views.forEach(id=>$(id).hidden=id!==view);document.querySelectorAll('[data-nav]').forEach(n=>n.classList.toggle('active',n.dataset.nav===view));if((view==='history'||view==='restore')&&state.view!==view)void refresh(true);state.view=view;}
 document.querySelectorAll('[data-nav],[data-go]').forEach(n=>n.onclick=()=>show(n.dataset.nav||n.dataset.go));
 function steps(which,n){const prefix=which==='backup'?'b':'r';state[which+'Step']=n;Array.from($(which+'Steps').children).forEach((el,i)=>{el.classList.toggle('current',i+1===n);el.classList.toggle('done',i+1<n);$(prefix+(i+1)).hidden=i+1!==n;});if(which==='backup'){$('back').hidden=n===1;$('next').hidden=n===5;$('next').textContent=n===1?'测试连接并选择库表':'下一步';}error('');}
 function connection(){return {...security("ch"),profileId:$("preset").value,url:$('chUrl').value.trim(),database:$('db').value.trim(),username:$('user').value.trim(),password:$('password').value};}
@@ -97,6 +109,7 @@ function refresh(force=false){poll=poll.catch(()=>{}).then(async()=>{
   if(dest!==curDest){curDest=dest;state.destination=dest;invalidateHistory();}
   const key=String(s.historyVersion||0)+'|'+dest;
   if(force||key!==histKey||histDirty||state.busy!==lastBusy)requestHistory(key,force);
+  pollLogs(s.logs);
 });return poll;}
 async function init(){const c=await api('config');applyConfig(c);$('dest').value=state.destination=c.destination||'';steps('backup',1);steps('restore',1);theme(false);show('overview');try{await refresh(true);}finally{async function tick(){try{await refresh();}catch(e){error(e.message);}finally{setTimeout(tick,2500);}}setTimeout(tick,2500);}}
 let editing;
