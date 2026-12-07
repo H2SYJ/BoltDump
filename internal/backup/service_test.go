@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1183,12 +1185,153 @@ func TestSplitBackupPrefersSortKeySlices(t *testing.T) {
 		if call.Range.Key.Column != "id" {
 			t.Fatalf("unexpected key column: %+v", call.Range.Key)
 		}
+		// Every key band must pair with the WHOLE date range as residual
+		// filter, never with a single date window — pairing window i with
+		// band i silently drops all rows in the off-diagonal cells when
+		// key and date are uncorrelated.
+		if !call.Range.From.Equal(utcTime(2026, 1, 1)) || !call.Range.To.Equal(utcTime(2026, 1, 4)) {
+			t.Fatalf("key slice must keep the full date range, got [%s, %s)", call.Range.From, call.Range.To)
+		}
 		seen[call.Range.Key.From+"|"+call.Range.Key.To] = true
 	}
 	for _, band := range wantBands {
 		if !seen[band[0]+"|"+band[1]] {
 			t.Fatalf("missing export for band %v; calls: %+v", band, source.calls)
 		}
+	}
+}
+
+// matrixSource simulates a table whose sorting key is UNCORRELATED with
+// the date column: rows exist in every (date day, key band) cell, not just
+// on the diagonal. ExportTable applies the same predicates ClickHouse
+// would — the date residual filter plus the half-open key band — so a
+// diagonal window×band plan loses every off-diagonal row exactly like the
+// real regression did, and the fixed full-range plan exports each row once.
+type matrixSource struct {
+	sliceFallback
+	mu      sync.Mutex
+	sortKey *clickhouse.SortKey
+	emitted map[int]int // row id -> times exported across all slices
+	rows    []matrixRow
+}
+
+type matrixRow struct {
+	id      int
+	key     int
+	created time.Time
+}
+
+func (m *matrixSource) Name() string { return "matrix" }
+func (m *matrixSource) ListTables(context.Context, string) ([]string, error) {
+	return []string{"events"}, nil
+}
+func (m *matrixSource) CreateStatement(context.Context, string, string) (string, error) {
+	return "CREATE TABLE default.events (id UInt64, key UInt64, created DateTime)", nil
+}
+func (m *matrixSource) ExistingTables(context.Context, string) (map[string]bool, error) {
+	return map[string]bool{}, nil
+}
+func (m *matrixSource) Execute(context.Context, string) error { return nil }
+func (m *matrixSource) InsertJSONEachRow(context.Context, string, string, io.Reader) error {
+	return nil
+}
+func (m *matrixSource) SliceBounds(context.Context, string, string, *clickhouse.DateRange, int) (*clickhouse.SortKey, error) {
+	return m.sortKey, nil
+}
+
+func (m *matrixSource) ExportTable(_ context.Context, _, _ string, r *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var rows, bytes int64
+	for _, row := range m.rows {
+		// Same predicates ClickHouse applies: residual date window plus
+		// the key band (half-open, last band inclusive).
+		if row.created.Before(r.From) || !row.created.Before(r.To) {
+			continue
+		}
+		if r.Key != nil {
+			lo, err := strconv.Atoi(r.Key.From)
+			if err != nil {
+				return 0, 0, err
+			}
+			hi, err := strconv.Atoi(r.Key.To)
+			if err != nil {
+				return 0, 0, err
+			}
+			inBand := row.key >= lo && (row.key < hi || (r.Key.EndInclusive && row.key <= hi))
+			if !inBand {
+				continue
+			}
+		}
+		line := fmt.Sprintf("{\"id\":%d}\n", row.id)
+		if _, err := io.Copy(dst, strings.NewReader(line)); err != nil {
+			return rows, bytes, err
+		}
+		m.emitted[row.id]++
+		rows++
+		bytes += int64(len(line))
+	}
+	return rows, bytes, nil
+}
+
+// With the sorting key uncorrelated to the date column, every row lives in
+// an off-diagonal (window, band) cell except the diagonal ones. A plan
+// that pairs windows[i] with Bounds[i] exports only the diagonal cells and
+// silently drops the rest; the full-range plan must emit each row exactly
+// once. This is the regression test for the P0 diagonal-pairing bug.
+func TestSplitBackupKeyBandsCoverFullDateRange(t *testing.T) {
+	// 3 days x 3 key bands, one row per cell: id = day*10+band*100+...
+	// Spread keys across bands [0,300) so band index is NOT the day index.
+	source := &matrixSource{
+		sortKey: &clickhouse.SortKey{Column: "key", Bounds: []string{"0", "100", "200", "300"}},
+		emitted: map[int]int{},
+	}
+	for day := 0; day < 3; day++ {
+		for band := 0; band < 3; band++ {
+			source.rows = append(source.rows, matrixRow{
+				id:      day*3 + band + 1,
+				key:     band*100 + day, // key band uncorrelated to the day
+				created: utcTime(2026, 1, day+1),
+			})
+		}
+	}
+	service := NewService(nil, source, "test-origin", nil)
+	dest := t.TempDir()
+	manifest, err := service.Start(context.Background(), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+		Split: &model.SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Status != model.BackupCompleted {
+		t.Fatalf("unexpected manifest: %+v", manifest)
+	}
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	for _, row := range source.rows {
+		if source.emitted[row.id] != 1 {
+			t.Fatalf("row %d (key %d, day %s) exported %d times, expected exactly once; emitted: %+v",
+				row.id, row.key, row.created.Format("2006-01-02"), source.emitted[row.id], source.emitted)
+		}
+	}
+	// The assembled file must hold all nine rows.
+	store, err := storage.NewStore(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(store.TablePath(manifest.ID, "events"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range source.rows {
+		want := fmt.Sprintf("{\"id\":%d}", row.id)
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("row %d missing from assembled file: %q", row.id, data)
+		}
+	}
+	if manifest.Tables[0].Rows != int64(len(source.rows)) {
+		t.Fatalf("expected %d rows, got %d", len(source.rows), manifest.Tables[0].Rows)
 	}
 }
 

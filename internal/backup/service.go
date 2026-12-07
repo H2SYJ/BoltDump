@@ -280,11 +280,15 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 // The slice dimension is the table's first sorting-key column whenever
 // Source.SliceBounds reports one: the source returns N+1 boundary literals
 // over the user's date range and each slice is the half-open key band
-// [Bounds[i], Bounds[i+1]) with the whole date range kept as a residual
-// filter, so the primary index prunes each slice's granules instead of
-// rescanning the table per date window. Tables without a usable sorting key
-// get nil bounds and fall back to the original date-window slicing
-// (KeyColumn left empty, bands = the hour-aligned date windows).
+// [Bounds[i], Bounds[i+1]) with the WHOLE date range kept as a residual
+// filter — the date window must not be sub-sliced per band. A key band and
+// a date window are independent predicates: unless the key column is
+// perfectly correlated with the date column, pairing window i with band i
+// would silently skip every row in the off-diagonal cells. (The window
+// count still sizes the plan — parts == len(windows) — so SliceHours keeps
+// controlling slice granularity.) Tables without a usable sorting key get
+// nil bounds and fall back to the original date-window slicing (KeyColumn
+// left empty, bands = the hour-aligned date windows).
 func (s *Service) planSlices(ctx context.Context, manifest model.BackupManifest, table *model.TableManifest) error {
 	if len(table.Slices) != 0 {
 		return nil
@@ -296,9 +300,12 @@ func (s *Service) planSlices(ctx context.Context, manifest model.BackupManifest,
 	}
 	table.Slices = make([]model.SliceManifest, 0, len(windows))
 	if sortKey != nil && len(sortKey.Bounds) == len(windows)+1 {
-		for i, w := range windows {
+		for i := range windows {
 			table.Slices = append(table.Slices, model.SliceManifest{
-				Index: i, From: w[0], To: w[1], Status: model.TablePending,
+				// Every key band pairs with the full user date range as the
+				// residual filter, never with windows[i] — key and date are
+				// not assumed correlated.
+				Index: i, From: manifest.DateRange.From, To: manifest.DateRange.To, Status: model.TablePending,
 				KeyColumn: sortKey.Column, KeyFrom: sortKey.Bounds[i], KeyTo: sortKey.Bounds[i+1],
 				// The top band's upper bound is the column maximum: close it
 				// inclusively so rows keyed exactly at the max are exported.
