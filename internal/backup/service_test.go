@@ -145,6 +145,31 @@ func (f *recordingSource) InsertJSONEachRow(context.Context, string, string, io.
 	return nil
 }
 
+// spSource exports one row per call stamped with the local day its export
+// window opens on — how ClickHouse rows actually carry a local DateTime —
+// and answers a Sao Paulo date column so day bounds and routing run in
+// that zone.
+type spSource struct {
+	recordingSource
+	sp *time.Location
+}
+
+func (f *spSource) DateColumn(context.Context, string, string, string) (*clickhouse.DateColumn, error) {
+	return &clickhouse.DateColumn{Base: "DateTime", Zone: f.sp}, nil
+}
+
+func (f *spSource) ExportTable(_ context.Context, database, table string, r *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, exportCall{Database: database, Table: table, Range: r})
+	f.mu.Unlock()
+	day := r.From.In(f.sp).Format("2006-01-02")
+	line := "{\"id\":1,\"created\":\"" + day + "\"}\n"
+	if _, err := io.Copy(dst, strings.NewReader(line)); err != nil {
+		return 0, 0, err
+	}
+	return 1, int64(len(line)), nil
+}
+
 func utcTime(y int, m time.Month, d int) time.Time {
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 }
@@ -242,6 +267,90 @@ func TestSplitBackupExportsDailySlices(t *testing.T) {
 		if _, err := os.Stat(store.SlicePath(manifest.ID, "events", i)); !os.IsNotExist(err) {
 			t.Fatalf("slice %d must not leave a legacy slice file", i)
 		}
+	}
+}
+
+// Sao Paulo skipped its local midnight at 2018-11-04 (clocks jumped
+// 23:59:59 -> 01:00:00). The planner must still advance strictly, opening
+// that day's window at its first surviving local instant (01:00 = 03:00
+// UTC) so a row stamped late on 2018-11-03 cannot slide into it, and every
+// window must join seamlessly. Three slices must produce three day files
+// whose per-day row counts add up to the table total.
+func TestSplitBackupAcrossSkippedMidnightDay(t *testing.T) {
+	sp, err := time.LoadLocation("America/Sao_Paulo")
+	if err != nil {
+		t.Skipf("tzdata unavailable: %v", err)
+	}
+	source := &spSource{sp: sp}
+	service := NewService(nil, source, "test-origin", nil)
+	dest := t.TempDir()
+	manifest, err := service.Start(context.Background(), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: dest,
+		DateRange: &model.DateRange{Column: "created", From: utcTime(2018, 11, 4), To: utcTime(2018, 11, 7)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Status != model.BackupCompleted || !manifest.Restorable() {
+		t.Fatalf("unexpected manifest: %+v", manifest)
+	}
+	table := manifest.Tables[0]
+	if len(table.Slices) != 3 {
+		t.Fatalf("expected 3 slices across the skipped midnight, got %d", len(table.Slices))
+	}
+	if !table.Slices[0].From.Equal(time.Date(2018, 11, 4, 1, 0, 0, 0, sp)) {
+		t.Fatalf("first slice must open at the first valid instant of the skipped-midnight day, got %v", table.Slices[0].From)
+	}
+	for i := 1; i < len(table.Slices); i++ {
+		if !table.Slices[i-1].To.Equal(table.Slices[i].From) {
+			t.Fatalf("slices must be seamless: %+v", table.Slices)
+		}
+	}
+	for _, sl := range table.Slices {
+		if !sl.To.After(sl.From) {
+			t.Fatalf("empty or inverted slice: %+v", sl)
+		}
+	}
+	// The recorded export windows must match the same bounds (concurrent
+	// exports scramble call order, so compare as a set).
+	type window struct{ from, to time.Time }
+	seen := map[window]bool{}
+	source.mu.Lock()
+	for _, call := range source.calls {
+		seen[window{call.Range.From, call.Range.To}] = true
+	}
+	source.mu.Unlock()
+	for _, sl := range table.Slices {
+		if !seen[window{sl.From, sl.To}] {
+			t.Fatalf("export never ran for slice window [%v, %v); calls: %+v", sl.From, sl.To, source.calls)
+		}
+	}
+	// One local-day file per slice, one row each, all three rows accounted
+	// for — the row counts match the same-day/day-before/day-after data.
+	if len(table.DateFiles) != 3 || table.Rows != 3 {
+		t.Fatalf("expected 3 day files and 3 rows, got %+v rows=%d", table.DateFiles, table.Rows)
+	}
+	store, err := storage.NewStore(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var total int64
+	for i, day := range []string{"2018-11-04", "2018-11-05", "2018-11-06"} {
+		entry := table.DateFiles[i]
+		if entry.Date != day || entry.Rows != 1 {
+			t.Fatalf("day file %d must hold one %s row, got %+v", i, day, entry)
+		}
+		data, readErr := os.ReadFile(store.DaySlicePath(manifest.ID, "events", day, i))
+		if readErr != nil {
+			t.Fatalf("day file for %s missing: %v", day, readErr)
+		}
+		if strings.Count(string(data), "\"created\":\""+day+"\"") != 1 {
+			t.Fatalf("day file %s must hold exactly its own row, got %q", entry.File, data)
+		}
+		total += entry.Rows
+	}
+	if total != table.Rows {
+		t.Fatalf("day-file row counts must add up to the table rows: %d != %d", total, table.Rows)
 	}
 }
 

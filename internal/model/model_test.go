@@ -13,7 +13,7 @@ func utc(y int, m time.Month, d int) time.Time { return time.Date(y, m, d, 0, 0,
 func TestSliceWindowsPartition(t *testing.T) {
 	from := utc(2026, 1, 1)
 	to := utc(2026, 1, 4) // exactly three days
-	windows := SliceWindows(from, to, 24, time.UTC)
+	windows := mustWindows(t, from, to, 24, time.UTC)
 	if len(windows) != 3 {
 		t.Fatalf("expected 3 daily windows, got %d", len(windows))
 	}
@@ -37,7 +37,7 @@ func TestSliceWindowsPartition(t *testing.T) {
 }
 
 func TestSliceWindowsPartialLastSlice(t *testing.T) {
-	windows := SliceWindows(utc(2026, 1, 1), utc(2026, 1, 3).Add(12*time.Hour), 24, time.UTC)
+	windows := mustWindows(t, utc(2026, 1, 1), utc(2026, 1, 3).Add(12*time.Hour), 24, time.UTC)
 	if len(windows) != 3 {
 		t.Fatalf("expected 3 windows, got %d", len(windows))
 	}
@@ -50,7 +50,7 @@ func TestSliceWindowsPartialLastSlice(t *testing.T) {
 // Day alignment is anchored at UTC midnight even when the range start is not.
 func TestSliceWindowsAlignsToMidnight(t *testing.T) {
 	from := utc(2026, 1, 1).Add(6 * time.Hour)
-	windows := SliceWindows(from, utc(2026, 1, 4), 24, time.UTC)
+	windows := mustWindows(t, from, utc(2026, 1, 4), 24, time.UTC)
 	if len(windows) < 2 {
 		t.Fatalf("expected multiple windows, got %+v", windows)
 	}

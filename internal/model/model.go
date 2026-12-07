@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -86,13 +87,18 @@ func (c SplitConfig) Valid() error {
 }
 
 // SliceWindows partitions [from, to) into half-open windows of sliceHours,
-// aligned so that 24-hour slices always start at a midnight of the date
-// column's timezone (loc). from/to are whole-day date labels — UTC-midnight
-// carriers — which are first interpreted as instants at loc's midnight, so
-// day slices are calendar days in the column's own timezone, not UTC's.
-// Adjacent windows share exactly one boundary instant, so a row on a
-// boundary belongs to exactly one slice.
-func SliceWindows(from, to time.Time, sliceHours int, loc *time.Location) [][2]time.Time {
+// aligned so that 24-hour slices start at the first valid instant of a
+// calendar day in the date column's timezone (loc). On a spring-forward day
+// whose local midnight does not exist (America/Sao_Paulo 2018-11-04), the
+// bound is that day's first surviving instant (01:00) — never a normalized
+// instant inside the previous day. from/to are whole-day date labels —
+// UTC-midnight carriers — interpreted against loc's days, so day slices are
+// calendar days in the column's own timezone, not UTC's. Adjacent windows
+// share exactly one boundary instant: a row on a boundary belongs to
+// exactly one slice. ctx aborts a pathological loop, and every emitted
+// window asserts strict advance so a calendar that skips a whole local day
+// can never spin the planner.
+func SliceWindows(ctx context.Context, from, to time.Time, sliceHours int, loc *time.Location) ([][2]time.Time, error) {
 	if sliceHours < 1 {
 		sliceHours = DefaultSliceHours
 	}
@@ -102,57 +108,103 @@ func SliceWindows(from, to time.Time, sliceHours int, loc *time.Location) [][2]t
 	start := sliceBound(from, loc)
 	end := sliceBound(to, loc)
 	var windows [][2]time.Time
+	appendWindow := func(w [2]time.Time) error {
+		// A window that does not advance would re-emit the same boundary
+		// forever; the bound helpers below guarantee progress, and this
+		// assert turns any future calendar regression into an error instead
+		// of a stall.
+		if len(windows) > 0 && !w[0].After(windows[len(windows)-1][0]) {
+			return fmt.Errorf("slice window does not advance: %v -> %v", windows[len(windows)-1][0], w[0])
+		}
+		windows = append(windows, w)
+		return nil
+	}
 	if sliceHours%24 == 0 {
 		// Day-aligned slices step by calendar days so a DST shift inside the
-		// range cannot drift the boundaries off loc's midnight.
+		// range cannot drift the boundaries off loc's day starts.
 		days := sliceHours / 24
 		for cur := start; cur.Before(end); {
-			next := nextLocalMidnight(cur, days)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			next := nextLocalDayBound(cur, days)
 			if next.After(end) {
 				next = end
 			}
-			windows = append(windows, [2]time.Time{cur, next})
+			if err := appendWindow([2]time.Time{cur, next}); err != nil {
+				return nil, err
+			}
 			cur = next
 		}
-		return windows
+		return windows, nil
 	}
 	step := time.Duration(sliceHours) * time.Hour
 	for cur := start; cur.Before(end); {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		next := cur.Add(step)
 		if next.After(end) {
 			next = end
 		}
-		windows = append(windows, [2]time.Time{cur, next})
+		if err := appendWindow([2]time.Time{cur, next}); err != nil {
+			return nil, err
+		}
 		cur = next
 	}
-	return windows
+	return windows, nil
 }
 
-// localMidnight interprets a UTC-midnight date label (carrying a calendar
-// day, not an instant) as that calendar day's midnight instant in loc.
-func localMidnight(label time.Time, loc *time.Location) time.Time {
-	y, m, d := label.UTC().Date()
-	return time.Date(y, m, d, 0, 0, 0, 0, loc)
+// firstInstantOfLocalDay returns the first valid instant of the local day
+// (y, m, d) in loc. When the nominal midnight does not exist, time.Date
+// normalizes the wall clock into the previous day (Sao Paulo 2018-11-04
+// 00:00 becomes 2018-11-03 23:00): the first valid instant is a step or two
+// later, and stepping forward in 15-minute hops reaches it. A whole skipped
+// local day (Apia 2011-12-30) lands on the next existing day's first
+// instant, which is still strictly after the previous bound.
+func firstInstantOfLocalDay(y int, m time.Month, d int, loc *time.Location) time.Time {
+	cand := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	for !localDateAtOrAfter(cand, y, m, d) {
+		cand = cand.Add(15 * time.Minute)
+	}
+	return cand
+}
+
+// localDateAtOrAfter reports whether t's local calendar date is the target
+// day or already past it (which is how an over-normalized or whole-day skip
+// resolves).
+func localDateAtOrAfter(t time.Time, y int, m time.Month, d int) bool {
+	cy, cm, cd := t.Date()
+	if cy != y {
+		return cy > y
+	}
+	if cm != m {
+		return cm > m
+	}
+	return cd >= d
 }
 
 // sliceBound resolves one range bound. A whole-day label (a UTC midnight,
 // the only shape the UI and NormalizeLegacy produce) names a calendar day
-// and is interpreted at loc's midnight; any other instant is already a
-// precise boundary and is kept as-is.
+// and is interpreted as that day's first valid instant in loc; any other
+// instant is already a precise boundary and is kept as-is.
 func sliceBound(t time.Time, loc *time.Location) time.Time {
 	u := t.UTC()
 	if u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0 {
-		return localMidnight(t, loc)
+		y, m, d := u.Date()
+		return firstInstantOfLocalDay(y, m, d, loc)
 	}
 	return t
 }
 
-// nextLocalMidnight returns the instant days calendar days after t's local
-// midnight in its own location. Adding a fixed duration would drift off
-// midnight across a DST boundary; AddDate does not.
-func nextLocalMidnight(t time.Time, days int) time.Time {
+// nextLocalDayBound returns the first valid instant of the local day that
+// is `days` calendar days after the local day containing t, in t's own
+// location. Adding a fixed duration would drift off day bounds across a DST
+// shift; stepping calendar days and then resolving the first valid instant
+// does not — even when that instant is not midnight.
+func nextLocalDayBound(t time.Time, days int) time.Time {
 	y, m, d := t.Date()
-	return time.Date(y, m, d+days, 0, 0, 0, 0, t.Location())
+	return firstInstantOfLocalDay(y, m, d+days, t.Location())
 }
 
 func (r *DateRange) Enabled() bool {
@@ -184,7 +236,9 @@ func (r *DateRange) Valid() error {
 // new semantics for backups: one day is that column zone's natural day, not
 // a UTC day. Callers feed the returned instants to the export predicate.
 func (r *DateRange) LocalBounds(loc *time.Location) (from, to time.Time) {
-	return localMidnight(r.From, loc), localMidnight(r.To, loc)
+	fy, fm, fd := r.From.UTC().Date()
+	ty, tm, td := r.To.UTC().Date()
+	return firstInstantOfLocalDay(fy, fm, fd, loc), firstInstantOfLocalDay(ty, tm, td, loc)
 }
 
 func utcMidnight(t time.Time) bool {

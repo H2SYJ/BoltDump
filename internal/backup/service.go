@@ -330,7 +330,10 @@ func (s *Service) planSlices(ctx context.Context, manifest model.BackupManifest,
 	}
 	table.Layout = model.DayLayout
 	rng := toClickHouseRange(manifest.DateRange, dc)
-	windows := model.SliceWindows(manifest.DateRange.From, manifest.DateRange.To, manifest.Split.SliceHours, dc.Zone)
+	windows, err := model.SliceWindows(ctx, manifest.DateRange.From, manifest.DateRange.To, manifest.Split.SliceHours, dc.Zone)
+	if err != nil {
+		return fmt.Errorf("plan slices for %s: %w", table.Name, err)
+	}
 	sortKey, err := s.Source.SliceBounds(ctx, manifest.Database, table.Name, rng, len(windows))
 	if err != nil {
 		return err
