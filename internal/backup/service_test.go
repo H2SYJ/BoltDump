@@ -18,7 +18,17 @@ import (
 	"github.com/H2SYJ/BoltDump/internal/storage"
 )
 
+// sliceFallback gives test sources the default SliceBounds answer: no
+// usable sorting key, so the planner exercises date-window slicing. Tests
+// for sort-key slicing embed it too but override the method.
+type sliceFallback struct{}
+
+func (sliceFallback) SliceBounds(context.Context, string, string, *clickhouse.DateRange, int) (*clickhouse.SortKey, error) {
+	return nil, nil
+}
+
 type fakeSource struct {
+	sliceFallback
 	interrupted bool
 }
 
@@ -80,6 +90,7 @@ type exportCall struct {
 // recordingSource exports one fixed row per call and records every date
 // range it was asked for, so tests can assert exact slice windows.
 type recordingSource struct {
+	sliceFallback
 	mu       sync.Mutex
 	calls    []exportCall
 	failNext error
@@ -351,6 +362,7 @@ func TestSplitDisabledUsesWholeRangeExport(t *testing.T) {
 // failCall-th export (1-based) which fails — deterministic failure injection
 // for serial (concurrency 1) slice runs.
 type flakyCountSource struct {
+	sliceFallback
 	mu       sync.Mutex
 	data     string
 	calls    []exportCall
@@ -467,6 +479,7 @@ func TestResumeAfterManualStopReexportsOnlyUnfinishedTables(t *testing.T) {
 }
 
 type cancelAfterFirstSource struct {
+	sliceFallback
 	fakeSource
 	data    string
 	cancel  func()
@@ -568,6 +581,7 @@ func TestManualStopDuringSplitKeepsCompletedSlices(t *testing.T) {
 // count, then invokes a cancel hook and reports the context as canceled —
 // modeling the ClickHouse query dropping out when its context is canceled.
 type cancelAfterCountSource struct {
+	sliceFallback
 	mu          sync.Mutex
 	data        string
 	calls       []exportCall
@@ -749,6 +763,7 @@ func TestSlicePersistFailureFallsBackToPending(t *testing.T) {
 // state of that slice cannot be persisted — fault injection for the
 // slice-commit ordering.
 type persistBreakSource struct {
+	sliceFallback
 	data string
 	dest string
 	once sync.Once
@@ -863,6 +878,7 @@ func TestConcurrentStopInterruptsInFlightSlices(t *testing.T) {
 // slow queries in flight at stop time; the cancel hook fires once the
 // concurrency window is full.
 type blockingSliceSource struct {
+	sliceFallback
 	mu       sync.Mutex
 	inflight int
 	calls    []exportCall
@@ -1005,6 +1021,7 @@ func TestSplitAndWholeExportShareRowMultiset(t *testing.T) {
 // for a whole-range export, producing different byte layouts for the same
 // logical rows.
 type orderedSource struct {
+	sliceFallback
 	mu    sync.Mutex
 	rows  []string
 	calls []exportCall
@@ -1109,5 +1126,94 @@ func TestProgressCountsVerifiedSlicesInTotal(t *testing.T) {
 			t.Fatalf("total must include verified slices from the start: event %+v (all: %+v)", p, events)
 		}
 		break
+	}
+}
+
+// keySource overrides SliceBounds with real sort-key boundaries so the
+// planner can exercise the sort-key slicing path.
+type keySource struct {
+	recordingSource
+	sortKey *clickhouse.SortKey
+	err     error
+}
+
+func (k *keySource) SliceBounds(context.Context, string, string, *clickhouse.DateRange, int) (*clickhouse.SortKey, error) {
+	return k.sortKey, k.err
+}
+
+// When the source reports sort-key bounds, the planner slices each date
+// window into key bands: every slice records its half-open key band and the
+// export call carries it as a leading key predicate alongside the residual
+// date window.
+func TestSplitBackupPrefersSortKeySlices(t *testing.T) {
+	source := &keySource{sortKey: &clickhouse.SortKey{
+		Column: "id", Bounds: []string{"0", "1000", "2000", "3000"},
+	}}
+	service := NewService(nil, source, "test-origin", nil)
+	dest := t.TempDir()
+	manifest, err := service.Start(context.Background(), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Status != model.BackupCompleted {
+		t.Fatalf("unexpected manifest: %+v", manifest)
+	}
+	slices := manifest.Tables[0].Slices
+	if len(slices) != 3 {
+		t.Fatalf("expected 3 key-band slices, got %d", len(slices))
+	}
+	wantBands := [][2]string{{"0", "1000"}, {"1000", "2000"}, {"2000", "3000"}}
+	for i, s := range slices {
+		if s.KeyColumn != "id" || s.KeyFrom != wantBands[i][0] || s.KeyTo != wantBands[i][1] {
+			t.Fatalf("slice %d missing key band: %+v", i, s)
+		}
+		if s.Status != model.TableCompleted {
+			t.Fatalf("slice %d not completed: %+v", i, s)
+		}
+	}
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	seen := map[string]bool{}
+	for _, call := range source.calls {
+		if call.Range == nil || call.Range.Key == nil {
+			t.Fatalf("slice export must carry a key range: %+v", call.Range)
+		}
+		if call.Range.Key.Column != "id" {
+			t.Fatalf("unexpected key column: %+v", call.Range.Key)
+		}
+		seen[call.Range.Key.From+"|"+call.Range.Key.To] = true
+	}
+	for _, band := range wantBands {
+		if !seen[band[0]+"|"+band[1]] {
+			t.Fatalf("missing export for band %v; calls: %+v", band, source.calls)
+		}
+	}
+}
+
+// A source without a usable sort key (nil bounds) keeps the original
+// day-window slicing — every slice spans a full day and carries no key band.
+func TestSplitBackupFallsBackWithoutSortKey(t *testing.T) {
+	source := &keySource{}
+	service := NewService(nil, source, "test-origin", nil)
+	dest := t.TempDir()
+	manifest, err := service.Start(context.Background(), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range manifest.Tables[0].Slices {
+		if s.KeyColumn != "" {
+			t.Fatalf("date-window slices must not carry a key band: %+v", s)
+		}
+	}
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	for _, call := range source.calls {
+		if call.Range.Key != nil {
+			t.Fatalf("fallback export must not send a key range: %+v", call.Range.Key)
+		}
 	}
 }

@@ -2,6 +2,7 @@ package clickhouse
 
 import (
 	"bufio"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -26,6 +27,7 @@ type Source interface {
 	ListTables(context.Context, string) ([]string, error)
 	CreateStatement(context.Context, string, string) (string, error)
 	ExportTable(context.Context, string, string, *DateRange, io.Writer) (int64, int64, error)
+	SliceBounds(context.Context, string, string, *DateRange, int) (*SortKey, error)
 	ExistingTables(context.Context, string) (map[string]bool, error)
 	Execute(context.Context, string) error
 	InsertJSONEachRow(context.Context, string, string, io.Reader) error
@@ -35,6 +37,30 @@ type DateRange struct {
 	Column string
 	From   time.Time
 	To     time.Time
+	// Key, when set, prepends a sort-key band predicate to the WHERE clause:
+	// the backup planner derives it from system.tables.sorting_key so the
+	// primary index prunes each slice's granules, while Column/From/To stays
+	// the residual filter. The bounds are pre-rendered ClickHouse literals
+	// persisted on the slice manifest, so a resumed task reproduces the
+	// identical predicate without re-reading metadata.
+	Key *KeyRange
+}
+
+// KeyRange is one slice's half-open band on the table's first sorting-key
+// column. From/To hold bound literals exactly as SliceBounds rendered them
+// (quoted strings/dates or bare numerals), never raw values.
+type KeyRange struct {
+	Column string
+	From   string
+	To     string
+}
+
+// SortKey carries a table's first sorting-key column and the ordered slice
+// boundary literals computed by SliceBounds: len(Bounds) is parts+1 and each
+// adjacent pair is one slice's [from, to) band.
+type SortKey struct {
+	Column string
+	Bounds []string
 }
 
 // Param is a connection-level key/value pair sent with every request of its
@@ -281,7 +307,10 @@ func quoteIdentifier(value string) string {
 }
 
 func quoteLiteral(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+	// Backslashes escape first: a literal 'a\b' must keep its byte value,
+	// not become a CH escape sequence. Single quotes then escape as \'.
+	v := strings.ReplaceAll(value, "\\", "\\\\")
+	return "'" + strings.ReplaceAll(v, "'", "\\'") + "'"
 }
 
 var identifierRE = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
@@ -462,8 +491,8 @@ func qualified(db, table string) (string, error) {
 	return quoteIdentifier(db) + "." + quoteIdentifier(table), nil
 }
 
-func (c *Client) request(ctx context.Context, query string, body io.Reader) (*http.Response, error) {
-	resp, err := c.roundtrip(ctx, query, body)
+func (c *Client) request(ctx context.Context, query string, body io.Reader, export bool) (*http.Response, error) {
+	resp, err := c.roundtrip(ctx, query, body, export)
 	if err == nil {
 		return resp, nil
 	}
@@ -475,11 +504,11 @@ func (c *Client) request(ctx context.Context, query string, body io.Reader) (*ht
 	var failure *paramFailure
 	if errors.As(err, &failure) && c.exclude(failure.key) {
 		if body == nil {
-			return c.roundtrip(ctx, query, nil)
+			return c.roundtrip(ctx, query, nil, export)
 		}
 		if seeker, ok := body.(io.Seeker); ok {
 			if _, seekErr := seeker.Seek(0, io.SeekStart); seekErr == nil {
-				return c.roundtrip(ctx, query, body)
+				return c.roundtrip(ctx, query, body, export)
 			}
 		}
 	}
@@ -496,13 +525,26 @@ type paramFailure struct {
 func (f *paramFailure) Error() string { return f.err.Error() }
 func (f *paramFailure) Unwrap() error { return f.err }
 
-func (c *Client) roundtrip(ctx context.Context, query string, body io.Reader) (*http.Response, error) {
+func (c *Client) roundtrip(ctx context.Context, query string, body io.Reader, export bool) (*http.Response, error) {
 	u := *c.baseURL
 	q := u.Query()
 	for _, p := range c.activeParams() {
 		q.Set(p.Key, p.Value)
 	}
-	q.Set("wait_end_of_query", "1")
+	if export {
+		// Streaming export: wait_end_of_query is deliberately absent so the
+		// server sends rows as it computes them and transfer overlaps
+		// computation. compress=1 asks the server to gzip the body — the
+		// reader side inflates it transparently (see decodedBody), so the
+		// bytes written to disk stay plain .jsonl while the wire shrinks.
+		// Only remote endpoints pay for compression; localhost traffic gains
+		// nothing from it.
+		if c.remoteEndpoint() {
+			q.Set("compress", "1")
+		}
+	} else {
+		q.Set("wait_end_of_query", "1")
+	}
 	q.Set("query", query)
 	u.RawQuery = q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), body)
@@ -510,6 +552,11 @@ func (c *Client) roundtrip(ctx context.Context, query string, body io.Reader) (*
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	if export && c.remoteEndpoint() {
+		// Set explicitly (not via the transport's automatic negotiation) so
+		// the gzip framing is deterministic and decoded by decodedBody below.
+		req.Header.Set("Accept-Encoding", "gzip")
+	}
 	if c.username != "" {
 		req.SetBasicAuth(c.username, c.password)
 	}
@@ -530,7 +577,14 @@ func (c *Client) roundtrip(ctx context.Context, query string, body io.Reader) (*
 		// separate resource guard for malformed or unbounded HTTP responses;
 		// never present a partial (potentially unredactable) body as complete.
 		const maxDiagnostic = 8 << 20
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxDiagnostic+1))
+		bodyReader, decErr := decodedBody(resp)
+		if decErr != nil {
+			return nil, fmt.Errorf("ClickHouse HTTP %d：错误正文解码失败", resp.StatusCode)
+		}
+		if bodyReader != resp.Body {
+			defer bodyReader.Close()
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(bodyReader, maxDiagnostic+1))
 		if readErr != nil {
 			return nil, fmt.Errorf("ClickHouse HTTP %d：错误正文未完整接收", resp.StatusCode)
 		}
@@ -546,11 +600,50 @@ func (c *Client) roundtrip(ctx context.Context, query string, body io.Reader) (*
 	return resp, nil
 }
 
+// remoteEndpoint reports whether the connection targets a non-loopback
+// host. Export compression is only worth its CPU cost when the wire between
+// the client and the server is a real network.
+func (c *Client) remoteEndpoint() bool {
+	host := strings.ToLower(c.baseURL.Hostname())
+	return host != "" && host != "localhost" && host != "127.0.0.1" && host != "::1"
+}
+
+// decodedBody unwraps a gzip-framed response body. Requests set
+// Accept-Encoding explicitly rather than relying on the transport's
+// automatic negotiation, so decompression is this side's own job: the
+// returned reader inflates the stream while Close still releases both
+// layers. An uncompressed body is returned unchanged.
+func decodedBody(resp *http.Response) (io.ReadCloser, error) {
+	if !strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		return resp.Body, nil
+	}
+	gz, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	return struct {
+		io.Reader
+		io.Closer
+	}{Reader: gz, Closer: multiCloser{gz, resp.Body}}, nil
+}
+
+type multiCloser []io.Closer
+
+func (m multiCloser) Close() error {
+	var first error
+	for _, c := range m {
+		if err := c.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
 func (c *Client) queryJSONLines(ctx context.Context, query string, decode func([]byte) error) error {
 	if c.baseURL.Scheme == "clickhouse" {
 		return c.nativeMetadata(ctx, query, decode)
 	}
-	resp, err := c.request(ctx, query+" FORMAT JSONEachRow", nil)
+	resp, err := c.request(ctx, query+" FORMAT JSONEachRow", nil, false)
 	if err != nil {
 		return err
 	}
@@ -637,19 +730,33 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 		if predErr != nil {
 			return 0, 0, predErr
 		}
+		if dateRange.Key != nil {
+			keyPredicate, keyErr := dateRange.Key.predicate()
+			if keyErr != nil {
+				return 0, 0, keyErr
+			}
+			predicate = keyPredicate + " AND " + predicate
+		}
 		query += " WHERE " + predicate
 	}
 	if c.baseURL.Scheme == "clickhouse" {
 		return c.nativeExport(ctx, query, destination)
 	}
 	query += " FORMAT JSONEachRow"
-	resp, err := c.request(ctx, query, nil)
+	resp, err := c.request(ctx, query, nil, true)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer resp.Body.Close()
+	source, err := decodedBody(resp)
+	if err != nil {
+		return 0, 0, fmt.Errorf("decode compressed export stream: %w", err)
+	}
+	if source != resp.Body {
+		defer source.Close()
+	}
 	var rows, bytes int64
-	reader := bufio.NewReaderSize(resp.Body, 64*1024)
+	reader := bufio.NewReaderSize(source, 64*1024)
 	buffer := make([]byte, 64*1024)
 	for {
 		n, readErr := reader.Read(buffer)
@@ -687,7 +794,7 @@ func (c *Client) CountRows(ctx context.Context, db, table string) (int64, error)
 	if c.baseURL.Scheme == "clickhouse" {
 		return c.nativeCount(ctx, name)
 	}
-	resp, err := c.request(ctx, "SELECT count() FROM "+name+" FORMAT TabSeparated", nil)
+	resp, err := c.request(ctx, "SELECT count() FROM "+name+" FORMAT TabSeparated", nil, false)
 	if err != nil {
 		return 0, err
 	}
@@ -719,7 +826,7 @@ func (c *Client) Execute(ctx context.Context, query string) error {
 			return c.nativeError(db.Exec(ctx, query))
 		})
 	}
-	resp, err := c.request(ctx, query, nil)
+	resp, err := c.request(ctx, query, nil, false)
 	if err != nil {
 		return err
 	}
@@ -736,7 +843,7 @@ func (c *Client) InsertJSONEachRow(ctx context.Context, database, table string, 
 	if c.baseURL.Scheme == "clickhouse" {
 		return c.nativeInsert(ctx, database, table, qualifiedName, source)
 	}
-	resp, err := c.request(ctx, "INSERT INTO "+qualifiedName+" FORMAT JSONEachRow", source)
+	resp, err := c.request(ctx, "INSERT INTO "+qualifiedName+" FORMAT JSONEachRow", source, false)
 	if err != nil {
 		return err
 	}

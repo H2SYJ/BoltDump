@@ -34,6 +34,9 @@ func (f *conflictSource) CreateStatement(context.Context, string, string) (strin
 func (f *conflictSource) ExportTable(context.Context, string, string, *clickhouse.DateRange, io.Writer) (int64, int64, error) {
 	return 0, 0, nil
 }
+func (f *conflictSource) SliceBounds(context.Context, string, string, *clickhouse.DateRange, int) (*clickhouse.SortKey, error) {
+	return nil, nil
+}
 func (f *conflictSource) ExistingTables(context.Context, string) (map[string]bool, error) {
 	return f.existing, nil
 }

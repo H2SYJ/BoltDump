@@ -204,9 +204,16 @@ type BackupRequest struct {
 	Split       *SplitConfig `json:"split,omitempty"`
 }
 
-// SliceManifest records one table slice (a half-open time window). Completed
-// slices carry their sha256 so a resume can verify and skip them; the table's
-// final file is the concatenation of its slices in index order.
+// SliceManifest records one table slice. Its primary extent is a half-open
+// band on the table's first sorting-key column (KeyColumn/KeyFrom/KeyTo,
+// populated when the source reports a usable sorting key) — persisting the
+// rendered bound literals here is what lets a resume reproduce the identical
+// index-pruning predicate without re-reading table metadata. From/To keep
+// the user's date window, applied as a residual filter inside every slice;
+// without a sorting key the slice degenerates to a pure date window
+// (KeyColumn empty), preserving the pre-optimization behavior. Completed
+// slices carry their sha256 so a resume can verify and skip them; the
+// table's final file is the concatenation of its slices in index order.
 type SliceManifest struct {
 	Digest      string      `json:"sha256"`
 	File        string      `json:"file"`
@@ -216,6 +223,9 @@ type SliceManifest struct {
 	Bytes       int64       `json:"bytes"`
 	From        time.Time   `json:"from"`
 	To          time.Time   `json:"to"`
+	KeyColumn   string      `json:"keyColumn,omitempty"`
+	KeyFrom     string      `json:"keyFrom,omitempty"`
+	KeyTo       string      `json:"keyTo,omitempty"`
 	StartedAt   time.Time   `json:"startedAt,omitempty"`
 	CompletedAt time.Time   `json:"completedAt,omitempty"`
 }

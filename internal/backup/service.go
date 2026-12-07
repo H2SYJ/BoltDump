@@ -193,11 +193,16 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			if table.Status == model.TableCompleted {
 				continue
 			}
-			s.planSlices(manifest, table)
+			if err := s.planSlices(ctx, manifest, table); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+						return s.interrupted(ctx, store, manifest, err)
+				}
+				return s.failed(store, manifest, table, fmt.Errorf("plan slices for %s: %w", table.Name, err))
+			}
 			for i := range table.Slices {
 				slice := &table.Slices[i]
 				total++
-				logging.Default().Debugf(module, "切片计划 %s 分片 %d [%s, %s)", table.Name, slice.Index+1, sliceBoundLabel(slice.From), sliceBoundLabel(slice.To))
+				logging.Default().Debugf(module, "切片计划 %s 分片 %d %s", table.Name, slice.Index+1, sliceRangeLabel(slice))
 				if slice.Status == model.TableCompleted && s.sliceDigestOK(store, manifest.ID, table.Name, slice) {
 					done++
 					continue
@@ -268,21 +273,46 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 	return manifest, nil
 }
 
-// planSlices materializes a table's half-open slice windows once. A resume
-// finds the plan already persisted and keeps it, so every resume exports the
-// identical [from, to) windows — no boundary can shift between attempts.
-func (s *Service) planSlices(manifest model.BackupManifest, table *model.TableManifest) {
+// planSlices materializes a table's slice plan once. A resume finds the
+// plan already persisted and keeps it, so every resume exports the identical
+// bands — no boundary can shift between attempts.
+//
+// The slice dimension is the table's first sorting-key column whenever
+// Source.SliceBounds reports one: the source returns N+1 boundary literals
+// over the user's date range and each slice is the half-open key band
+// [Bounds[i], Bounds[i+1]) with the whole date range kept as a residual
+// filter, so the primary index prunes each slice's granules instead of
+// rescanning the table per date window. Tables without a usable sorting key
+// get nil bounds and fall back to the original date-window slicing
+// (KeyColumn left empty, bands = the hour-aligned date windows).
+func (s *Service) planSlices(ctx context.Context, manifest model.BackupManifest, table *model.TableManifest) error {
 	if len(table.Slices) != 0 {
-		return
+		return nil
 	}
 	windows := model.SliceWindows(manifest.DateRange.From, manifest.DateRange.To, manifest.Split.SliceHours)
+	sortKey, err := s.Source.SliceBounds(ctx, manifest.Database, table.Name, toClickHouseRange(manifest.DateRange), len(windows))
+	if err != nil {
+		return err
+	}
 	table.Slices = make([]model.SliceManifest, 0, len(windows))
+	if sortKey != nil && len(sortKey.Bounds) == len(windows)+1 {
+		for i, w := range windows {
+			table.Slices = append(table.Slices, model.SliceManifest{
+				Index: i, From: w[0], To: w[1], Status: model.TablePending,
+				KeyColumn: sortKey.Column, KeyFrom: sortKey.Bounds[i], KeyTo: sortKey.Bounds[i+1],
+				File: filepath.ToSlash(filepath.Join("tables", storage.SliceName(table.Name, i))),
+			})
+		}
+		logging.Default().Infof(module, "表 %s 使用排序键 %s 分片（%d 片）", table.Name, sortKey.Column, len(windows))
+		return nil
+	}
 	for i, w := range windows {
 		table.Slices = append(table.Slices, model.SliceManifest{
 			Index: i, From: w[0], To: w[1], Status: model.TablePending,
 			File: filepath.ToSlash(filepath.Join("tables", storage.SliceName(table.Name, i))),
 		})
 	}
+	return nil
 }
 
 // sliceDigestOK re-verifies a persisted completed slice. A missing file or a
@@ -435,7 +465,7 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 			logging.Default().Debugf(module, "分片完成 %s 分片 %d/%d [%s, %s)：%d 行 / %s，耗时 %s",
 				table.Name, slice.Index+1, len(table.Slices), sliceBoundLabel(slice.From), sliceBoundLabel(slice.To), rows, humanBytes(bytes), slice.CompletedAt.Sub(slice.StartedAt).Round(time.Millisecond))
 			s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: *done, Total: total,
-				Message: fmt.Sprintf("分片 %d/%d 已导出 [%s, %s)", slice.Index+1, len(table.Slices), sliceBoundLabel(slice.From), sliceBoundLabel(slice.To))})
+				Message: fmt.Sprintf("分片 %d/%d 已导出 %s", slice.Index+1, len(table.Slices), sliceRangeLabel(slice))})
 		}(slice)
 	}
 	wg.Wait()
@@ -460,6 +490,9 @@ func (s *Service) exportSlice(ctx context.Context, store *storage.Store, manifes
 		return 0, 0, "", fmt.Errorf("open partial slice file: %w", err)
 	}
 	rng := &clickhouse.DateRange{Column: manifest.DateRange.Column, From: slice.From, To: slice.To}
+	if slice.KeyColumn != "" {
+		rng.Key = &clickhouse.KeyRange{Column: slice.KeyColumn, From: slice.KeyFrom, To: slice.KeyTo}
+	}
 	h := sha256.New()
 	rows, bytes, exportErr := s.Source.ExportTable(ctx, manifest.Database, table, rng, io.MultiWriter(part, h))
 	if exportErr == nil {
@@ -471,7 +504,7 @@ func (s *Service) exportSlice(ctx context.Context, store *storage.Store, manifes
 	}
 	if exportErr != nil {
 		_ = os.Remove(partPath)
-		return rows, bytes, "", fmt.Errorf("export %s slice [%s, %s): %w", table, sliceBoundLabel(slice.From), sliceBoundLabel(slice.To), exportErr)
+		return rows, bytes, "", fmt.Errorf("export %s slice %s: %w", table, sliceRangeLabel(&slice), exportErr)
 	}
 	if err := os.Rename(partPath, store.SlicePath(manifest.ID, table, slice.Index)); err != nil {
 		return 0, 0, "", fmt.Errorf("commit %s slice %d: %w", table, slice.Index, err)
@@ -555,6 +588,17 @@ func (s *Service) assembleTable(ctx context.Context, store *storage.Store, manif
 		_ = os.Remove(store.SlicePartPath(manifest.ID, table.Name, slice.Index))
 	}
 	return nil
+}
+
+// sliceRangeLabel renders a slice's extent for progress and error messages:
+// the sorting-key band when the plan uses one (`key:[a, b)` plus the date
+// residual window), otherwise the plain date window.
+func sliceRangeLabel(s *model.SliceManifest) string {
+	window := "[" + sliceBoundLabel(s.From) + ", " + sliceBoundLabel(s.To) + ")"
+	if s.KeyColumn == "" {
+		return window
+	}
+	return fmt.Sprintf("%s∈[%s, %s) %s", s.KeyColumn, s.KeyFrom, s.KeyTo, window)
 }
 
 // sliceBoundLabel renders a window bound for progress and error messages.

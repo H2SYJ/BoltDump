@@ -1,0 +1,422 @@
+package clickhouse
+
+import (
+	"compress/gzip"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+)
+
+// boundsTestServer emulates the ClickHouse HTTP endpoint for SliceBounds:
+// it answers the sorting-key metadata query with sortingKey, the key
+// column's type with colType, the date column's type with dateType, the
+// timezone probe, min/max bound queries from the minMax map, and quantile
+// queries from quantiles (keyed by the toString(arrayJoin(quantiles(...)))
+// prefix). Every captured query is appended to queries.
+func boundsTestServer(t *testing.T, sortingKey, colType, dateType string, minMax map[string]string, quantiles map[string]string) (*httptest.Server, *[]string) {
+	t.Helper()
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		queries = append(queries, q)
+		switch {
+		case strings.HasPrefix(q, "SELECT sorting_key AS v FROM system.tables"):
+			fmt.Fprintf(w, `{"v":%q}`+"\n", sortingKey)
+		case strings.Contains(q, "system.columns") && strings.Contains(q, `'created'`):
+			fmt.Fprintf(w, `{"type":%q}`+"\n", dateType)
+		case strings.Contains(q, "system.columns"):
+			fmt.Fprintf(w, `{"type":%q}`+"\n", colType)
+		case strings.HasPrefix(q, "SELECT timeZone()"):
+			fmt.Fprint(w, `{"tz":"UTC"}`+"\n")
+		default:
+			matched := false
+			for prefix, v := range minMax {
+				if strings.Contains(q, prefix) {
+					fmt.Fprintf(w, `{"v":%q}`+"\n", v)
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				for prefix, v := range quantiles {
+					if strings.Contains(q, prefix) {
+						fmt.Fprintf(w, `{"v":%q}`+"\n", v)
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				fmt.Fprint(w, "")
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &queries
+}
+
+func dayRangeForBounds() *DateRange {
+	return &DateRange{Column: "created", From: utcDate(2026, 1, 1), To: utcDate(2026, 1, 4)}
+}
+
+// An integer sorting key produces parts+1 boundaries by dividing
+// [min, max] into equal steps, each rendered as a bare numeric literal —
+// quoting would turn the band predicate into a string comparison and the
+// primary index would stop pruning.
+func TestSliceBoundsIntegerKey(t *testing.T) {
+	srv, queries := boundsTestServer(t, "id", "UInt64", "DateTime",
+		map[string]string{"min(`id`)": "0", "max(`id`)": "3000"}, nil)
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := client.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key == nil || key.Column != "id" || len(key.Bounds) != 4 {
+		t.Fatalf("unexpected bounds: %+v", key)
+	}
+	want := []string{"0", "1000", "2000", "3000"}
+	for i, b := range key.Bounds {
+		if b != want[i] {
+			t.Fatalf("bound %d: got %q want %q", i, b, want[i])
+		}
+	}
+	// Bound queries carry the residual date filter so slices reflect the
+	// exported window, not the whole table.
+	joined := strings.Join(*queries, " ")
+	if !strings.Contains(joined, "`created` >= '2026-01-01") {
+		t.Fatalf("bound queries missing residual date filter: %s", joined)
+	}
+}
+
+// A Date sorting key divides by day numbers and renders 'YYYY-MM-DD'
+// literals — the Date column's own literal shape.
+func TestSliceBoundsDateKey(t *testing.T) {
+	srv, _ := boundsTestServer(t, "created", "Date", "Date",
+		map[string]string{"min(toInt32(`created`))": "20454", "max(toInt32(`created`))": "20457"}, nil) // 2026-01-01..2026-01-04
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := client.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// span 3 days / 2 parts: floor step 1 + remainder 1 goes to the first
+	// slice, so the interior boundary lands on day 20456 (2026-01-03).
+	want := []string{"'2026-01-01'", "'2026-01-03'", "'2026-01-04'"}
+	if len(key.Bounds) != 3 {
+		t.Fatalf("unexpected bounds: %+v", key.Bounds)
+	}
+	for i, b := range key.Bounds {
+		if b != want[i] {
+			t.Fatalf("bound %d: got %q want %q", i, b, want[i])
+		}
+	}
+}
+
+// A DateTime sorting key divides by epoch seconds and renders full
+// 'YYYY-MM-DD HH:MM:SS' literals (the column zone resolves seconds at
+// comparison time, so the text is always UTC-instant aligned).
+func TestSliceBoundsDateTimeKey(t *testing.T) {
+	// 2026-01-01 00:00:00 UTC = 1767225600; +3 days.
+	srv, _ := boundsTestServer(t, "created", "DateTime", "DateTime",
+		map[string]string{"min(toInt64(`created`))": "1767225600", "max(toInt64(`created`))": "1767484800"}, nil)
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := client.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"'2026-01-01 00:00:00'", "'2026-01-02 12:00:00'", "'2026-01-04 00:00:00'"}
+	for i, b := range key.Bounds {
+		if b != want[i] {
+			t.Fatalf("bound %d: got %q want %q", i, b, want[i])
+		}
+	}
+}
+
+// String sorting keys cannot be divided arithmetically: bounds come from
+// exact min/max plus interior quantiles at the slice fractions, all
+// rendered as quoted literals.
+func TestSliceBoundsStringKeyUsesQuantiles(t *testing.T) {
+	srv, queries := boundsTestServer(t, "name", "String", "DateTime",
+		map[string]string{"min(`name`)": "aaa", "max(`name`)": "zzz"},
+		map[string]string{"quantiles(0.5)": "mid"})
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := client.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"'aaa'", "'mid'", "'zzz'"}
+	for i, b := range key.Bounds {
+		if b != want[i] {
+			t.Fatalf("bound %d: got %q want %q", i, b, want[i])
+		}
+	}
+	if !strings.Contains(strings.Join(*queries, " "), "quantiles(0.5)(`name`)") {
+		t.Fatalf("expected interior quantile query: %v", *queries)
+	}
+}
+
+// Tables without a usable sorting key — tuple(), expression keys, or no
+// system.tables row — return nil so the planner falls back to date
+// slicing.
+func TestSliceBoundsFallbacks(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		key   string
+		found bool
+	}{
+		{"empty sorting key", "", true},
+		{"tuple()", "tuple()", true},
+		{"expression key", "toDate(created)", true},
+		{"table not in system.tables", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.found {
+				return // covered by the dedicated server below
+			}
+			srv, _ := boundsTestServer(t, tc.key, "UInt64", "DateTime",
+				map[string]string{"min(`id`)": "0", "max(`id`)": "9"}, nil)
+			client, err := NewClient(Config{URL: srv.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			key, err := client.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if key != nil {
+				t.Fatalf("expected nil sort key for %q, got %+v", tc.key, key)
+			}
+		})
+	}
+
+	// No row at all (table absent from system.tables): dedicated server.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "")
+	}))
+	defer srv.Close()
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := client.SliceBounds(context.Background(), "qa", "ghost", dayRangeForBounds(), 3)
+	if err != nil || key != nil {
+		t.Fatalf("expected nil sort key, got %+v, %v", key, err)
+	}
+}
+
+// An empty (or NULL-only) table reports no min bound; the caller must see
+// nil, not a degenerate boundary set.
+func TestSliceBoundsEmptyTable(t *testing.T) {
+	srv, _ := boundsTestServer(t, "id", "UInt64", "DateTime", nil, nil)
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := client.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 3)
+	if err != nil || key != nil {
+		t.Fatalf("expected nil sort key, got %+v, %v", key, err)
+	}
+}
+
+// The band predicate must be half-open on the key with bare numeric
+// bounds untouched, so adjacent slices tile [from, to) with no overlap.
+func TestKeyRangePredicate(t *testing.T) {
+	p, err := (&KeyRange{Column: "id", From: "0", To: "1000"}).predicate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p != "`id` >= 0 AND `id` < 1000" {
+		t.Fatalf("unexpected predicate: %s", p)
+	}
+	p, err = (&KeyRange{Column: "name", From: "'a'", To: "'m'"}).predicate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p != "`name` >= 'a' AND `name` < 'm'" {
+		t.Fatalf("unexpected predicate: %s", p)
+	}
+	for _, bad := range []KeyRange{
+		{Column: "id % 10", From: "0", To: "1"},
+		{Column: "id", From: "", To: "1"},
+		{Column: "id", From: "0; DROP TABLE x", To: "1"},
+	} {
+		if _, err := bad.predicate(); err == nil {
+			t.Fatalf("expected rejection for %+v", bad)
+		}
+	}
+}
+
+// A ranged export carrying a Key band emits `key >= a AND key < b AND
+// <date predicate>` — the index predicate leads so granule pruning applies.
+func TestExportPrependsKeyBand(t *testing.T) {
+	srv, query := exportTestServer(t, "DateTime", "UTC")
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := dayRangeForBounds()
+	r.Key = &KeyRange{Column: "id", From: "0", To: "1000"}
+	if _, _, err := client.ExportTable(context.Background(), "qa", "events", r, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	want := "`id` >= 0 AND `id` < 1000 AND `created` >= '2026-01-01 00:00:00'"
+	if !strings.Contains(*query, want) {
+		t.Fatalf("export query missing key band: %s", *query)
+	}
+}
+
+// Export requests stream: wait_end_of_query must be absent (metadata
+// queries keep it), and remote endpoints must ask for server compression.
+func TestExportRequestStreamingAndCompression(t *testing.T) {
+	var exportQuery, metaQuery url.Values
+	var exportEncoding string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if strings.HasPrefix(q.Get("query"), "SELECT type FROM system.columns") {
+			metaQuery = q
+			fmt.Fprint(w, `{"type":"DateTime"}`+"\n")
+			return
+		}
+		if strings.HasPrefix(q.Get("query"), "SELECT timeZone()") {
+			metaQuery = q
+			fmt.Fprint(w, `{"tz":"UTC"}`+"\n")
+			return
+		}
+		exportQuery = q
+		exportEncoding = r.Header.Get("Accept-Encoding")
+		fmt.Fprint(w, "{\"id\":1}\n")
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Route the "remote" host at the local test server: remoteEndpoint()
+	// must see a non-loopback hostname to enable compression.
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, _, _ := net.SplitHostPort(addr)
+			if host == "clickhouse.example.com" {
+				addr = srv.Listener.Addr().String()
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	}
+	client.http.Transport = transport
+	client.baseURL.Host = "clickhouse.example.com:8123"
+
+	_, _, err = client.ExportTable(context.Background(), "qa", "events", dayRangeForBounds(), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exportQuery.Get("wait_end_of_query") != "" {
+		t.Fatalf("export request must not wait for query end: %s", exportQuery.Encode())
+	}
+	if exportQuery.Get("compress") != "1" {
+		t.Fatalf("remote export must request server compression: %s", exportQuery.Encode())
+	}
+	if exportEncoding != "gzip" {
+		t.Fatalf("remote export must accept gzip: %q", exportEncoding)
+	}
+	if metaQuery.Get("wait_end_of_query") != "1" {
+		t.Fatalf("metadata query must keep wait_end_of_query: %s", metaQuery.Encode())
+	}
+}
+
+// A compressed export stream is transparently inflated: the destination
+// receives plain JSONL while the wire carries gzip bytes.
+func TestExportDecodesGzipBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		if strings.HasPrefix(q, "SELECT type FROM system.columns") {
+			fmt.Fprint(w, `{"type":"DateTime"}`+"\n")
+			return
+		}
+		if strings.HasPrefix(q, "SELECT timeZone()") {
+			fmt.Fprint(w, `{"tz":"UTC"}`+"\n")
+			return
+		}
+		if r.URL.Query().Get("compress") != "1" || r.Header.Get("Accept-Encoding") != "gzip" {
+			w.WriteHeader(500)
+			fmt.Fprint(w, "compression not negotiated")
+			return
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		gz := gzip.NewWriter(w)
+		fmt.Fprint(gz, "{\"id\":1}\n{\"id\":2}\n")
+		gz.Close()
+	}))
+	defer srv.Close()
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, srv.Listener.Addr().String())
+		},
+	}
+	client.http.Transport = transport
+	client.baseURL.Host = "clickhouse.example.com:8123"
+	var buf strings.Builder
+	rows, bytes, err := client.ExportTable(context.Background(), "qa", "events", dayRangeForBounds(), &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows != 2 || buf.String() != "{\"id\":1}\n{\"id\":2}\n" {
+		t.Fatalf("decoded body mismatch: rows=%d bytes=%d body=%q", rows, bytes, buf.String())
+	}
+}
+
+// Loopback endpoints skip compression: local traffic gains nothing from
+// gzip and the request must stay uncompressed.
+func TestExportSkipsCompressionOnLoopback(t *testing.T) {
+	var exportQuery url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if strings.HasPrefix(q.Get("query"), "SELECT") && strings.Contains(q.Get("query"), "system.columns") {
+			fmt.Fprint(w, `{"type":"DateTime"}`+"\n")
+			return
+		}
+		if strings.HasPrefix(q.Get("query"), "SELECT timeZone()") {
+			fmt.Fprint(w, `{"tz":"UTC"}`+"\n")
+			return
+		}
+		exportQuery = q
+		fmt.Fprint(w, "")
+	}))
+	defer srv.Close()
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := client.ExportTable(context.Background(), "qa", "events", dayRangeForBounds(), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if exportQuery.Get("compress") != "" {
+		t.Fatalf("loopback export must not request compression: %s", exportQuery.Encode())
+	}
+	if exportQuery.Get("wait_end_of_query") != "" {
+		t.Fatalf("export must still stream on loopback: %s", exportQuery.Encode())
+	}
+}
