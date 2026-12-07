@@ -15,7 +15,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestProfilesAcrossRestart(t *testing.T) {
@@ -86,32 +85,66 @@ func assertTables(t *testing.T, a *App, db string, ok bool) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 }
-func TestJournalRestart(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "events.json")
-	now := time.Now()
-	if err := storage.AtomicWriteJSON(path, []event{{now.AddDate(0, 0, -31), "旧", "已过期"}, {now.AddDate(0, 0, -29), "保留", "成功"}}); err != nil {
-		t.Fatal(err)
-	}
-	var j journal
-	if err := j.open(path); err != nil {
+
+// 操作日志改走分级日志文件：error 原文（含长信息）进入日志文件，但
+// 密码 / token 等凭据必须被 SafeReason 脱敏，且 events.json 不再写入。
+func TestJournalLogFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	a, err := New()
+	if err != nil {
 		t.Fatal(err)
 	}
 	long := strings.Repeat("x", 2048)
-	for i := 0; i < 2; i++ {
-		j.record("连接", errors.New(long+" clickhouse://test:private@localhost/db token=private"))
+	a.journal.record("连接", errors.New(long+" clickhouse://test:private@localhost/db token=private"))
+	a.journal.record("配置", nil)
+	entries := a.journal.list()
+	if len(entries) != 2 || entries[0].Category != "连接" || entries[1].Message != "成功" {
+		t.Fatalf("journal entries: %+v", entries)
 	}
-	var restarted journal
-	if err := restarted.open(path); err != nil {
+	logsDir := filepath.Join(dir, "BoltDump", "logs")
+	files, err := os.ReadDir(logsDir)
+	if err != nil || len(files) != 1 || !strings.HasPrefix(files[0].Name(), "boltdump-") {
+		t.Fatalf("log file: %v %v", files, err)
+	}
+	data, err := os.ReadFile(filepath.Join(logsDir, files[0].Name()))
+	if err != nil {
 		t.Fatal(err)
 	}
-	rows := restarted.list()
-	if len(rows) != 3 || rows[0].Category != "保留" {
-		t.Fatal("retention")
+	text := string(data)
+	if !strings.Contains(text, long) || !strings.Contains(text, "error | 连接") {
+		t.Fatal("lost error detail or wrong format")
 	}
-	for _, r := range rows[1:] {
-		if !strings.Contains(r.Message, long) || strings.Contains(r.Message, "private") {
-			t.Fatal("lost or unsafe error detail")
+	if strings.Contains(text, "private") || strings.Contains(text, "private") {
+		t.Fatal("credentials leaked into log file")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "BoltDump", "events.json")); !os.IsNotExist(err) {
+		t.Fatal("events.json must not be written anymore")
+	}
+	w := httptest.NewRecorder()
+	a.api(w, httptest.NewRequest("GET", "/api/logs?level=info&limit=50", nil))
+	if w.Code != 200 {
+		t.Fatalf("logs api: %d %s", w.Code, w.Body.String())
+	}
+	var page struct {
+		Events []struct {
+			Level, Category, Message string
 		}
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Events) == 0 || page.Events[0].Level == "debug" {
+		t.Fatalf("info page must not expose debug rows: %+v", page.Events)
+	}
+	found := false
+	for _, e := range page.Events {
+		if e.Message == "成功" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("recorded info entry missing from logs api")
 	}
 }
 func TestLegacyScheduleMigration(t *testing.T) {

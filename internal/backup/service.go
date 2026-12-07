@@ -15,9 +15,14 @@ import (
 	"time"
 
 	"github.com/H2SYJ/BoltDump/internal/clickhouse"
+	"github.com/H2SYJ/BoltDump/internal/logging"
 	"github.com/H2SYJ/BoltDump/internal/model"
 	"github.com/H2SYJ/BoltDump/internal/storage"
 )
+
+// module tags every backup-related log line so the UI's module filter can
+// scope a task's timeline without depending on message wording.
+const module = "备份"
 
 type Progress struct {
 	ID      string
@@ -91,6 +96,7 @@ func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model
 			return model.BackupManifest{}, err
 		}
 	}
+	logging.Default().Infof(module, "开始备份 %s：%d 张表 -> %s（任务 %s）", request.Database, len(request.Tables), request.Destination, request.ID)
 	manifest := model.BackupManifest{
 		Version: 1, ID: request.ID, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 		Database: request.Database, Source: s.Source.Name(), Origin: s.origin, Destination: request.Destination,
@@ -143,6 +149,7 @@ func (s *Service) Resume(ctx context.Context, destination, id string) (model.Bac
 	}
 	s.TablesLock()
 	defer s.TablesUnlock()
+	logging.Default().Infof(module, "续接备份 %s：%d 张表 -> %s", manifest.Database, len(manifest.Tables), manifest.Destination)
 	manifest.Status = model.BackupRunning
 	manifest.Error = ""
 	manifest.UpdatedAt = time.Now().UTC()
@@ -154,6 +161,7 @@ func (s *Service) Resume(ctx context.Context, destination, id string) (model.Bac
 
 func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.BackupManifest) (model.BackupManifest, error) {
 	split := manifest.Split != nil && manifest.Split.Enabled && manifest.DateRange.Enabled()
+	runStarted := time.Now()
 	done := 0
 	for _, table := range manifest.Tables {
 		if table.Status != model.TableCompleted {
@@ -189,6 +197,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			for i := range table.Slices {
 				slice := &table.Slices[i]
 				total++
+				logging.Default().Debugf(module, "切片计划 %s 分片 %d [%s, %s)", table.Name, slice.Index+1, sliceBoundLabel(slice.From), sliceBoundLabel(slice.To))
 				if slice.Status == model.TableCompleted && s.sliceDigestOK(store, manifest.ID, table.Name, slice) {
 					done++
 					continue
@@ -250,6 +259,12 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		return manifest, err
 	}
 	s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Done: done, Total: total, Message: "备份完成"})
+	var totalRows, totalBytes int64
+	for _, t := range manifest.Tables {
+		totalRows += t.Rows
+		totalBytes += t.Bytes
+	}
+	logging.Default().Infof(module, "备份完成（任务 %s）：%d 张表，%d 行 / %s，总耗时 %s", manifest.ID, len(manifest.Tables), totalRows, humanBytes(totalBytes), time.Since(runStarted).Round(time.Second))
 	return manifest, nil
 }
 
@@ -319,6 +334,7 @@ func (s *Service) exportWhole(ctx context.Context, store *storage.Store, manifes
 	table.Status = model.TableCompleted
 	table.CompletedAt = time.Now().UTC()
 	manifest.UpdatedAt = time.Now().UTC()
+	logging.Default().Debugf(module, "整表导出完成 %s：%d 行 / %s，耗时 %s", table.Name, rows, humanBytes(bytes), table.CompletedAt.Sub(table.StartedAt).Round(time.Millisecond))
 	return store.SaveManifest(*manifest)
 }
 
@@ -416,6 +432,8 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 				return
 			}
 			*done++
+			logging.Default().Debugf(module, "分片完成 %s 分片 %d/%d [%s, %s)：%d 行 / %s，耗时 %s",
+				table.Name, slice.Index+1, len(table.Slices), sliceBoundLabel(slice.From), sliceBoundLabel(slice.To), rows, humanBytes(bytes), slice.CompletedAt.Sub(slice.StartedAt).Round(time.Millisecond))
 			s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: *done, Total: total,
 				Message: fmt.Sprintf("分片 %d/%d 已导出 [%s, %s)", slice.Index+1, len(table.Slices), sliceBoundLabel(slice.From), sliceBoundLabel(slice.To))})
 		}(slice)
@@ -528,6 +546,7 @@ func (s *Service) assembleTable(ctx context.Context, store *storage.Store, manif
 	table.Status = model.TableCompleted
 	table.CompletedAt = time.Now().UTC()
 	manifest.UpdatedAt = time.Now().UTC()
+	logging.Default().Debugf(module, "分片合并完成 %s：%d 行 / %s，耗时 %s", table.Name, rows, humanBytes(bytes), table.CompletedAt.Sub(table.StartedAt).Round(time.Millisecond))
 	if err := store.SaveManifest(*manifest); err != nil {
 		return fmt.Errorf("persist completed table %s: %w", table.Name, err)
 	}
@@ -542,6 +561,21 @@ func (s *Service) assembleTable(ctx context.Context, store *storage.Store, manif
 // Midnight-aligned instants (whole-day boundaries) show as a plain date;
 // intra-day slice boundaries keep their time-of-day so sub-day granularity
 // progress is distinguishable.
+// humanBytes renders a byte count for log lines (the UI has its own
+// formatting; this one is compact and stable for the file log).
+func humanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGT"[exp])
+}
+
 func sliceBoundLabel(t time.Time) string {
 	u := t.UTC()
 	if u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0 {
@@ -568,6 +602,7 @@ func (s *Service) interrupted(ctx context.Context, store *storage.Store, manifes
 	manifest.UpdatedAt = time.Now().UTC()
 	_ = store.SaveManifest(manifest)
 	s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Message: manifest.Error})
+	logging.Default().Warnf(module, "备份中断（任务 %s）：%s", manifest.ID, clickhouse.SafeReason(manifest.Error))
 	return manifest, err
 }
 
@@ -579,6 +614,7 @@ func (s *Service) failed(store *storage.Store, manifest model.BackupManifest, ta
 	manifest.UpdatedAt = time.Now().UTC()
 	_ = store.SaveManifest(manifest)
 	s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Message: err.Error()})
+	logging.Default().Errorf(module, "备份失败（任务 %s）表 %s：%s", manifest.ID, table.Name, clickhouse.SafeReason(err.Error()))
 	return manifest, err
 }
 

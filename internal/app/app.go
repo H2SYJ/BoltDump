@@ -7,15 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/H2SYJ/BoltDump/internal/backup"
 	"github.com/H2SYJ/BoltDump/internal/clickhouse"
+	"github.com/H2SYJ/BoltDump/internal/logging"
 	"github.com/H2SYJ/BoltDump/internal/model"
 	"github.com/H2SYJ/BoltDump/internal/restore"
 	"github.com/H2SYJ/BoltDump/internal/scheduler"
@@ -40,6 +43,7 @@ type runningTask struct {
 
 type App struct {
 	journal   journal
+	log       *logging.Logger
 	cfg       Config
 	path      string
 	mu        sync.RWMutex
@@ -124,9 +128,16 @@ func New() (*App, error) {
 	if e = a.initProfiles(); e != nil {
 		return nil, e
 	}
-	if e = a.journal.open(filepath.Join(filepath.Dir(a.path), "events.json")); e != nil {
-		return nil, e
+	// 分级文件日志：与 config.json 同目录的 logs\boltdump-YYYYMMDD.log，
+	// 按日滚动、保留 30 天。旧的 events.json 停止写入、原样保留；界面
+	// 操作日志改读日志文件并按级别过滤。
+	if logger, e := logging.Open(filepath.Join(filepath.Dir(a.path), "logs")); e == nil {
+		a.log = logger
+		logging.SetDefault(logger)
+	} else {
+		log.Printf("无法初始化日志目录: %v", e)
 	}
+	logging.Default().Infof("应用", "启动：配置 %s，日志目录 %s", a.path, filepath.Join(filepath.Dir(a.path), "logs"))
 	a.sched = scheduler.New(func(ctx context.Context, schedule model.Schedule) (err error) {
 		defer func() { a.journal.record("定时备份", err) }()
 		if !a.operation.TryLock() {
@@ -220,6 +231,7 @@ func (a *App) Start() (string, error) {
 	return "http://" + host, nil
 }
 func (a *App) Stop(ctx context.Context) error {
+	logging.Default().Infof("应用", "正在停止")
 	a.cancel()
 	a.sched.Stop()
 	return a.server.Shutdown(ctx)
@@ -247,13 +259,16 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		case "/api/config":
 			return cfg.sanitized(true), nil
 		case "/api/logs":
-			return a.journal.list(), nil
+			q := r.URL.Query()
+			limit, _ := strconv.Atoi(q.Get("limit"))
+			before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
+			return a.log.Tail(limit, logging.ParseLevel(q.Get("level")), before), nil
 		case "/api/status":
 			a.mu.RLock()
 			progress := a.progress
 			schedules := a.sched.List()
 			a.mu.RUnlock()
-			out := map[string]any{"progress": progress, "busy": progress != "", "schedules": schedules, "destination": cfg.Destination, "historyVersion": storage.HistoryVersion()}
+			out := map[string]any{"progress": progress, "busy": progress != "", "schedules": schedules, "destination": cfg.Destination, "historyVersion": storage.HistoryVersion(), "logs": a.log.LatestSignature()}
 			if task := a.currentTask(); task != nil {
 				out["task"] = map[string]any{"kind": task.kind, "source": task.source}
 			}
