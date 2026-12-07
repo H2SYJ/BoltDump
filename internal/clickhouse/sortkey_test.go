@@ -146,29 +146,64 @@ func TestSliceBoundsDateTimeKey(t *testing.T) {
 	}
 }
 
-// String sorting keys cannot be divided arithmetically: bounds come from
-// exact min/max plus interior quantiles at the slice fractions, all
-// rendered as quoted literals.
-func TestSliceBoundsStringKeyUsesQuantiles(t *testing.T) {
-	srv, queries := boundsTestServer(t, "name", "String", "DateTime",
-		map[string]string{"min(`name`)": "aaa", "max(`name`)": "zzz"},
-		map[string]string{"quantiles(0.5)": "mid"})
+// String sorting keys cannot be divided arithmetically, and ClickHouse's
+// quantiles() rejects String arguments (ILLEGAL_TYPE_OF_ARGUMENT): bounds
+// come from exact min/max plus interior points sampled by row rank — one
+// count() then a single UNION ALL of ORDER BY key LIMIT 1 OFFSET branches,
+// all rendered as quoted literals in rank order.
+func TestSliceBoundsStringKeySamplesByRank(t *testing.T) {
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		queries = append(queries, q)
+		switch {
+		case strings.HasPrefix(q, "SELECT sorting_key AS v FROM system.tables"):
+			fmt.Fprint(w, `{"v":"name"}`+"\n")
+		case strings.Contains(q, "system.columns") && strings.Contains(q, `'name'`):
+			fmt.Fprint(w, `{"type":"String"}`+"\n")
+		case strings.Contains(q, "system.columns") && strings.Contains(q, `'created'`):
+			fmt.Fprint(w, `{"type":"DateTime"}`+"\n")
+		case strings.HasPrefix(q, "SELECT timeZone()"):
+			fmt.Fprint(w, `{"tz":"UTC"}`+"\n")
+		case strings.Contains(q, "count()"):
+			fmt.Fprint(w, `{"v":"400"}`+"\n")
+		case strings.Contains(q, "min(`name`)"):
+			fmt.Fprint(w, `{"v":"aaa"}`+"\n")
+		case strings.Contains(q, "max(`name`)"):
+			fmt.Fprint(w, `{"v":"zzz"}`+"\n")
+		case strings.Contains(q, "UNION ALL"):
+			// parts=4 -> offsets 100,200,300 -> ordered sample i=1,2,3
+			fmt.Fprint(w, `{"v":"bee","i":1}`+"\n"+`{"v":"cee","i":2}`+"\n"+`{"v":"dee","i":3}`+"\n")
+		default:
+			fmt.Fprint(w, "")
+		}
+	}))
+	defer srv.Close()
 	client, err := NewClient(Config{URL: srv.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := client.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 2)
+	key, err := client.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 4)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"'aaa'", "'mid'", "'zzz'"}
+	want := []string{"'aaa'", "'bee'", "'cee'", "'dee'", "'zzz'"}
+	if len(key.Bounds) != len(want) {
+		t.Fatalf("unexpected bounds: %+v", key.Bounds)
+	}
 	for i, b := range key.Bounds {
 		if b != want[i] {
 			t.Fatalf("bound %d: got %q want %q", i, b, want[i])
 		}
 	}
-	if !strings.Contains(strings.Join(*queries, " "), "quantiles(0.5)(`name`)") {
-		t.Fatalf("expected interior quantile query: %v", *queries)
+	joined := strings.Join(queries, " ")
+	if strings.Contains(joined, "quantile") {
+		t.Fatalf("string keys must not use quantiles: %s", joined)
+	}
+	for _, off := range []string{"OFFSET 100", "OFFSET 200", "OFFSET 300"} {
+		if !strings.Contains(joined, off) {
+			t.Fatalf("expected sample offset %s in: %s", off, joined)
+		}
 	}
 }
 
@@ -331,8 +366,13 @@ func TestExportRequestStreamingAndCompression(t *testing.T) {
 	if exportQuery.Get("wait_end_of_query") != "" {
 		t.Fatalf("export request must not wait for query end: %s", exportQuery.Encode())
 	}
-	if exportQuery.Get("compress") != "1" {
+	// enable_http_compression requests a gzip-framed HTTP body; compress=1
+	// would be ClickHouse's internal block compression instead.
+	if exportQuery.Get("enable_http_compression") != "1" {
 		t.Fatalf("remote export must request server compression: %s", exportQuery.Encode())
+	}
+	if exportQuery.Get("compress") != "" {
+		t.Fatalf("internal block compression must not be enabled: %s", exportQuery.Encode())
 	}
 	if exportEncoding != "gzip" {
 		t.Fatalf("remote export must accept gzip: %q", exportEncoding)
@@ -355,7 +395,7 @@ func TestExportDecodesGzipBody(t *testing.T) {
 			fmt.Fprint(w, `{"tz":"UTC"}`+"\n")
 			return
 		}
-		if r.URL.Query().Get("compress") != "1" || r.Header.Get("Accept-Encoding") != "gzip" {
+		if r.URL.Query().Get("enable_http_compression") != "1" || r.Header.Get("Accept-Encoding") != "gzip" {
 			w.WriteHeader(500)
 			fmt.Fprint(w, "compression not negotiated")
 			return
@@ -388,6 +428,80 @@ func TestExportDecodesGzipBody(t *testing.T) {
 	}
 }
 
+// A mid-stream query failure cannot surface as an HTTP status — the 200
+// was already sent — so ClickHouse appends the exception to the body. The
+// export must fail instead of counting a truncated slice as success, in
+// both tail shapes: a one-key {"exception": "..."} record and plain text.
+func TestExportFailsOnMidStreamException(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tail string
+	}{
+		{"json exception", `{"exception":"Code: 60: Table missing"}` + "\n"},
+		{"plain text", "Code: 81: Database 'x' doesn't exist\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := exportErrServer(t, "{\"id\":1}\n"+tc.tail)
+			client, err := NewClient(Config{URL: srv.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var buf strings.Builder
+			_, _, err = client.ExportTable(context.Background(), "qa", "events", dayRangeForBounds(), &buf)
+			if err == nil {
+				t.Fatalf("mid-stream exception must fail the export; body: %q", buf.String())
+			}
+			if !strings.Contains(err.Error(), "中断") {
+				t.Fatalf("expected interruption error, got %v", err)
+			}
+		})
+	}
+}
+
+// A stream cut inside a row (no trailing newline) is truncation, not an
+// empty-but-successful export.
+func TestExportFailsOnTruncatedLastLine(t *testing.T) {
+	srv := exportErrServer(t, "{\"id\":1}\n{\"id\":2")
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	_, _, err = client.ExportTable(context.Background(), "qa", "events", dayRangeForBounds(), &buf)
+	if err == nil || !strings.Contains(err.Error(), "截断") {
+		t.Fatalf("truncated tail must fail the export, got %v", err)
+	}
+}
+
+// The top key band closes inclusively: [from, to] with <= keeps rows whose
+// key equals the column maximum instead of dropping them from every slice.
+func TestKeyRangeInclusiveEnd(t *testing.T) {
+	p, err := (&KeyRange{Column: "id", From: "0", To: "3000", EndInclusive: true}).predicate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p != "`id` >= 0 AND `id` <= 3000" {
+		t.Fatalf("unexpected predicate: %s", p)
+	}
+}
+
+func exportErrServer(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		switch {
+		case strings.Contains(q, "system.columns"):
+			fmt.Fprint(w, `{"type":"DateTime"}`+"\n")
+		case strings.HasPrefix(q, "SELECT timeZone()"):
+			fmt.Fprint(w, `{"tz":"UTC"}`+"\n")
+		default:
+			fmt.Fprint(w, body)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
 // Loopback endpoints skip compression: local traffic gains nothing from
 // gzip and the request must stay uncompressed.
 func TestExportSkipsCompressionOnLoopback(t *testing.T) {
@@ -413,7 +527,7 @@ func TestExportSkipsCompressionOnLoopback(t *testing.T) {
 	if _, _, err := client.ExportTable(context.Background(), "qa", "events", dayRangeForBounds(), io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if exportQuery.Get("compress") != "" {
+	if exportQuery.Get("enable_http_compression") != "" || exportQuery.Get("compress") != "" {
 		t.Fatalf("loopback export must not request compression: %s", exportQuery.Encode())
 	}
 	if exportQuery.Get("wait_end_of_query") != "" {

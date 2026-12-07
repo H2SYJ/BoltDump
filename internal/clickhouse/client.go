@@ -2,6 +2,7 @@ package clickhouse
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -46,18 +47,23 @@ type DateRange struct {
 	Key *KeyRange
 }
 
-// KeyRange is one slice's half-open band on the table's first sorting-key
-// column. From/To hold bound literals exactly as SliceBounds rendered them
-// (quoted strings/dates or bare numerals), never raw values.
+// KeyRange is one slice's band on the table's first sorting-key column.
+// From/To hold bound literals exactly as SliceBounds rendered them (quoted
+// strings/dates or bare numerals), never raw values. Bands are half-open
+// (key >= From AND key < To) so adjacent slices cannot overlap; the slice
+// covering the column maximum sets EndInclusive (key <= To) because an
+// exclusive upper bound would drop every row whose key equals the maximum.
 type KeyRange struct {
-	Column string
-	From   string
-	To     string
+	Column       string
+	From         string
+	To           string
+	EndInclusive bool
 }
 
 // SortKey carries a table's first sorting-key column and the ordered slice
 // boundary literals computed by SliceBounds: len(Bounds) is parts+1 and each
-// adjacent pair is one slice's [from, to) band.
+// adjacent pair is one slice's band — [from, to) for interior slices,
+// [from, to] for the last one so the maximum key is not dropped.
 type SortKey struct {
 	Column string
 	Bounds []string
@@ -534,13 +540,14 @@ func (c *Client) roundtrip(ctx context.Context, query string, body io.Reader, ex
 	if export {
 		// Streaming export: wait_end_of_query is deliberately absent so the
 		// server sends rows as it computes them and transfer overlaps
-		// computation. compress=1 asks the server to gzip the body — the
-		// reader side inflates it transparently (see decodedBody), so the
-		// bytes written to disk stay plain .jsonl while the wire shrinks.
-		// Only remote endpoints pay for compression; localhost traffic gains
-		// nothing from it.
+		// computation. enable_http_compression=1 asks the server to gzip the
+		// HTTP response body (compress=1 would be ClickHouse's internal block
+		// compression, not gzip framing); the reader side inflates it
+		// transparently (see decodedBody), so the bytes written to disk stay
+		// plain .jsonl while the wire shrinks. Only remote endpoints pay for
+		// compression; localhost traffic gains nothing from it.
 		if c.remoteEndpoint() {
-			q.Set("compress", "1")
+			q.Set("enable_http_compression", "1")
 		}
 	} else {
 		q.Set("wait_end_of_query", "1")
@@ -755,34 +762,68 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 	if source != resp.Body {
 		defer source.Close()
 	}
-	var rows, bytes int64
+	var rows, written int64
 	reader := bufio.NewReaderSize(source, 64*1024)
-	buffer := make([]byte, 64*1024)
+	var lastLine []byte
 	for {
-		n, readErr := reader.Read(buffer)
-		if n > 0 {
-			written, writeErr := destination.Write(buffer[:n])
-			bytes += int64(written)
-			for _, b := range buffer[:written] {
-				if b == '\n' {
-					rows++
+		line, readErr := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			n, writeErr := destination.Write(line)
+			written += int64(n)
+			if line[len(line)-1] == '\n' {
+				rows++
+				if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+					lastLine = append(lastLine[:0], trimmed...)
 				}
 			}
 			if writeErr != nil {
-				return rows, bytes, writeErr
+				return rows, written, writeErr
 			}
-			if written != n {
-				return rows, bytes, io.ErrShortWrite
+			if n != len(line) {
+				return rows, written, io.ErrShortWrite
 			}
 		}
 		if errors.Is(readErr, io.EOF) {
+			if len(line) > 0 {
+				// JSONEachRow terminates every row with a newline; a trailing
+				// partial line means the stream was cut mid-row.
+				return rows, written, errors.New("ClickHouse 流式响应在最后一行中途截断")
+			}
 			break
 		}
 		if readErr != nil {
-			return rows, bytes, readErr
+			return rows, written, readErr
 		}
 	}
-	return rows, bytes, nil
+	// Without wait_end_of_query the server reports 200 before computing, so a
+	// query that fails mid-export ends its stream with an exception instead
+	// of a status code. Detect that tail rather than count the failed stream
+	// as a successful slice: the exception is either a one-key {"exception":
+	// "..."} record or plain error text, never a valid data row.
+	if len(lastLine) > 0 {
+		var probe map[string]json.RawMessage
+		if err := json.Unmarshal(lastLine, &probe); err != nil {
+			return rows, written, fmt.Errorf("ClickHouse 流式响应在 %d 行后中断：%s", rows, tailSnippet(lastLine))
+		}
+		if len(probe) == 1 {
+			var msg string
+			if raw, ok := probe["exception"]; ok && json.Unmarshal(raw, &msg) == nil && msg != "" {
+				return rows, written, fmt.Errorf("ClickHouse 流式响应在 %d 行后中断：%s", rows, c.safeMessage(msg))
+			}
+		}
+	}
+	return rows, written, nil
+}
+
+// tailSnippet caps a non-JSON stream tail for error text without leaking a
+// large payload into the toast.
+func tailSnippet(line []byte) string {
+	const max = 512
+	s := string(line)
+	if len(s) > max {
+		s = s[:max] + "…"
+	}
+	return s
 }
 
 // CountRows observes the named target, not the backup or staging table.

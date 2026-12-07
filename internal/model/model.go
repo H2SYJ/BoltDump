@@ -226,6 +226,10 @@ type SliceManifest struct {
 	KeyColumn   string      `json:"keyColumn,omitempty"`
 	KeyFrom     string      `json:"keyFrom,omitempty"`
 	KeyTo       string      `json:"keyTo,omitempty"`
+	// KeyEndInclusive marks the band whose upper bound is the column
+	// maximum: it must compare with <= rather than < or rows whose key
+	// equals the maximum would be dropped from every slice.
+	KeyEndInclusive bool `json:"keyEndInclusive,omitempty"`
 	StartedAt   time.Time   `json:"startedAt,omitempty"`
 	CompletedAt time.Time   `json:"completedAt,omitempty"`
 }

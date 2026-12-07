@@ -32,12 +32,12 @@ const (
 	keyFloat               // Float*/Decimal*: float64 interval math, bare literals
 	keyDateDays            // Date/Date32: toInt32 days, 'YYYY-MM-DD' literals
 	keyDateSeconds         // DateTime (any zone): toInt64 epoch seconds, 'YYYY-MM-DD HH:MM:SS' literals
-	keyText                // everything else: quantiles + toString, quoted literals
+	keyText                // everything else: min/max + ordered offset sample, quoted literals
 )
 
 // boundKind classifies an unwrapped type for boundary computation.
 // DateTime64 stays text: its subsecond precision does not survive an
-// epoch-integer round trip, so its bounds come from quantiles.
+// epoch-integer round trip, so its bounds come from rank sampling.
 func boundKind(unwrapped string) keyKind {
 	switch baseDateType(unwrapped) {
 	case "Date", "Date32":
@@ -163,7 +163,7 @@ func (c *Client) queryStringColumn(ctx context.Context, query string) ([]string,
 // Bounds are restricted to the date range so slice sizes reflect the rows
 // actually exported, not the whole table's key space. Integer and date keys
 // divide [min, max] arithmetically; Float/Decimal keys divide on float64;
-// all other types use quantiles over the filtered column. Boundary literals
+// all other types are sampled by rank (see sampledBounds). Boundary literals
 // are exact at the band ends: interior points may repeat (a skewed or
 // low-cardinality column), which yields empty slices but never lost or
 // duplicated rows.
@@ -222,7 +222,7 @@ func (c *Client) residualPredicate(ctx context.Context, database, table string, 
 
 // keyBounds produces parts+1 ordered literals. Numeric and date kinds take
 // the metadata-index-only [min, max] and divide it evenly; text kinds fetch
-// min/max plus interior quantiles at 1/parts..(parts-1)/parts.
+// min/max plus interior points sampled at row ranks total/parts apart.
 func (c *Client) keyBounds(ctx context.Context, database, table, col string, kind keyKind, filter string, parts int) ([]string, error) {
 	name, err := qualified(database, table)
 	if err != nil {
@@ -231,7 +231,7 @@ func (c *Client) keyBounds(ctx context.Context, database, table, col string, kin
 	key := quoteIdentifier(col)
 	where := " WHERE " + filter
 	if kind == keyText {
-		return c.quantileBounds(ctx, name, key, where, parts)
+		return c.sampledBounds(ctx, name, key, where, parts)
 	}
 	return c.intervalBounds(ctx, name, key, where, kind, parts)
 }
@@ -313,12 +313,17 @@ func (c *Client) intervalBounds(ctx context.Context, name, key, where string, ki
 	return out, nil
 }
 
-// quantileBounds renders boundaries for kinds without ordered arithmetic:
-// exact min/max for the band ends plus interior quantiles over the filtered
-// rows. toString normalizes every type to the literal form its column parses
-// back from (strings need no escaping handling here: JSONEachRow already
-// delivers the raw value, and boundLiteral re-escapes for SQL).
-func (c *Client) quantileBounds(ctx context.Context, name, key, where string, parts int) ([]string, error) {
+// sampledBounds renders boundaries for kinds without ordered arithmetic:
+// exact min/max for the band ends plus interior points sampled by rank. The
+// quantile family (quantiles, quantileExact, ...) rejects String arguments
+// with ILLEGAL_TYPE_OF_ARGUMENT, so text keys cannot use it; instead one
+// count() fixes the row offsets and a single UNION ALL of (SELECT ... ORDER
+// BY key LIMIT 1 OFFSET o) branches fetches every interior boundary in one
+// round trip, ORDER BY i making each position unambiguous. Ordering inside
+// each branch keeps the sample deterministic and ascending, so the caller
+// never has to re-sort literals (lexicographic order is not the column's
+// order for UUID/IPv4 etc.).
+func (c *Client) sampledBounds(ctx context.Context, name, key, where string, parts int) ([]string, error) {
 	bound := func(agg string) (string, bool, error) {
 		rows, err := c.queryStringColumn(ctx, "SELECT toString("+agg+"("+key+")) AS v FROM "+name+where)
 		if err != nil || len(rows) == 0 || rows[0] == "" {
@@ -335,23 +340,71 @@ func (c *Client) quantileBounds(ctx context.Context, name, key, where string, pa
 		return nil, err
 	}
 	out := []string{quoteLiteral(lo)}
-	for i := 1; i < parts; i++ {
-		level := float64(i) / float64(parts)
-		q := fmt.Sprintf("SELECT toString(arrayJoin(quantiles(%s)(%s))) AS v FROM %s%s", strconv.FormatFloat(level, 'g', -1, 64), key, name, where)
-		rows, err := c.queryStringColumn(ctx, q)
+	if parts > 1 {
+		counts, err := c.queryStringColumn(ctx, "SELECT toString(count()) AS v FROM "+name+where)
 		if err != nil {
 			return nil, err
 		}
-		if len(rows) == 0 || rows[0] == "" {
-			continue
+		if len(counts) == 0 || counts[0] == "" {
+			return nil, nil
 		}
-		out = append(out, quoteLiteral(rows[0]))
+		total, ok := new(big.Int).SetString(counts[0], 10)
+		if !ok {
+			return nil, fmt.Errorf("invalid row count %q", counts[0])
+		}
+		branches := make([]string, 0, parts-1)
+		for i := 1; i < parts; i++ {
+			// offset_i = floor(total * i / parts), computed with big.Int so
+			// multi-billion-row tables stay exact; duplicates are harmless
+			// (an empty band keeps the tiling, never loses a row).
+			off := new(big.Int).Mul(total, big.NewInt(int64(i)))
+			off.Quo(off, big.NewInt(int64(parts)))
+			branches = append(branches, fmt.Sprintf(
+				"(SELECT %d AS i, %s AS v FROM %s%s ORDER BY %s LIMIT 1 OFFSET %s)",
+				i, key, name, where, key, off.String()))
+		}
+		q := "SELECT toString(v) AS v, i FROM (" + strings.Join(branches, " UNION ALL ") + ") ORDER BY i"
+		rows, err := c.queryIndexedStrings(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		last := ""
+		for i := 1; i < parts; i++ {
+			v := rows[i]
+			if v == "" {
+				v = last // row vanished between count() and sample: reuse the previous point
+			}
+			if v == "" {
+				continue
+			}
+			last = v
+			out = append(out, quoteLiteral(v))
+		}
 	}
 	out = append(out, quoteLiteral(hi))
 	if len(out) < 2 {
 		return nil, nil
 	}
 	return out, nil
+}
+
+// queryIndexedStrings runs a query returning (v, i) pairs — toString(v) plus
+// an ordinal literal — and returns them as i -> v. Rows with unexpected
+// shape fail the scan rather than silently shifting the boundary map.
+func (c *Client) queryIndexedStrings(ctx context.Context, query string) (map[int]string, error) {
+	out := map[int]string{}
+	err := c.queryJSONLines(ctx, query, func(line []byte) error {
+		var row struct {
+			V string `json:"v"`
+			I int    `json:"i"`
+		}
+		if err := json.Unmarshal(line, &row); err != nil {
+			return err
+		}
+		out[row.I] = row.V
+		return nil
+	})
+	return out, err
 }
 
 // predicate renders the band predicate for export. Bounds arrive as literals
@@ -370,5 +423,9 @@ func (k *KeyRange) predicate() (string, error) {
 		}
 	}
 	key := quoteIdentifier(k.Column)
-	return key + " >= " + k.From + " AND " + key + " < " + k.To, nil
+	upper := " < "
+	if k.EndInclusive {
+		upper = " <= "
+	}
+	return key + " >= " + k.From + " AND " + key + upper + k.To, nil
 }

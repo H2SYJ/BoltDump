@@ -195,7 +195,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			}
 			if err := s.planSlices(ctx, manifest, table); err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-						return s.interrupted(ctx, store, manifest, err)
+					return s.interrupted(ctx, store, manifest, err)
 				}
 				return s.failed(store, manifest, table, fmt.Errorf("plan slices for %s: %w", table.Name, err))
 			}
@@ -300,7 +300,10 @@ func (s *Service) planSlices(ctx context.Context, manifest model.BackupManifest,
 			table.Slices = append(table.Slices, model.SliceManifest{
 				Index: i, From: w[0], To: w[1], Status: model.TablePending,
 				KeyColumn: sortKey.Column, KeyFrom: sortKey.Bounds[i], KeyTo: sortKey.Bounds[i+1],
-				File: filepath.ToSlash(filepath.Join("tables", storage.SliceName(table.Name, i))),
+				// The top band's upper bound is the column maximum: close it
+				// inclusively so rows keyed exactly at the max are exported.
+				KeyEndInclusive: i == len(sortKey.Bounds)-2,
+				File:            filepath.ToSlash(filepath.Join("tables", storage.SliceName(table.Name, i))),
 			})
 		}
 		logging.Default().Infof(module, "表 %s 使用排序键 %s 分片（%d 片）", table.Name, sortKey.Column, len(windows))
@@ -491,7 +494,7 @@ func (s *Service) exportSlice(ctx context.Context, store *storage.Store, manifes
 	}
 	rng := &clickhouse.DateRange{Column: manifest.DateRange.Column, From: slice.From, To: slice.To}
 	if slice.KeyColumn != "" {
-		rng.Key = &clickhouse.KeyRange{Column: slice.KeyColumn, From: slice.KeyFrom, To: slice.KeyTo}
+		rng.Key = &clickhouse.KeyRange{Column: slice.KeyColumn, From: slice.KeyFrom, To: slice.KeyTo, EndInclusive: slice.KeyEndInclusive}
 	}
 	h := sha256.New()
 	rows, bytes, exportErr := s.Source.ExportTable(ctx, manifest.Database, table, rng, io.MultiWriter(part, h))
@@ -592,13 +595,18 @@ func (s *Service) assembleTable(ctx context.Context, store *storage.Store, manif
 
 // sliceRangeLabel renders a slice's extent for progress and error messages:
 // the sorting-key band when the plan uses one (`key:[a, b)` plus the date
-// residual window), otherwise the plain date window.
+// residual window), otherwise the plain date window. The top band is
+// closed — [a, b] — because its upper bound is the column maximum.
 func sliceRangeLabel(s *model.SliceManifest) string {
 	window := "[" + sliceBoundLabel(s.From) + ", " + sliceBoundLabel(s.To) + ")"
 	if s.KeyColumn == "" {
 		return window
 	}
-	return fmt.Sprintf("%s∈[%s, %s) %s", s.KeyColumn, s.KeyFrom, s.KeyTo, window)
+	close_ := ")"
+	if s.KeyEndInclusive {
+		close_ = "]"
+	}
+	return fmt.Sprintf("%s∈[%s, %s%s %s", s.KeyColumn, s.KeyFrom, s.KeyTo, close_, window)
 }
 
 // sliceBoundLabel renders a window bound for progress and error messages.
