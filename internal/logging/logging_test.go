@@ -153,6 +153,86 @@ func TestMultiDayPaging(t *testing.T) {
 	}
 }
 
+// Regression for the same-day "load earlier" defect: paging through a
+// multi-hundred-KB day file must visit every row exactly once — reads are
+// windowed (readChunk each), so correctness across window boundaries is
+// what keeps the bounded reads honest.
+func TestTailWindowedPagingLargeFile(t *testing.T) {
+	dir := t.TempDir()
+	today := time.Now()
+	const total = 9000 // ~720 KB — spans three 256 KB read windows
+	var b strings.Builder
+	for i := 0; i < total; i++ {
+		fmt.Fprintf(&b, "%s | info | 备份 | row-%06d\n", today.Format("2006-01-02 15:04:05"), i)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "boltdump-"+today.Format("20060102")+".log"), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	seen := map[int64]bool{}
+	var before int64
+	count, pages := 0, 0
+	for {
+		page := l.Tail(200, Info, before)
+		pages++
+		for _, ev := range page.Events {
+			if before > 0 && ev.ByteOff >= before {
+				t.Fatalf("event at/after cursor: %d >= %d", ev.ByteOff, before)
+			}
+			if seen[ev.ByteOff] {
+				t.Fatalf("duplicate row across pages: %+v", ev)
+			}
+			seen[ev.ByteOff] = true
+			count++
+		}
+		if !page.More {
+			break
+		}
+		if page.Cursor == 0 || page.Cursor == before {
+			t.Fatalf("cursor not progressing: before=%d cursor=%d", before, page.Cursor)
+		}
+		before = page.Cursor
+		if pages > 300 {
+			t.Fatal("paging did not terminate")
+		}
+	}
+	if count != total {
+		t.Fatalf("rows lost across windowed paging: %d/%d", count, total)
+	}
+}
+
+// A sparse level filter must reach back through consecutive windows within
+// the same call (bounded by maxScanBytes) instead of returning an empty
+// page that leaves history unreachable.
+func TestTailSparseFilterContinuation(t *testing.T) {
+	dir := t.TempDir()
+	today := time.Now()
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s | error | 恢复 | needle\n", today.Format("2006-01-02 15:04:05"))
+	for i := 0; i < 6000; i++ { // ~480 KB of newer info rows — two windows
+		fmt.Fprintf(&b, "%s | info | 备份 | filler-%06d\n", today.Format("2006-01-02 15:04:05"), i)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "boltdump-"+today.Format("20060102")+".log"), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	page := l.Tail(10, Error, 0)
+	if len(page.Events) != 1 || page.Events[0].Message != "needle" {
+		t.Fatalf("sparse filter must reach earlier windows: %+v", page.Events)
+	}
+	if page.More {
+		t.Fatal("file fully consumed — nothing left")
+	}
+}
+
 // LatestSignature must change when a line is appended so the UI only reads
 // the log when there is something new.
 func TestSignatureChanges(t *testing.T) {

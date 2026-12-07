@@ -85,6 +85,7 @@ func assertTables(t *testing.T, a *App, db string, ok bool) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 }
+
 // 操作日志改走分级日志文件：error 原文（含长信息）进入日志文件，但
 // 密码 / token 等凭据必须被 SafeReason 脱敏，且 events.json 不再写入。
 func TestJournalLogFile(t *testing.T) {

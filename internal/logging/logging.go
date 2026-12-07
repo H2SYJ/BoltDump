@@ -10,6 +10,7 @@
 package logging
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -70,10 +71,14 @@ const (
 	// retentionDays bounds disk usage; files whose filename date is older
 	// are pruned when a Logger opens.
 	retentionDays = 30
-	// readChunk caps how far back a single newest-page read reaches; the UI
+	// readChunk caps how far back a single read window reaches; the UI
 	// page size is far smaller, so one page never pulls a whole day into
 	// memory.
 	readChunk = 256 * 1024
+	// maxScanBytes caps the total bytes one Tail call scans (4 windows), so
+	// a sparse level filter can pull matching rows from up to ~1 MB back in
+	// one request while a single response never blocks on a huge day file.
+	maxScanBytes = 4 * readChunk
 	// maxLine keeps a single malformed or hostile line from exploding the
 	// parsed-event memory.
 	maxLine = 64 * 1024
@@ -314,7 +319,7 @@ func fileEvents(path, name string, from, to int64) (events []Event, head bool, e
 	pos := from
 	// Skip a partial first line when starting mid-file.
 	if from > 0 {
-		idx := strings.IndexByte(string(buf), '\n')
+		idx := bytes.IndexByte(buf, '\n')
 		if idx < 0 {
 			return nil, head, nil
 		}
@@ -322,7 +327,9 @@ func fileEvents(path, name string, from, to int64) (events []Event, head bool, e
 		buf = buf[idx+1:]
 	}
 	for len(buf) > 0 {
-		idx := strings.IndexByte(string(buf), '\n')
+		// bytes.IndexByte scans in place — converting to string here would
+		// copy the whole remainder per line and make parsing quadratic.
+		idx := bytes.IndexByte(buf, '\n')
 		var line []byte
 		var next int64
 		if idx < 0 {
@@ -344,9 +351,17 @@ func fileEvents(path, name string, from, to int64) (events []Event, head bool, e
 
 // Tail reads up to `limit` events at `minLevel` or above, newest first.
 // `before` (a ByteOff cursor, 0 = newest) bounds how far back to look.
-// Reads are bounded: the newest file contributes at most readChunk bytes,
-// and deeper history is reached through `before` cursors — the log is never
-// slurped whole for one page.
+//
+// Reads are strictly bounded: each scan window is at most readChunk bytes
+// and one call scans at most maxScanBytes total. A cursor-bounded file
+// (`before` inside it) is read backward window by window just like an
+// unbounded one, so "load earlier" never slurps a whole day file; deeper
+// history is reached through `before` cursors.
+//
+// The page cursor tracks the consumed byte frontier: the oldest returned
+// event's offset when the page fills, else the earliest parsed line's
+// offset (a skipped partial head is covered by the previous window whose
+// `to` boundary aligned to that line's start).
 func (l *Logger) Tail(limit int, minLevel Level, before int64) Page {
 	if l == nil {
 		return Page{Events: []Event{}}
@@ -356,10 +371,11 @@ func (l *Logger) Tail(limit int, minLevel Level, before int64) Page {
 	}
 	files := l.dayFiles()
 	page := Page{Events: []Event{}}
+	budget := int64(maxScanBytes)
 	for i := len(files) - 1; i >= 0; i-- {
 		name := files[i]
 		day := nameDay(name)
-		var from, to int64 = 0, -1
+		var to int64 = -1
 		if before > 0 {
 			beforeDay, beforeOff := before>>32, before&0xffffffff
 			if day > beforeDay {
@@ -371,40 +387,66 @@ func (l *Logger) Tail(limit int, minLevel Level, before int64) Page {
 					break
 				}
 			}
-			// day < beforeDay: whole file precedes the cursor — read it all;
-			// retention (30 days) and line volume keep this bounded in
-			// practice, and the loop stops as soon as a page fills.
+			// day < beforeDay: whole file precedes the cursor.
 		}
 		path := filepath.Join(l.dir, name)
 		sig := fileSignature(path)
 		if sig.Size == 0 {
 			continue
 		}
-		if to < 0 && sig.Size > readChunk {
-			from = sig.Size - readChunk
+		end := to
+		if end < 0 || end > sig.Size {
+			end = sig.Size
 		}
-		events, head, err := fileEvents(path, name, from, to)
-		if err != nil {
-			continue // an unreadable file must not break paging
-		}
-		for j := len(events) - 1; j >= 0; j-- {
-			ev := events[j]
-			if ParseLevel(ev.Level) < minLevel {
-				continue
+		// Walk this file backward in readChunk windows until the page fills,
+		// the file start is consumed, or the per-request budget runs out.
+		head := false
+		for end > 0 && budget > 0 {
+			from := end - readChunk
+			if from < 0 {
+				from = 0
 			}
-			page.Events = append(page.Events, ev)
-			if len(page.Events) >= limit {
-				page.Cursor = ev.ByteOff
-				page.More = head || j > 0 || i > 0
-				return page
+			var events []Event
+			var err error
+			events, head, err = fileEvents(path, name, from, end)
+			if err != nil {
+				head = false
+				break // an unreadable file must not break paging
+			}
+			budget -= end - from
+			for j := len(events) - 1; j >= 0; j-- {
+				ev := events[j]
+				if ParseLevel(ev.Level) < minLevel {
+					continue
+				}
+				page.Events = append(page.Events, ev)
+				if len(page.Events) >= limit {
+					page.Cursor = ev.ByteOff
+					page.More = head || j > 0 || i > 0
+					return page
+				}
+			}
+			// Consume the window: the frontier is the oldest parsed line's raw
+			// file offset (unpack the day out of ByteOff), or the window start
+			// when nothing parsed.
+			winEnd := from
+			if len(events) > 0 {
+				winEnd = events[0].ByteOff & 0xffffffff
+			}
+			page.Cursor = byteOff(name, winEnd)
+			end = winEnd
+			if !head {
+				break // file start consumed
 			}
 		}
-		if len(events) > 0 {
-			page.Cursor = events[0].ByteOff
+		if budget <= 0 {
 			page.More = head || i > 0
+			return page
 		}
-		// Page not yet full and no cursor bound satisfied: keep walking to
-		// earlier day files.
+		if head || i > 0 {
+			page.More = true
+		}
+		// Page not yet full: keep walking to earlier day files.
 	}
 	return page
 }

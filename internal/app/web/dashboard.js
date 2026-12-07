@@ -17,7 +17,9 @@ async function loadLogs(){if(logState.busy)return;logState.busy=true;try{const p
 async function loadOlderLogs(){if(logState.busy||!logState.more)return;logState.busy=true;try{const cursor=logState.rows.length?logState.rows[logState.rows.length-1].byteOff:0;const page=await api(`logs?level=${logState.level}&limit=200&before=${cursor}`);if(page?.events?.length)logState.rows=logState.rows.concat(page.events);logState.more=!!page?.more;renderLogs();}finally{logState.busy=false;}}
 // 增量尾部拉取：取最新一页，只保留比当前最新行更新的条目；若一页装不下
 // 新条目则回退到整页重载（下一次轮询再向前补齐）。
-async function tailLogs(){if(logState.busy||!logState.rows.length)return loadLogs();logState.busy=true;try{const newest=logState.rows[0].byteOff;const page=await api('logs?level='+logState.level+'&limit=200');const events=page?.events||[];const fresh=events.filter(e=>e.byteOff>newest);const oldest=events.length?events[events.length-1]:null;if(oldest&&oldest.byteOff>newest){return loadLogs();}if(fresh.length){logState.rows=fresh.concat(logState.rows);renderLogs();}logState.more=logState.more||!!page?.more;}finally{logState.busy=false;}}
+async function tailLogs(){if(logState.busy)return;if(!logState.rows.length)return loadLogs();logState.busy=true;try{const newest=logState.rows[0].byteOff;const page=await api('logs?level='+logState.level+'&limit=200');const events=page?.events||[];const fresh=events.filter(e=>e.byteOff>newest);const oldest=events.length?events[events.length-1]:null;if(oldest&&oldest.byteOff>newest){// >200 行突发：一页全是新行，已有列表与最新页之间出现缺口；
+// 直接替换为最新页（比整页重载少一次请求），之后再增量补齐。
+logState.rows=events;logState.more=!!page?.more;renderLogs();return;}if(fresh.length){logState.rows=fresh.concat(logState.rows);renderLogs();}logState.more=logState.more||!!page?.more;}finally{logState.busy=false;}}
 function pollLogs(sig){const key=JSON.stringify(sig||{});if(pollLogs.last===key)return;pollLogs.last=key;if(state.view==='logs')void tailLogs();}
 $('logLevel').onchange=()=>{logState.level=$('logLevel').value;void loadLogs();};
 $('logRefresh').onclick=()=>loadLogs();
