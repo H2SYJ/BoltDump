@@ -798,8 +798,12 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 	// Without wait_end_of_query the server reports 200 before computing, so a
 	// query that fails mid-export ends its stream with an exception instead
 	// of a status code. Detect that tail rather than count the failed stream
-	// as a successful slice: the exception is either a one-key {"exception":
-	// "..."} record or plain error text, never a valid data row.
+	// as a successful slice. Two shapes are possible: plain error text (the
+	// last line is then not valid JSONEachRow — a real data row always is),
+	// or a one-key {"exception": "Code: <n>. DB::Exception: ..."} record.
+	// The JSON shape is checked for the ClickHouse exception prefix on
+	// purpose: a table may legitimately hold a single "exception" column,
+	// and {"exception": "world"} is data, not a mid-stream failure.
 	if len(lastLine) > 0 {
 		var probe map[string]json.RawMessage
 		if err := json.Unmarshal(lastLine, &probe); err != nil {
@@ -807,13 +811,20 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 		}
 		if len(probe) == 1 {
 			var msg string
-			if raw, ok := probe["exception"]; ok && json.Unmarshal(raw, &msg) == nil && msg != "" {
+			if raw, ok := probe["exception"]; ok && json.Unmarshal(raw, &msg) == nil && exceptionCodePrefix.MatchString(msg) {
 				return rows, written, fmt.Errorf("ClickHouse 流式响应在 %d 行后中断：%s", rows, c.safeMessage(msg))
 			}
 		}
 	}
 	return rows, written, nil
 }
+
+// exceptionCodePrefix matches ClickHouse's exception text ("Code: <num>.
+// DB::Exception: ..." — server-generated, localized only after the code).
+// Requiring it is what keeps a data row {"exception": "world"} — a table
+// whose only column happens to be named exception — out of the failure
+// path.
+var exceptionCodePrefix = regexp.MustCompile(`^Code:\s*\d+\.`) 
 
 // tailSnippet caps a non-JSON stream tail for error text without leaking a
 // large payload into the toast.

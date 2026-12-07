@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/H2SYJ/BoltDump/internal/logging"
 )
 
 // Sort-key-aware slicing.
@@ -231,7 +233,16 @@ func (c *Client) keyBounds(ctx context.Context, database, table, col string, kin
 	key := quoteIdentifier(col)
 	where := " WHERE " + filter
 	if kind == keyText {
-		return c.sampledBounds(ctx, name, key, where, parts)
+		bounds, err := c.sampledBounds(ctx, name, key, where, parts)
+		if err != nil {
+			// The window-function sample needs ClickHouse 23+. On an older
+			// server, degrade this table to date slicing rather than fail
+			// the whole backup — the cost is documented: each slice scans
+			// the full table because the date predicate cannot prune.
+			logging.Default().Warnf("clickhouse", "表 %s 排序键 %s 采样失败，回退日期切片：%v", name, col, err)
+			return nil, nil
+		}
+		return bounds, nil
 	}
 	return c.intervalBounds(ctx, name, key, where, kind, parts)
 }
@@ -313,75 +324,70 @@ func (c *Client) intervalBounds(ctx context.Context, name, key, where string, ki
 	return out, nil
 }
 
-// sampledBounds renders boundaries for kinds without ordered arithmetic:
-// exact min/max for the band ends plus interior points sampled by rank. The
-// quantile family (quantiles, quantileExact, ...) rejects String arguments
-// with ILLEGAL_TYPE_OF_ARGUMENT, so text keys cannot use it; instead one
-// count() fixes the row offsets and a single UNION ALL of (SELECT ... ORDER
-// BY key LIMIT 1 OFFSET o) branches fetches every interior boundary in one
-// round trip, ORDER BY i making each position unambiguous. Ordering inside
-// each branch keeps the sample deterministic and ascending, so the caller
-// never has to re-sort literals (lexicographic order is not the column's
-// order for UUID/IPv4 etc.).
+// sampledBounds renders boundaries for kinds without ordered arithmetic.
+// The quantile family (quantiles, quantileExact, ...) rejects String
+// arguments with ILLEGAL_TYPE_OF_ARGUMENT, and sampling each interior point
+// with its own ORDER BY key LIMIT 1 OFFSET branch rescans the key column
+// once per slice (read_rows grows with parts×rows — measured 888k reads
+// for 200k rows at 8 slices). Instead one count() fixes the row ranks and
+// a single window query — SELECT key, row_number() OVER (ORDER BY key)
+// filtered by i IN (ranks) — walks the key column once, emitting every
+// boundary in server key order, which is never the client's lexicographic
+// order for UUID/IPv4. Window functions are GA in ClickHouse 23+; if the
+// query fails (old server), SliceBounds degrades to date slicing at the
+// documented cost rather than failing the backup.
 func (c *Client) sampledBounds(ctx context.Context, name, key, where string, parts int) ([]string, error) {
-	bound := func(agg string) (string, bool, error) {
-		rows, err := c.queryStringColumn(ctx, "SELECT toString("+agg+"("+key+")) AS v FROM "+name+where)
-		if err != nil || len(rows) == 0 || rows[0] == "" {
-			return "", false, err
-		}
-		return rows[0], true, nil
-	}
-	lo, ok, err := bound("min")
-	if err != nil || !ok {
+	counts, err := c.queryStringColumn(ctx, "SELECT toString(count()) AS v FROM "+name+where)
+	if err != nil || len(counts) == 0 || counts[0] == "" {
 		return nil, err
 	}
-	hi, ok, err := bound("max")
-	if err != nil || !ok {
+	total, ok := new(big.Int).SetString(counts[0], 10)
+	if !ok {
+		return nil, fmt.Errorf("invalid row count %q", counts[0])
+	}
+	if total.Sign() == 0 {
+		return nil, nil
+	}
+	// rank_i = 1 + floor((total-1) * i / parts) spreads parts+1 positions
+	// evenly across [1, total]; big.Int keeps multi-billion-row tables
+	// exact. Duplicate ranks only appear when total < parts+1 — then
+	// several bands share a bound (empty slices), which still tiles.
+	ranks := make([]int64, parts+1)
+	one := big.NewInt(1)
+	list := make([]string, 0, parts+1)
+	seen := map[int64]bool{}
+	for i := 0; i <= parts; i++ {
+		r := new(big.Int).Sub(total, one)
+		r.Mul(r, big.NewInt(int64(i)))
+		r.Quo(r, big.NewInt(int64(parts)))
+		r.Add(r, one)
+		if !r.IsInt64() {
+			return nil, fmt.Errorf("row rank %s overflows int64", r.String())
+		}
+		ranks[i] = r.Int64()
+		if !seen[ranks[i]] {
+			seen[ranks[i]] = true
+			list = append(list, strconv.FormatInt(ranks[i], 10))
+		}
+	}
+	q := "SELECT toString(" + key + ") AS v, i FROM (SELECT " + key + ", row_number() OVER (ORDER BY " + key + ") AS i FROM " + name + where + ") WHERE i IN (" + strings.Join(list, ", ") + ") ORDER BY i"
+	rows, err := c.queryIndexedStrings(ctx, q)
+	if err != nil {
 		return nil, err
 	}
-	out := []string{quoteLiteral(lo)}
-	if parts > 1 {
-		counts, err := c.queryStringColumn(ctx, "SELECT toString(count()) AS v FROM "+name+where)
-		if err != nil {
-			return nil, err
+	out := make([]string, 0, parts+1)
+	last := ""
+	for i := 0; i <= parts; i++ {
+		v := rows[ranks[i]]
+		if v == "" {
+			v = last // row vanished between count() and sample: reuse the previous point
 		}
-		if len(counts) == 0 || counts[0] == "" {
-			return nil, nil
+		if v == "" {
+			continue
 		}
-		total, ok := new(big.Int).SetString(counts[0], 10)
-		if !ok {
-			return nil, fmt.Errorf("invalid row count %q", counts[0])
-		}
-		branches := make([]string, 0, parts-1)
-		for i := 1; i < parts; i++ {
-			// offset_i = floor(total * i / parts), computed with big.Int so
-			// multi-billion-row tables stay exact; duplicates are harmless
-			// (an empty band keeps the tiling, never loses a row).
-			off := new(big.Int).Mul(total, big.NewInt(int64(i)))
-			off.Quo(off, big.NewInt(int64(parts)))
-			branches = append(branches, fmt.Sprintf(
-				"(SELECT %d AS i, %s AS v FROM %s%s ORDER BY %s LIMIT 1 OFFSET %s)",
-				i, key, name, where, key, off.String()))
-		}
-		q := "SELECT toString(v) AS v, i FROM (" + strings.Join(branches, " UNION ALL ") + ") ORDER BY i"
-		rows, err := c.queryIndexedStrings(ctx, q)
-		if err != nil {
-			return nil, err
-		}
-		last := ""
-		for i := 1; i < parts; i++ {
-			v := rows[i]
-			if v == "" {
-				v = last // row vanished between count() and sample: reuse the previous point
-			}
-			if v == "" {
-				continue
-			}
-			last = v
-			out = append(out, quoteLiteral(v))
-		}
+		last = v
+		out = append(out, quoteLiteral(v))
 	}
-	out = append(out, quoteLiteral(hi))
 	if len(out) < 2 {
 		return nil, nil
 	}
@@ -389,14 +395,14 @@ func (c *Client) sampledBounds(ctx context.Context, name, key, where string, par
 }
 
 // queryIndexedStrings runs a query returning (v, i) pairs — toString(v) plus
-// an ordinal literal — and returns them as i -> v. Rows with unexpected
-// shape fail the scan rather than silently shifting the boundary map.
-func (c *Client) queryIndexedStrings(ctx context.Context, query string) (map[int]string, error) {
-	out := map[int]string{}
+// a rank ordinal — and returns them as i -> v. Rows with unexpected shape
+// fail the scan rather than silently shifting the boundary map.
+func (c *Client) queryIndexedStrings(ctx context.Context, query string) (map[int64]string, error) {
+	out := map[int64]string{}
 	err := c.queryJSONLines(ctx, query, func(line []byte) error {
 		var row struct {
 			V string `json:"v"`
-			I int    `json:"i"`
+			I int64  `json:"i"`
 		}
 		if err := json.Unmarshal(line, &row); err != nil {
 			return err

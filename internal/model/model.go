@@ -215,23 +215,23 @@ type BackupRequest struct {
 // slices carry their sha256 so a resume can verify and skip them; the
 // table's final file is the concatenation of its slices in index order.
 type SliceManifest struct {
-	Digest      string      `json:"sha256"`
-	File        string      `json:"file"`
-	Status      TableStatus `json:"status"`
-	Index       int         `json:"index"`
-	Rows        int64       `json:"rows"`
-	Bytes       int64       `json:"bytes"`
-	From        time.Time   `json:"from"`
-	To          time.Time   `json:"to"`
-	KeyColumn   string      `json:"keyColumn,omitempty"`
-	KeyFrom     string      `json:"keyFrom,omitempty"`
-	KeyTo       string      `json:"keyTo,omitempty"`
+	Digest    string      `json:"sha256"`
+	File      string      `json:"file"`
+	Status    TableStatus `json:"status"`
+	Index     int         `json:"index"`
+	Rows      int64       `json:"rows"`
+	Bytes     int64       `json:"bytes"`
+	From      time.Time   `json:"from"`
+	To        time.Time   `json:"to"`
+	KeyColumn string      `json:"keyColumn,omitempty"`
+	KeyFrom   string      `json:"keyFrom,omitempty"`
+	KeyTo     string      `json:"keyTo,omitempty"`
 	// KeyEndInclusive marks the band whose upper bound is the column
 	// maximum: it must compare with <= rather than < or rows whose key
 	// equals the maximum would be dropped from every slice.
-	KeyEndInclusive bool `json:"keyEndInclusive,omitempty"`
-	StartedAt   time.Time   `json:"startedAt,omitempty"`
-	CompletedAt time.Time   `json:"completedAt,omitempty"`
+	KeyEndInclusive bool      `json:"keyEndInclusive,omitempty"`
+	StartedAt       time.Time `json:"startedAt,omitempty"`
+	CompletedAt     time.Time `json:"completedAt,omitempty"`
 }
 
 type TableManifest struct {

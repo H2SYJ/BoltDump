@@ -148,9 +148,9 @@ func TestSliceBoundsDateTimeKey(t *testing.T) {
 
 // String sorting keys cannot be divided arithmetically, and ClickHouse's
 // quantiles() rejects String arguments (ILLEGAL_TYPE_OF_ARGUMENT): bounds
-// come from exact min/max plus interior points sampled by row rank — one
-// count() then a single UNION ALL of ORDER BY key LIMIT 1 OFFSET branches,
-// all rendered as quoted literals in rank order.
+// come from one count() plus a single ordered pass — row_number() OVER
+// (ORDER BY key) filtered to the evenly spread ranks — so planning reads
+// the key column roughly once instead of once per slice.
 func TestSliceBoundsStringKeySamplesByRank(t *testing.T) {
 	var queries []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -167,13 +167,9 @@ func TestSliceBoundsStringKeySamplesByRank(t *testing.T) {
 			fmt.Fprint(w, `{"tz":"UTC"}`+"\n")
 		case strings.Contains(q, "count()"):
 			fmt.Fprint(w, `{"v":"400"}`+"\n")
-		case strings.Contains(q, "min(`name`)"):
-			fmt.Fprint(w, `{"v":"aaa"}`+"\n")
-		case strings.Contains(q, "max(`name`)"):
-			fmt.Fprint(w, `{"v":"zzz"}`+"\n")
-		case strings.Contains(q, "UNION ALL"):
-			// parts=4 -> offsets 100,200,300 -> ordered sample i=1,2,3
-			fmt.Fprint(w, `{"v":"bee","i":1}`+"\n"+`{"v":"cee","i":2}`+"\n"+`{"v":"dee","i":3}`+"\n")
+		case strings.Contains(q, "row_number() OVER"):
+			// parts=4, total=400 -> ranks 1,100,200,300,400
+			fmt.Fprint(w, `{"v":"aaa","i":1}`+"\n"+`{"v":"bee","i":100}`+"\n"+`{"v":"cee","i":200}`+"\n"+`{"v":"dee","i":300}`+"\n"+`{"v":"zzz","i":400}`+"\n")
 		default:
 			fmt.Fprint(w, "")
 		}
@@ -197,13 +193,14 @@ func TestSliceBoundsStringKeySamplesByRank(t *testing.T) {
 		}
 	}
 	joined := strings.Join(queries, " ")
-	if strings.Contains(joined, "quantile") {
-		t.Fatalf("string keys must not use quantiles: %s", joined)
+	if strings.Contains(joined, "quantile") || strings.Contains(joined, "UNION ALL") {
+		t.Fatalf("string keys must sample in one ordered pass: %s", joined)
 	}
-	for _, off := range []string{"OFFSET 100", "OFFSET 200", "OFFSET 300"} {
-		if !strings.Contains(joined, off) {
-			t.Fatalf("expected sample offset %s in: %s", off, joined)
-		}
+	if !strings.Contains(joined, "row_number() OVER (ORDER BY `name`)") {
+		t.Fatalf("expected a window-function sample: %s", joined)
+	}
+	if !strings.Contains(joined, "i IN (1, 100, 200, 300, 400)") {
+		t.Fatalf("expected evenly spread ranks in: %s", joined)
 	}
 }
 
@@ -437,8 +434,8 @@ func TestExportFailsOnMidStreamException(t *testing.T) {
 		name string
 		tail string
 	}{
-		{"json exception", `{"exception":"Code: 60: Table missing"}` + "\n"},
-		{"plain text", "Code: 81: Database 'x' doesn't exist\n"},
+		{"json exception", `{"exception":"Code: 60. DB::Exception: Table missing"}` + "\n"},
+		{"plain text", "Code: 81. DB::Exception: Database 'x' doesn't exist\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := exportErrServer(t, "{\"id\":1}\n"+tc.tail)
@@ -455,6 +452,26 @@ func TestExportFailsOnMidStreamException(t *testing.T) {
 				t.Fatalf("expected interruption error, got %v", err)
 			}
 		})
+	}
+}
+
+// A data row that happens to hold a single "exception" key is not a
+// mid-stream failure: only the ClickHouse Code-prefix marks the server
+// tail, otherwise a table whose only column is named exception could
+// never be exported.
+func TestExportDataRowWithExceptionColumn(t *testing.T) {
+	srv := exportErrServer(t, "{\"exception\":\"hello\"}\n{\"exception\":\"world\"}\n")
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	rows, _, err := client.ExportTable(context.Background(), "qa", "events", dayRangeForBounds(), &buf)
+	if err != nil {
+		t.Fatalf("exception-named column must export normally: %v", err)
+	}
+	if rows != 2 {
+		t.Fatalf("expected 2 rows, got %d", rows)
 	}
 }
 
