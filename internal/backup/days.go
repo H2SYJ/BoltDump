@@ -24,8 +24,8 @@ import (
 // of one file per slice which the old assemble step later concatenated into
 // a single table file, every exported row is routed by its date-column value
 // into a per-day file (tables/<table>/<YYYY-MM-DD>.sliceNNNN.jsonl). The day
-// is the column's natural day — parsed in DateColumn.Zone — so a Shanghai
-// DateTime column files 2026-01-01 16:30 UTC under 2026-01-02.
+// uses DateColumn.Zone, so a Shanghai DateTime column files 2026-01-01
+// 16:30 UTC under 2026-01-02.
 //
 // Why per-(day,slice) files and not one append per day: several slices write
 // concurrently, a resume must be able to discard exactly one slice's rows,
@@ -193,13 +193,10 @@ func (w *dayWriter) abort() {
 	w.pending = nil
 }
 
-// dayOf extracts the date column's day label from one JSONEachRow line. The
-// column value carries the day in the column's own timezone already: a
-// "YYYY-MM-DD[ ...]" string's first ten characters ARE the natural day, so
-// no zone conversion is needed for string values. Numeric values (Unix days
-// for Date/Date32, epoch seconds for DateTime/DateTime64 — possible when a
-// client or setting renders datetimes unquoted) are converted with the
-// column's zone.
+// dayOf extracts a day label without modifying the backed-up row. Normally
+// the JSON date prefix gives that label. For mixed-zone exports, ClickHouse
+// sends integer epoch ticks instead, so the day is evaluated in the session
+// zone without mistaking the server's wall clock for the session's.
 func (w *dayWriter) dayOf(line []byte) (string, error) {
 	value, ok := jsonField(line, w.column)
 	if !ok {
@@ -208,11 +205,26 @@ func (w *dayWriter) dayOf(line []byte) (string, error) {
 	if len(value) == 0 || bytes.Equal(value, []byte("null")) {
 		return "", fmt.Errorf("day routing: column %q is null; nullable date columns are unsupported", w.column)
 	}
-	if value[0] == '"' {
+	quoted := value[0] == '"'
+	if quoted {
 		if len(value) < 2 || value[len(value)-1] != '"' {
 			return "", fmt.Errorf("day routing: malformed string in column %q", w.column)
 		}
-		s := string(value[1 : len(value)-1])
+		value = value[1 : len(value)-1]
+	}
+	s := string(value)
+	if ticksPerSecond := w.dc.EpochTicksPerSecond; ticksPerSecond != 0 {
+		ticks, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return "", fmt.Errorf("day routing: cannot parse %q value %q: %w", w.column, value, err)
+		}
+		sec := ticks / ticksPerSecond
+		if ticks%ticksPerSecond < 0 {
+			sec-- // Floor negative fractional seconds to avoid crossing into the next day.
+		}
+		return time.Unix(sec, 0).In(w.dc.Zone).Format("2006-01-02"), nil
+	}
+	if quoted {
 		if len(s) >= 10 {
 			if _, err := time.Parse("2006-01-02", s[:10]); err == nil {
 				return s[:10], nil
@@ -226,7 +238,7 @@ func (w *dayWriter) dayOf(line []byte) (string, error) {
 		}
 		return "", fmt.Errorf("day routing: cannot parse %q value %q", w.column, s)
 	}
-	n, err := strconv.ParseInt(strings.TrimSpace(string(value)), 10, 64)
+	n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
 	if err != nil {
 		return "", fmt.Errorf("day routing: cannot parse %q value %q", w.column, value)
 	}

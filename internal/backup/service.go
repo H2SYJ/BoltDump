@@ -576,10 +576,10 @@ func (s *Service) exportSlice(ctx context.Context, store *storage.Store, manifes
 		rng.Key = &clickhouse.KeyRange{Column: slice.KeyColumn, From: slice.KeyFrom, To: slice.KeyTo, EndInclusive: slice.KeyEndInclusive}
 	}
 	if dc != nil {
-		// slice.From/To are already column-zone midnight instants; Zone
-		// makes the predicate render them in that zone and lets Date
-		// columns pick the same natural day the routing uses.
+		// The slice bounds are already instants; Date/Date32 still need
+		// the day zone to turn them into calendar labels.
 		rng.Zone = dc.Zone
+		rng.EpochDateColumn = dc.EpochTicksPerSecond != 0
 		w := newDayWriter(store, manifest.ID, table, slice.Index, manifest.DateRange.Column, dc)
 		rows, bytes, exportErr := s.Source.ExportTable(ctx, manifest.Database, table, rng, w)
 		var days []model.DateFile
@@ -797,6 +797,7 @@ func toClickHouseRange(value *model.DateRange, dc *clickhouse.DateColumn) *click
 	}
 	rng.From, rng.To = value.LocalBounds(dc.Zone)
 	rng.Zone = dc.Zone
+	rng.EpochDateColumn = dc.EpochTicksPerSecond != 0
 	return rng
 }
 

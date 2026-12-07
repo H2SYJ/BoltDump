@@ -89,20 +89,9 @@ func boundKind(unwrapped string) keyKind {
 // can represent every value of that precision exactly: 0..3 → ms, 4..6 → µs,
 // 7..9 → ns. Returns 0 when the scale is missing or unparsable.
 func dateTime64Unit(unwrapped string) time.Duration {
-	open := strings.IndexByte(unwrapped, '(')
-	close := strings.IndexByte(unwrapped, ')')
-	if open < 0 || close <= open {
+	switch scale := dateTime64Scale(unwrapped); {
+	case scale < 0:
 		return 0
-	}
-	spec := unwrapped[open+1 : close]
-	if comma := strings.IndexByte(spec, ','); comma >= 0 {
-		spec = spec[:comma]
-	}
-	scale, err := strconv.Atoi(strings.TrimSpace(spec))
-	if err != nil || scale < 0 || scale > 9 {
-		return 0
-	}
-	switch {
 	case scale <= 3:
 		return time.Millisecond
 	case scale <= 6:
@@ -110,6 +99,23 @@ func dateTime64Unit(unwrapped string) time.Duration {
 	default:
 		return time.Nanosecond
 	}
+}
+
+func dateTime64Scale(unwrapped string) int {
+	open := strings.IndexByte(unwrapped, '(')
+	close := strings.IndexByte(unwrapped, ')')
+	if open < 0 || close <= open {
+		return -1
+	}
+	spec := unwrapped[open+1 : close]
+	if comma := strings.IndexByte(spec, ','); comma >= 0 {
+		spec = spec[:comma]
+	}
+	scale, err := strconv.Atoi(strings.TrimSpace(spec))
+	if err != nil || scale < 0 || scale > 9 {
+		return -1
+	}
+	return scale
 }
 
 func validIntSize(s string) bool {
@@ -332,7 +338,7 @@ func (c *Client) residualPredicate(ctx context.Context, database, table string, 
 	if err != nil {
 		return "", fmt.Errorf("resolve type of %s.%s: %w", table, r.Column, err)
 	}
-	return c.datePredicate(ctx, r, columnType)
+	return datePredicate(r, columnType)
 }
 
 // keyBounds produces parts+1 ordered literals. Numeric and date kinds take

@@ -249,7 +249,7 @@ func utcDate(y int, m time.Month, d int) time.Time { return time.Date(y, m, d, 0
 
 func TestExportDateLiteralFormat(t *testing.T) {
 	query := exportRangeQuery(t, "DateTime", "UTC", utcDate(2026, 1, 1), utcDate(2027, 1, 1))
-	for _, want := range []string{"`created` >= '2026-01-01 00:00:00'", "`created` < '2027-01-01 00:00:00'"} {
+	for _, want := range []string{"`created` >= toDateTime('2026-01-01 00:00:00', 'UTC')", "`created` < toDateTime('2027-01-01 00:00:00', 'UTC')"} {
 		if !strings.Contains(query, want) {
 			t.Fatalf("missing %q in query: %s", want, query)
 		}
@@ -397,10 +397,10 @@ func TestExportConvertsBoundsIntoColumnZone(t *testing.T) {
 	if !strings.Contains(query, "'2026-01-01 08:00:00'") {
 		t.Fatalf("DateTime64 zone conversion missing: %s", query)
 	}
-	// Without a declared zone the server's timezone applies.
+	// Without a declared zone the comparison is explicitly bound to UTC.
 	query = exportRangeQuery(t, "DateTime", "Asia/Shanghai", utcDate(2026, 1, 1), utcDate(2026, 1, 2))
-	if !strings.Contains(query, "'2026-01-01 08:00:00'") {
-		t.Fatalf("server-zone conversion missing: %s", query)
+	if !strings.Contains(query, "toDateTime('2026-01-01 00:00:00', 'UTC')") {
+		t.Fatalf("explicit UTC bound missing: %s", query)
 	}
 }
 
@@ -423,7 +423,7 @@ func TestExportLiteralKeepsTimeOfDay(t *testing.T) {
 	from := time.Date(2026, 1, 1, 6, 0, 0, 0, time.UTC)
 	to := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	query := exportRangeQuery(t, "DateTime", "UTC", from, to)
-	for _, want := range []string{"`created` >= '2026-01-01 06:00:00'", "`created` < '2026-01-01 12:00:00'"} {
+	for _, want := range []string{"`created` >= toDateTime('2026-01-01 06:00:00', 'UTC')", "`created` < toDateTime('2026-01-01 12:00:00', 'UTC')"} {
 		if !strings.Contains(query, want) {
 			t.Fatalf("missing %q in query: %s", want, query)
 		}
