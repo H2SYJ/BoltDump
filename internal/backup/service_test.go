@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +20,17 @@ import (
 	"github.com/H2SYJ/BoltDump/internal/storage"
 )
 
+// sliceFallback gives test sources the default SliceBounds answer: no
+// usable sorting key, so the planner exercises date-window slicing. Tests
+// for sort-key slicing embed it too but override the method.
+type sliceFallback struct{}
+
+func (sliceFallback) SliceBounds(context.Context, string, string, *clickhouse.DateRange, int) (*clickhouse.SortKey, error) {
+	return nil, nil
+}
+
 type fakeSource struct {
+	sliceFallback
 	interrupted bool
 }
 
@@ -80,6 +92,7 @@ type exportCall struct {
 // recordingSource exports one fixed row per call and records every date
 // range it was asked for, so tests can assert exact slice windows.
 type recordingSource struct {
+	sliceFallback
 	mu       sync.Mutex
 	calls    []exportCall
 	failNext error
@@ -351,6 +364,7 @@ func TestSplitDisabledUsesWholeRangeExport(t *testing.T) {
 // failCall-th export (1-based) which fails — deterministic failure injection
 // for serial (concurrency 1) slice runs.
 type flakyCountSource struct {
+	sliceFallback
 	mu       sync.Mutex
 	data     string
 	calls    []exportCall
@@ -467,6 +481,7 @@ func TestResumeAfterManualStopReexportsOnlyUnfinishedTables(t *testing.T) {
 }
 
 type cancelAfterFirstSource struct {
+	sliceFallback
 	fakeSource
 	data    string
 	cancel  func()
@@ -568,6 +583,7 @@ func TestManualStopDuringSplitKeepsCompletedSlices(t *testing.T) {
 // count, then invokes a cancel hook and reports the context as canceled —
 // modeling the ClickHouse query dropping out when its context is canceled.
 type cancelAfterCountSource struct {
+	sliceFallback
 	mu          sync.Mutex
 	data        string
 	calls       []exportCall
@@ -749,6 +765,7 @@ func TestSlicePersistFailureFallsBackToPending(t *testing.T) {
 // state of that slice cannot be persisted — fault injection for the
 // slice-commit ordering.
 type persistBreakSource struct {
+	sliceFallback
 	data string
 	dest string
 	once sync.Once
@@ -863,6 +880,7 @@ func TestConcurrentStopInterruptsInFlightSlices(t *testing.T) {
 // slow queries in flight at stop time; the cancel hook fires once the
 // concurrency window is full.
 type blockingSliceSource struct {
+	sliceFallback
 	mu       sync.Mutex
 	inflight int
 	calls    []exportCall
@@ -1005,6 +1023,7 @@ func TestSplitAndWholeExportShareRowMultiset(t *testing.T) {
 // for a whole-range export, producing different byte layouts for the same
 // logical rows.
 type orderedSource struct {
+	sliceFallback
 	mu    sync.Mutex
 	rows  []string
 	calls []exportCall
@@ -1109,5 +1128,235 @@ func TestProgressCountsVerifiedSlicesInTotal(t *testing.T) {
 			t.Fatalf("total must include verified slices from the start: event %+v (all: %+v)", p, events)
 		}
 		break
+	}
+}
+
+// keySource overrides SliceBounds with real sort-key boundaries so the
+// planner can exercise the sort-key slicing path.
+type keySource struct {
+	recordingSource
+	sortKey *clickhouse.SortKey
+	err     error
+}
+
+func (k *keySource) SliceBounds(context.Context, string, string, *clickhouse.DateRange, int) (*clickhouse.SortKey, error) {
+	return k.sortKey, k.err
+}
+
+// When the source reports sort-key bounds, the planner slices each date
+// window into key bands: every slice records its half-open key band and the
+// export call carries it as a leading key predicate alongside the residual
+// date window.
+func TestSplitBackupPrefersSortKeySlices(t *testing.T) {
+	source := &keySource{sortKey: &clickhouse.SortKey{
+		Column: "id", Bounds: []string{"0", "1000", "2000", "3000"},
+	}}
+	service := NewService(nil, source, "test-origin", nil)
+	dest := t.TempDir()
+	manifest, err := service.Start(context.Background(), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Status != model.BackupCompleted {
+		t.Fatalf("unexpected manifest: %+v", manifest)
+	}
+	slices := manifest.Tables[0].Slices
+	if len(slices) != 3 {
+		t.Fatalf("expected 3 key-band slices, got %d", len(slices))
+	}
+	wantBands := [][2]string{{"0", "1000"}, {"1000", "2000"}, {"2000", "3000"}}
+	for i, s := range slices {
+		if s.KeyColumn != "id" || s.KeyFrom != wantBands[i][0] || s.KeyTo != wantBands[i][1] {
+			t.Fatalf("slice %d missing key band: %+v", i, s)
+		}
+		if s.Status != model.TableCompleted {
+			t.Fatalf("slice %d not completed: %+v", i, s)
+		}
+	}
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	seen := map[string]bool{}
+	for _, call := range source.calls {
+		if call.Range == nil || call.Range.Key == nil {
+			t.Fatalf("slice export must carry a key range: %+v", call.Range)
+		}
+		if call.Range.Key.Column != "id" {
+			t.Fatalf("unexpected key column: %+v", call.Range.Key)
+		}
+		// Every key band must pair with the WHOLE date range as residual
+		// filter, never with a single date window — pairing window i with
+		// band i silently drops all rows in the off-diagonal cells when
+		// key and date are uncorrelated.
+		if !call.Range.From.Equal(utcTime(2026, 1, 1)) || !call.Range.To.Equal(utcTime(2026, 1, 4)) {
+			t.Fatalf("key slice must keep the full date range, got [%s, %s)", call.Range.From, call.Range.To)
+		}
+		seen[call.Range.Key.From+"|"+call.Range.Key.To] = true
+	}
+	for _, band := range wantBands {
+		if !seen[band[0]+"|"+band[1]] {
+			t.Fatalf("missing export for band %v; calls: %+v", band, source.calls)
+		}
+	}
+}
+
+// matrixSource simulates a table whose sorting key is UNCORRELATED with
+// the date column: rows exist in every (date day, key band) cell, not just
+// on the diagonal. ExportTable applies the same predicates ClickHouse
+// would — the date residual filter plus the half-open key band — so a
+// diagonal window×band plan loses every off-diagonal row exactly like the
+// real regression did, and the fixed full-range plan exports each row once.
+type matrixSource struct {
+	sliceFallback
+	mu      sync.Mutex
+	sortKey *clickhouse.SortKey
+	emitted map[int]int // row id -> times exported across all slices
+	rows    []matrixRow
+}
+
+type matrixRow struct {
+	id      int
+	key     int
+	created time.Time
+}
+
+func (m *matrixSource) Name() string { return "matrix" }
+func (m *matrixSource) ListTables(context.Context, string) ([]string, error) {
+	return []string{"events"}, nil
+}
+func (m *matrixSource) CreateStatement(context.Context, string, string) (string, error) {
+	return "CREATE TABLE default.events (id UInt64, key UInt64, created DateTime)", nil
+}
+func (m *matrixSource) ExistingTables(context.Context, string) (map[string]bool, error) {
+	return map[string]bool{}, nil
+}
+func (m *matrixSource) Execute(context.Context, string) error { return nil }
+func (m *matrixSource) InsertJSONEachRow(context.Context, string, string, io.Reader) error {
+	return nil
+}
+func (m *matrixSource) SliceBounds(context.Context, string, string, *clickhouse.DateRange, int) (*clickhouse.SortKey, error) {
+	return m.sortKey, nil
+}
+
+func (m *matrixSource) ExportTable(_ context.Context, _, _ string, r *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var rows, bytes int64
+	for _, row := range m.rows {
+		// Same predicates ClickHouse applies: residual date window plus
+		// the key band (half-open, last band inclusive).
+		if row.created.Before(r.From) || !row.created.Before(r.To) {
+			continue
+		}
+		if r.Key != nil {
+			lo, err := strconv.Atoi(r.Key.From)
+			if err != nil {
+				return 0, 0, err
+			}
+			hi, err := strconv.Atoi(r.Key.To)
+			if err != nil {
+				return 0, 0, err
+			}
+			inBand := row.key >= lo && (row.key < hi || (r.Key.EndInclusive && row.key <= hi))
+			if !inBand {
+				continue
+			}
+		}
+		line := fmt.Sprintf("{\"id\":%d}\n", row.id)
+		if _, err := io.Copy(dst, strings.NewReader(line)); err != nil {
+			return rows, bytes, err
+		}
+		m.emitted[row.id]++
+		rows++
+		bytes += int64(len(line))
+	}
+	return rows, bytes, nil
+}
+
+// With the sorting key uncorrelated to the date column, every row lives in
+// an off-diagonal (window, band) cell except the diagonal ones. A plan
+// that pairs windows[i] with Bounds[i] exports only the diagonal cells and
+// silently drops the rest; the full-range plan must emit each row exactly
+// once. This is the regression test for the P0 diagonal-pairing bug.
+func TestSplitBackupKeyBandsCoverFullDateRange(t *testing.T) {
+	// 3 days x 3 key bands, one row per cell: id = day*10+band*100+...
+	// Spread keys across bands [0,300) so band index is NOT the day index.
+	source := &matrixSource{
+		sortKey: &clickhouse.SortKey{Column: "key", Bounds: []string{"0", "100", "200", "300"}},
+		emitted: map[int]int{},
+	}
+	for day := 0; day < 3; day++ {
+		for band := 0; band < 3; band++ {
+			source.rows = append(source.rows, matrixRow{
+				id:      day*3 + band + 1,
+				key:     band*100 + day, // key band uncorrelated to the day
+				created: utcTime(2026, 1, day+1),
+			})
+		}
+	}
+	service := NewService(nil, source, "test-origin", nil)
+	dest := t.TempDir()
+	manifest, err := service.Start(context.Background(), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+		Split: &model.SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Status != model.BackupCompleted {
+		t.Fatalf("unexpected manifest: %+v", manifest)
+	}
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	for _, row := range source.rows {
+		if source.emitted[row.id] != 1 {
+			t.Fatalf("row %d (key %d, day %s) exported %d times, expected exactly once; emitted: %+v",
+				row.id, row.key, row.created.Format("2006-01-02"), source.emitted[row.id], source.emitted)
+		}
+	}
+	// The assembled file must hold all nine rows.
+	store, err := storage.NewStore(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(store.TablePath(manifest.ID, "events"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range source.rows {
+		want := fmt.Sprintf("{\"id\":%d}", row.id)
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("row %d missing from assembled file: %q", row.id, data)
+		}
+	}
+	if manifest.Tables[0].Rows != int64(len(source.rows)) {
+		t.Fatalf("expected %d rows, got %d", len(source.rows), manifest.Tables[0].Rows)
+	}
+}
+
+// A source without a usable sort key (nil bounds) keeps the original
+// day-window slicing — every slice spans a full day and carries no key band.
+func TestSplitBackupFallsBackWithoutSortKey(t *testing.T) {
+	source := &keySource{}
+	service := NewService(nil, source, "test-origin", nil)
+	dest := t.TempDir()
+	manifest, err := service.Start(context.Background(), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range manifest.Tables[0].Slices {
+		if s.KeyColumn != "" {
+			t.Fatalf("date-window slices must not carry a key band: %+v", s)
+		}
+	}
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	for _, call := range source.calls {
+		if call.Range.Key != nil {
+			t.Fatalf("fallback export must not send a key range: %+v", call.Range.Key)
+		}
 	}
 }
