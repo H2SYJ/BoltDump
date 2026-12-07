@@ -1,6 +1,7 @@
 package clickhouse
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -370,7 +371,11 @@ func (c *Client) sampledBounds(ctx context.Context, name, key, where string, par
 			list = append(list, strconv.FormatInt(ranks[i], 10))
 		}
 	}
-	q := "SELECT toString(" + key + ") AS v, i FROM (SELECT " + key + ", row_number() OVER (ORDER BY " + key + ") AS i FROM " + name + where + ") WHERE i IN (" + strings.Join(list, ", ") + ") ORDER BY i"
+	// toInt64(i) matters: row_number() is UInt64, which ClickHouse JSON
+	// serializes quoted ("i":"25000") unless a setting is flipped; Int64
+	// is emitted as a plain number, and the client also tolerates the
+	// quoted form so neither depends on server output settings.
+	q := "SELECT toString(" + key + ") AS v, toInt64(i) AS i FROM (SELECT " + key + ", row_number() OVER (ORDER BY " + key + ") AS i FROM " + name + where + ") WHERE i IN (" + strings.Join(list, ", ") + ") ORDER BY i"
 	rows, err := c.queryIndexedStrings(ctx, q)
 	if err != nil {
 		return nil, err
@@ -394,23 +399,45 @@ func (c *Client) sampledBounds(ctx context.Context, name, key, where string, par
 	return out, nil
 }
 
-// queryIndexedStrings runs a query returning (v, i) pairs — toString(v) plus
-// a rank ordinal — and returns them as i -> v. Rows with unexpected shape
-// fail the scan rather than silently shifting the boundary map.
+// queryIndexedStrings runs a query returning (v, i) pairs — toString(v)
+// plus a rank ordinal — and returns them as i -> v. The ordinal may arrive
+// either as a JSON number or, when the server serializes a 64-bit integer
+// quoted, as a JSON string of digits; both are decoded as exact int64
+// (never float64, which would silently round ranks above 2^53). Rows with
+// unexpected shape fail the scan rather than silently shifting the
+// boundary map.
 func (c *Client) queryIndexedStrings(ctx context.Context, query string) (map[int64]string, error) {
 	out := map[int64]string{}
 	err := c.queryJSONLines(ctx, query, func(line []byte) error {
 		var row struct {
-			V string `json:"v"`
-			I int64  `json:"i"`
+			V string          `json:"v"`
+			I json.RawMessage `json:"i"`
 		}
 		if err := json.Unmarshal(line, &row); err != nil {
 			return err
 		}
-		out[row.I] = row.V
+		i, err := decodeQuotedInt(row.I)
+		if err != nil {
+			return err
+		}
+		out[i] = row.V
 		return nil
 	})
 	return out, err
+}
+
+// decodeQuotedInt parses a JSON integer that may be either a number
+// (12345) or a quoted string ("12345"). Int64 only — no float path.
+func decodeQuotedInt(raw json.RawMessage) (int64, error) {
+	s := string(bytes.TrimSpace(raw))
+	if strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`) && len(s) > 1 {
+		var inner string
+		if err := json.Unmarshal(raw, &inner); err != nil {
+			return 0, err
+		}
+		s = inner
+	}
+	return strconv.ParseInt(s, 10, 64)
 }
 
 // predicate renders the band predicate for export. Bounds arrive as literals

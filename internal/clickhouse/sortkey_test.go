@@ -168,8 +168,10 @@ func TestSliceBoundsStringKeySamplesByRank(t *testing.T) {
 		case strings.Contains(q, "count()"):
 			fmt.Fprint(w, `{"v":"400"}`+"\n")
 		case strings.Contains(q, "row_number() OVER"):
-			// parts=4, total=400 -> ranks 1,100,200,300,400
-			fmt.Fprint(w, `{"v":"aaa","i":1}`+"\n"+`{"v":"bee","i":100}`+"\n"+`{"v":"cee","i":200}`+"\n"+`{"v":"dee","i":300}`+"\n"+`{"v":"zzz","i":400}`+"\n")
+			// parts=4, total=400 -> ranks 1,100,200,300,400. Quoted ints
+			// mimic a server emitting UInt64 i uncast: the client must
+			// decode both shapes.
+			fmt.Fprint(w, `{"v":"aaa","i":"1"}`+"\n"+`{"v":"bee","i":100}`+"\n"+`{"v":"cee","i":"200"}`+"\n"+`{"v":"dee","i":300}`+"\n"+`{"v":"zzz","i":"400"}`+"\n")
 		default:
 			fmt.Fprint(w, "")
 		}
@@ -198,6 +200,9 @@ func TestSliceBoundsStringKeySamplesByRank(t *testing.T) {
 	}
 	if !strings.Contains(joined, "row_number() OVER (ORDER BY `name`)") {
 		t.Fatalf("expected a window-function sample: %s", joined)
+	}
+	if !strings.Contains(joined, "toInt64(i) AS i") {
+		t.Fatalf("UInt64 rank must be cast to Int64 so JSON emits it unquoted: %s", joined)
 	}
 	if !strings.Contains(joined, "i IN (1, 100, 200, 300, 400)") {
 		t.Fatalf("expected evenly spread ranks in: %s", joined)

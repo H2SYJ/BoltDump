@@ -824,7 +824,7 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 // Requiring it is what keeps a data row {"exception": "world"} — a table
 // whose only column happens to be named exception — out of the failure
 // path.
-var exceptionCodePrefix = regexp.MustCompile(`^Code:\s*\d+\.`) 
+var exceptionCodePrefix = regexp.MustCompile(`^Code:\s*\d+\.`)
 
 // tailSnippet caps a non-JSON stream tail for error text without leaking a
 // large payload into the toast.
