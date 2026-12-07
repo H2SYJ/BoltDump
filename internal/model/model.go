@@ -326,10 +326,10 @@ type TableManifest struct {
 	// (see DayLayout); it stays empty for the single-file layout. DateFiles
 	// is the day→files mapping a restore filters on; for the legacy layout
 	// it is empty and DataFile points at the whole-table file.
-	Layout      string          `json:"layout,omitempty"`
-	DateFiles   []DateFile      `json:"dateFiles,omitempty"`
-	StartedAt   time.Time       `json:"startedAt,omitempty"`
-	CompletedAt time.Time       `json:"completedAt,omitempty"`
+	Layout      string     `json:"layout,omitempty"`
+	DateFiles   []DateFile `json:"dateFiles,omitempty"`
+	StartedAt   time.Time  `json:"startedAt,omitempty"`
+	CompletedAt time.Time  `json:"completedAt,omitempty"`
 }
 
 type BackupManifest struct {
@@ -434,14 +434,14 @@ const (
 )
 
 type RestoreTable struct {
-	BackupRows  *int64      `json:"backupRows,string,omitempty"`
-	TargetRows  *int64      `json:"targetRows,string,omitempty"`
-	CountError  string      `json:"countError,omitempty"`
-	UUID        string      `json:"uuid,omitempty"`
-	Name        string      `json:"name"`
-	Status      TableStatus `json:"status"`
-	Skipped     bool        `json:"skipped,omitempty"`
-	Error       string      `json:"error,omitempty"`
+	BackupRows *int64      `json:"backupRows,string,omitempty"`
+	TargetRows *int64      `json:"targetRows,string,omitempty"`
+	CountError string      `json:"countError,omitempty"`
+	UUID       string      `json:"uuid,omitempty"`
+	Name       string      `json:"name"`
+	Status     TableStatus `json:"status"`
+	Skipped    bool        `json:"skipped,omitempty"`
+	Error      string      `json:"error,omitempty"`
 	// RestoredDates/SkippedDates report the actual day coverage for per-day
 	// backups: RestoredDates are day labels whose files were read into the
 	// target, SkippedDates are selected days that had no data file (or whose
@@ -469,7 +469,7 @@ type RestoreTask struct {
 	// Dates is the day-label range the task was asked to restore (from
 	// RestoreRequest); nil means every stored day.
 	Dates *DayRange `json:"dates,omitempty"`
-	Error  string     `json:"error,omitempty"`
+	Error string    `json:"error,omitempty"`
 }
 
 type Schedule struct {

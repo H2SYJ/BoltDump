@@ -354,13 +354,13 @@
 <span class="field-label">已存在的 Atomic 目标数据库</span>
 <input class="input" id="target" type="text" >
 </label>
-<div class="form-field">
+<div class="form-field" id="restoreDays" hidden>
 <span class="field-label">恢复日期范围（可选）</span>
 <div class="toolbar">
 <label class="field-hint" for="restoreFrom">起始日期<input class="input" id="restoreFrom" type="date"></label>
 <label class="field-hint" for="restoreTo">结束日期（含当天）<input class="input" id="restoreTo" type="date"></label>
 </div>
-<p class="field-hint" id="restoreDayHint">留空表示恢复全部日期。按天存储的备份只读取所选日期的文件，缺失日期会在恢复结果中列出；旧版单文件备份忽略此选择。</p>
+<p class="field-hint" id="restoreDayHint"></p>
 </div>
 <p class="callout warn">默认在写入前停止。发现同名表后，可更改目标库或明确确认跳过。不会覆盖或追加。</p>
 <button class="btn " id="choose">返回选择版本</button> <button class="btn btn-primary" id="startRestore">预检并恢复</button>

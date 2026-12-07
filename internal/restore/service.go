@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -294,6 +293,16 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		if err != nil {
 			return s.failed(store, task, state, err)
 		}
+		// The actual restore outcome is checkpointed together with the stage
+		// UUID, BEFORE the atomic rename: when the rename lands on the server
+		// but its reply (or this process) is lost, resume sees our own target
+		// by UUID and completes — and this checkpoint already carries the same
+		// restored/skipped dates and row count an uninterrupted run records.
+		state.RestoredDates, state.SkippedDates = restoredDates, skippedDates
+		if manifestTable.Layout == model.DayLayout {
+			rows := inserted
+			state.BackupRows = &rows
+		}
 		if err := store.SaveRestoreTask(task); err != nil {
 			return task, err
 		}
@@ -302,11 +311,6 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		}
 		state.Status = model.TableCompleted
 		state.CompletedAt = time.Now().UTC()
-		state.RestoredDates, state.SkippedDates = restoredDates, skippedDates
-		if manifestTable.Layout == model.DayLayout {
-			rows := inserted
-			state.BackupRows = &rows
-		}
 		done++
 		task.Restored = append(task.Restored, state.Name)
 		task.UpdatedAt = time.Now().UTC()
@@ -449,11 +453,12 @@ func (s *Service) insertWholeTable(ctx context.Context, store *storage.Store, ma
 }
 
 // insertDayFiles streams a days-layout backup into the staging table: each
-// committed day file is verified against its own sha256 (a corrupt file is
-// fatal, same as before), while a selected day whose file vanished from
-// disk is skipped and reported rather than failing the restore. Returns
-// the days actually restored, the selected days skipped, and the row count
-// the inserted files recorded.
+// committed day file is verified against its own sha256. Every file the
+// manifest registered must exist on disk and must digest-match — a missing
+// or corrupt file is an integrity failure that fails the table instead of
+// silently publishing a partial restore. Returns the days actually
+// restored, the selected days skipped (days the manifest never covered),
+// and the row count the inserted files recorded.
 func (s *Service) insertDayFiles(ctx context.Context, store *storage.Store, manifest model.BackupManifest, table model.TableManifest, plan dayFilePlan, targetDB, stage string) ([]string, []string, int64, error) {
 	skippedSet := map[string]bool{}
 	for _, day := range plan.skipped {
@@ -464,12 +469,7 @@ func (s *Service) insertDayFiles(ctx context.Context, store *storage.Store, mani
 	for _, entry := range plan.files {
 		file, openErr := store.OpenDataFile(manifest.ID, entry.File)
 		if openErr != nil {
-			if errors.Is(openErr, os.ErrNotExist) {
-				skippedSet[entry.Date] = true
-				logging.Default().Warnf(module, "恢复跳过缺失日期文件 %s（%s）", entry.File, table.Name)
-				continue
-			}
-			return nil, nil, rows, openErr
+			return nil, nil, rows, fmt.Errorf("backup file missing: %s: %w", entry.File, openErr)
 		}
 		h := sha256.New()
 		insertErr := s.Source.InsertJSONEachRow(ctx, targetDB, stage, io.TeeReader(file, h))
@@ -485,7 +485,6 @@ func (s *Service) insertDayFiles(ctx context.Context, store *storage.Store, mani
 		}
 		rows += entry.Rows
 		restoredSet[entry.Date] = true
-		delete(skippedSet, entry.Date)
 	}
 	restored := make([]string, 0, len(restoredSet))
 	for day := range restoredSet {
