@@ -230,7 +230,7 @@ func TestDateTime64ScaleBuckets(t *testing.T) {
 		if got := tc.kind.numericBoundExpr("`ts`"); got != tc.expr {
 			t.Fatalf("%s: expr %q want %q", tc.typ, got, tc.expr)
 		}
-		lit, err := tc.kind.boundLiteral("-1")
+		lit, err := tc.kind.boundLiteral(tc.typ, "-1")
 		if err != nil || lit != tc.lit {
 			t.Fatalf("%s: literal %q (%v) want %q", tc.typ, lit, err, tc.lit)
 		}
@@ -298,6 +298,105 @@ func TestSliceBoundsFloatFinite(t *testing.T) {
 }
 
 // Decimal keys keep the float64 interval path (Decimal cannot hold NaN).
+// A Float64 key whose min/max are finite but overflow the float64 range
+// when subtracted ([-1e308, 1e308]) must still produce finite boundaries:
+// big.Float interpolation stays inside [min, max] where a float64
+// difference would overflow to +Inf and poison every interior bound with
+// NaN. Regression: nf=0 with a +Inf step used to emit 'NaN'/'+Inf' bounds
+// and fail the whole export.
+func TestSliceBoundsFloatExtremeRange(t *testing.T) {
+	srv, _ := boundsTestServerWithFloats(t, "x", "Float64", "DateTime",
+		nil, nil,
+		map[string]string{
+			"isFinite(": `{"lo":"-1e308","hi":"1e308","nf":"0"}`,
+		})
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := client.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key == nil {
+		t.Fatal("finite extreme Float64 bounds must keep band slicing, got date fallback")
+	}
+	want := []string{"-1e+308", "0", "1e+308"}
+	if len(key.Bounds) != len(want) {
+		t.Fatalf("bounds: got %v want %v", key.Bounds, want)
+	}
+	for i, b := range key.Bounds {
+		if b != want[i] {
+			t.Fatalf("bound %d: got %q want %q", i, b, want[i])
+		}
+		if strings.Contains(b, "NaN") || strings.Contains(b, "Inf") {
+			t.Fatalf("bound %d non-finite: %q", i, b)
+		}
+	}
+}
+
+// Wide integer keys (Int128/Int256/UInt128/UInt256) cannot render bare
+// literals: ClickHouse parses a literal past the UInt64 range as Float64,
+// losing precision, so a band built from 18446744073709551617 matches 0
+// rows. Bounds render as to<Type>('v') casts with a quoted exact decimal —
+// a bare argument inside the cast still parses as Float64 first.
+func TestSliceBoundsWideIntegerKey(t *testing.T) {
+	srv, _ := boundsTestServer(t, "v", "UInt128", "DateTime",
+		map[string]string{
+			"min(`v`)": "18446744073709551617",
+			"max(`v`)": "18446744073709551619",
+		}, nil)
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := client.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"toUInt128('18446744073709551617')",
+		"toUInt128('18446744073709551618')",
+		"toUInt128('18446744073709551619')",
+	}
+	if key == nil || len(key.Bounds) != len(want) {
+		t.Fatalf("bounds: got %+v want %v", key, want)
+	}
+	for i, b := range key.Bounds {
+		if b != want[i] {
+			t.Fatalf("bound %d: got %q want %q", i, b, want[i])
+		}
+	}
+
+	// Signed wide integer: bounds cross zero and stay exact.
+	srv2, _ := boundsTestServer(t, "v", "Int128", "DateTime",
+		map[string]string{
+			"min(`v`)": "-170141183460469231731687303715884105728",
+			"max(`v`)": "170141183460469231731687303715884105727",
+		}, nil)
+	client2, err := NewClient(Config{URL: srv2.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key2, err := client2.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want2 := []string{
+		"toInt128('-170141183460469231731687303715884105728')",
+		"toInt128('0')",
+		"toInt128('170141183460469231731687303715884105727')",
+	}
+	if key2 == nil || len(key2.Bounds) != len(want2) {
+		t.Fatalf("bounds: got %+v want %v", key2, want2)
+	}
+	for i, b := range key2.Bounds {
+		if b != want2[i] {
+			t.Fatalf("bound %d: got %q want %q", i, b, want2[i])
+		}
+	}
+}
+
 func TestSliceBoundsDecimalKey(t *testing.T) {
 	srv, _ := boundsTestServer(t, "amount", "Decimal(18, 4)", "DateTime",
 		map[string]string{"min(toFloat64(`amount`))": "0", "max(toFloat64(`amount`))": "10"}, nil)
@@ -539,6 +638,8 @@ func TestKeyRangePredicate(t *testing.T) {
 		{Column: "ts", From: "fromUnixTimestamp64Milli(1762061400123)", To: "fromUnixTimestamp64Micro(1762065000123456)"}, // DateTime64 epochs
 		{Column: "ts", From: "fromUnixTimestamp64Nano(1762061400123456789)", To: "fromUnixTimestamp64Nano(-1)"},
 		{Column: "ratio", From: "1.5e+30", To: "-2.5E-3"}, // scientific float
+		{Column: "v", From: "toUInt128('18446744073709551617')", To: "toUInt128('18446744073709551619')"},
+		{Column: "v", From: "toInt256('-57896044618658097711785492504343953926634992332820282019728792003956564819968')", To: "toInt256('0')"},
 	} {
 		if _, err := good.predicate(); err != nil {
 			t.Fatalf("expected acceptance for %+v: %v", good, err)
@@ -553,9 +654,13 @@ func TestKeyRangePredicate(t *testing.T) {
 		{Column: "name", From: "a'", To: "'m'"},          // unquoted head
 		{Column: "id", From: "toDateTime(1); DROP TABLE x", To: "1"},
 		{Column: "id", From: "fromUnixTimestamp64Milli(1); DROP TABLE x", To: "1"},
-		{Column: "id", From: "fromUnixTimestamp64Milli('1')", To: "1"}, // quoted epoch arg
-		{Column: "id", From: "fromUnixTimestamp64Seconds(1)", To: "1"}, // unknown unit
-		{Column: "id", From: "1abc", To: "2"},                          // malformed number
+		{Column: "id", From: "fromUnixTimestamp64Milli('1')", To: "1"},               // quoted epoch arg
+		{Column: "id", From: "fromUnixTimestamp64Seconds(1)", To: "1"},               // unknown unit
+		{Column: "v", From: "toUInt128(18446744073709551617)", To: "toUInt128('1')"}, // bare cast arg = Float64 trap
+		{Column: "v", From: "toUInt128('1'); DROP TABLE x", To: "1"},
+		{Column: "v", From: "toInt64x('1')", To: "1"},    // unknown int width
+		{Column: "v", From: "toUInt128('1.5')", To: "1"}, // non-integer inside cast
+		{Column: "id", From: "1abc", To: "2"},            // malformed number
 	} {
 		if _, err := bad.predicate(); err == nil {
 			t.Fatalf("expected rejection for %+v", bad)

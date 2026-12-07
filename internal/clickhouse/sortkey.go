@@ -120,6 +120,16 @@ func validIntSize(s string) bool {
 	return false
 }
 
+// isWideIntType reports integer types whose values can exceed the UInt64
+// range ClickHouse caps bare integer literals at.
+func isWideIntType(t string) bool {
+	switch t {
+	case "Int128", "Int256", "UInt128", "UInt256":
+		return true
+	}
+	return false
+}
+
 // numericBoundExpr returns the expression whose min/max SliceBounds
 // divides. The ordering must be the column's own, so integers keep the raw
 // column (toString-ing first would order '9' > '10000'), Date converts to
@@ -145,17 +155,25 @@ func (k keyKind) numericBoundExpr(col string) string {
 }
 
 // boundLiteral renders one computed boundary as a ClickHouse literal of the
-// column's comparison type. Integer/float bounds render bare (never quoted:
-// quoting would change a UInt64 band predicate into a string comparison and
-// void the index pruning this exists for); Date bounds are 'YYYY-MM-DD'
-// literals (whole days, no zone); DateTime bounds are toDateTime(epoch)
-// calls — a formatted string would be re-interpreted in the column's
-// timezone and shift the instant, while epoch conversion cannot.
-func (k keyKind) boundLiteral(v string) (string, error) {
+// column's comparison type. Narrow integer and float bounds render bare
+// (never quoted: quoting would change a UInt64 band predicate into a string
+// comparison and void the index pruning this exists for); 128/256-bit
+// integer bounds render as to<Type>('v') calls because ClickHouse parses a
+// bare literal past the UInt64 range as Float64 — precision-lossy AND
+// invalid as a toUInt128 argument (toUInt128(2^64+1) rounds to 2^64+2 via
+// Float64), so the cast argument must be a quoted exact decimal. Date
+// bounds are 'YYYY-MM-DD' literals (whole days, no zone); DateTime bounds
+// are toDateTime(epoch) calls — a formatted string would be re-interpreted
+// in the column's timezone and shift the instant, while epoch conversion
+// cannot.
+func (k keyKind) boundLiteral(typeName, v string) (string, error) {
 	switch k {
 	case keyInteger:
 		if _, ok := new(big.Int).SetString(v, 10); !ok {
 			return "", fmt.Errorf("invalid integer bound %q", v)
+		}
+		if isWideIntType(typeName) {
+			return "to" + typeName + "('" + v + "')", nil
 		}
 		return v, nil
 	case keyFloat, keyDecimal:
@@ -244,9 +262,12 @@ func (c *Client) queryStringColumn(ctx context.Context, query string) ([]string,
 // actually exported, not the whole table's key space. Integer, date and
 // DateTime64 keys divide [min, max] arithmetically — DateTime64 on its epoch
 // integer, so a DST fall-back cannot collapse two distinct instants into one
-// wall-clock boundary; Float/Decimal keys divide on float64, and a Float key
-// holding NaN or ±Inf falls back to date slicing (min/max skip NaN, so a band
-// plan would silently drop those rows). All other types are sampled by rank
+// wall-clock boundary; 128/256-bit integer bounds render as to<Type>('v')
+// casts because a bare literal past UInt64 parses as Float64 and rounds.
+// Float/Decimal keys divide on big.Float (no overflow to ±Inf inside
+// [min, max]), and a Float key holding NaN or ±Inf falls back to date
+// slicing (min/max skip NaN, so a band plan would silently drop those
+// rows). All other types are sampled by rank
 // (see sampledBounds). Boundary literals are exact at the band ends: interior
 // points may repeat (a skewed or low-cardinality column), which yields empty
 // slices but never lost or duplicated rows.
@@ -284,7 +305,7 @@ func (c *Client) SliceBounds(ctx context.Context, database, table string, dateRa
 	if err != nil {
 		return nil, err
 	}
-	bounds, err := c.keyBounds(ctx, database, table, keyColumn, kind, filter, parts)
+	bounds, err := c.keyBounds(ctx, database, table, keyColumn, kind, unwrapType(keyType), filter, parts)
 	if err != nil || len(bounds) < 2 {
 		return nil, err
 	}
@@ -318,7 +339,7 @@ func (c *Client) residualPredicate(ctx context.Context, database, table string, 
 // the metadata-index-only [min, max] and divide it evenly (DateTime64 on its
 // epoch integer); text kinds fetch min/max plus interior points sampled at
 // row ranks total/parts apart.
-func (c *Client) keyBounds(ctx context.Context, database, table, col string, kind keyKind, filter string, parts int) ([]string, error) {
+func (c *Client) keyBounds(ctx context.Context, database, table, col string, kind keyKind, typeName, filter string, parts int) ([]string, error) {
 	name, err := qualified(database, table)
 	if err != nil {
 		return nil, err
@@ -337,15 +358,16 @@ func (c *Client) keyBounds(ctx context.Context, database, table, col string, kin
 		}
 		return bounds, nil
 	}
-	return c.intervalBounds(ctx, name, key, where, kind, parts)
+	return c.intervalBounds(ctx, name, key, where, kind, typeName, parts)
 }
 
 // intervalBounds computes boundaries by dividing [min, max] into equal
 // steps. min/max on an integer or date column are served from the part
 // index, so this adds no table scan. Exact integer math keeps UInt64+
-// boundaries precise; float bounds accept float64 rounding at interior
-// points (band ends stay the exact min/max).
-func (c *Client) intervalBounds(ctx context.Context, name, key, where string, kind keyKind, parts int) ([]string, error) {
+// boundaries precise; float bounds interpolate with big.Float — a float64
+// difference between two finite extremes would overflow to ±Inf and poison
+// every interior bound with NaN (band ends stay the exact min/max).
+func (c *Client) intervalBounds(ctx context.Context, name, key, where string, kind keyKind, typeName string, parts int) ([]string, error) {
 	expr := kind.numericBoundExpr(key)
 	bound := func(agg string) (string, bool, error) {
 		rows, err := c.queryStringColumn(ctx, "SELECT toString("+agg+"("+expr+")) AS v FROM "+name+where)
@@ -378,21 +400,31 @@ func (c *Client) intervalBounds(ctx context.Context, name, key, where string, ki
 	}
 	var out []string
 	if kind == keyFloat || kind == keyDecimal {
-		loF, err := strconv.ParseFloat(lo, 64)
-		if err != nil {
+		// big.Float, not float64: the gap between two finite float64 bounds
+		// can exceed the float64 range ([-1e308, 1e308] gives a +Inf step)
+		// and every interior bound would collapse to NaN — an export that
+		// fails outright rather than slices poorly. big.Float interpolation
+		// stays inside [lo, hi], so each result converts back into the
+		// finite float64 range losslessly.
+		loF, ok := new(big.Float).SetString(lo)
+		if !ok || loF.IsInf() {
 			return nil, fmt.Errorf("invalid lower bound %q", lo)
 		}
-		hiF, err := strconv.ParseFloat(hi, 64)
-		if err != nil {
+		hiF, ok := new(big.Float).SetString(hi)
+		if !ok || hiF.IsInf() {
 			return nil, fmt.Errorf("invalid upper bound %q", hi)
 		}
-		step := (hiF - loF) / float64(parts)
+		step := new(big.Float).Sub(hiF, loF)
+		step.Quo(step, new(big.Float).SetInt64(int64(parts)))
+		cur := new(big.Float).Copy(loF)
 		for i := 0; i <= parts; i++ {
-			v := loF + step*float64(i)
+			v := new(big.Float).Copy(cur)
 			if i == parts {
-				v = hiF // keep the band end exact
+				v.Copy(hiF) // keep the band end exact
 			}
-			out = append(out, strconv.FormatFloat(v, 'g', -1, 64))
+			f64, _ := v.Float64()
+			out = append(out, strconv.FormatFloat(f64, 'g', -1, 64))
+			cur.Add(cur, step)
 		}
 		return out, nil
 	}
@@ -418,7 +450,7 @@ func (c *Client) intervalBounds(ctx context.Context, name, key, where string, ki
 		if i == parts {
 			v.Set(hiI) // keep the band end exact regardless of remainder
 		}
-		lit, err := kind.boundLiteral(v.String())
+		lit, err := kind.boundLiteral(typeName, v.String())
 		if err != nil {
 			return nil, err
 		}
@@ -621,9 +653,12 @@ func (k *KeyRange) predicate() (string, error) {
 
 var (
 	// bareBoundRE covers every unquoted literal SliceBounds renders:
-	// signed integers, float64 (incl. exponent), toDateTime(epoch) and the
-	// DateTime64 epoch constructors (milli/micro/nano).
-	bareBoundRE = regexp.MustCompile(`^(?:toDateTime\(-?\d+\)|fromUnixTimestamp64(?:Milli|Micro|Nano)\(-?\d+\)|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$`)
+	// signed integers, float64 (incl. exponent), toDateTime(epoch), the
+	// DateTime64 epoch constructors (milli/micro/nano), and the wide-integer
+	// casts toInt*/toUInt*('n') — the cast argument is a QUOTED exact
+	// decimal: a bare argument past UInt64 is parsed as Float64 before the
+	// cast runs and silently rounds the boundary.
+	bareBoundRE = regexp.MustCompile(`^(?:toDateTime\(-?\d+\)|fromUnixTimestamp64(?:Milli|Micro|Nano)\(-?\d+\)|toU?Int(?:8|16|32|64|128|256)\('-?\d+'\)|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$`)
 )
 
 // validBoundLiteral accepts a bare numeric/toDateTime literal or a
