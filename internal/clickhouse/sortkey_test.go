@@ -21,6 +21,13 @@ import (
 // prefix). Every captured query is appended to queries.
 func boundsTestServer(t *testing.T, sortingKey, colType, dateType string, minMax map[string]string, quantiles map[string]string) (*httptest.Server, *[]string) {
 	t.Helper()
+	return boundsTestServerWithFloats(t, sortingKey, colType, dateType, minMax, quantiles, nil)
+}
+
+// boundsTestServerWithFloats additionally answers the single-scan Float
+// bounds query (lo/hi/nf columns) from floats, matched by prefix.
+func boundsTestServerWithFloats(t *testing.T, sortingKey, colType, dateType string, minMax, quantiles, floats map[string]string) (*httptest.Server, *[]string) {
+	t.Helper()
 	var queries []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query().Get("query")
@@ -36,11 +43,20 @@ func boundsTestServer(t *testing.T, sortingKey, colType, dateType string, minMax
 			fmt.Fprint(w, `{"tz":"UTC"}`+"\n")
 		default:
 			matched := false
-			for prefix, v := range minMax {
+			for prefix, v := range floats {
 				if strings.Contains(q, prefix) {
-					fmt.Fprintf(w, `{"v":%q}`+"\n", v)
+					fmt.Fprintln(w, v)
 					matched = true
 					break
+				}
+			}
+			if !matched {
+				for prefix, v := range minMax {
+					if strings.Contains(q, prefix) {
+						fmt.Fprintf(w, `{"v":%q}`+"\n", v)
+						matched = true
+						break
+					}
 				}
 			}
 			if !matched {
@@ -140,6 +156,163 @@ func TestSliceBoundsDateTimeKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"toDateTime(1767225600)", "toDateTime(1767355200)", "toDateTime(1767484800)"}
+	for i, b := range key.Bounds {
+		if b != want[i] {
+			t.Fatalf("bound %d: got %q want %q", i, b, want[i])
+		}
+	}
+}
+
+// A DateTime64 sorting key is divided on its epoch integer, never on a
+// formatted wall-clock string. During a DST fall-back 01:30 local occurs
+// twice in the zone, so toString() maps two distinct instants to one
+// boundary and the closed band drops the second occurrence. The two
+// timestamps below are exactly that pair in America/New_York
+// (2025-11-02 01:30 EDT = …400123, 01:30 EST = …000123 +1h).
+func TestSliceBoundsDateTime64KeyUsesEpoch(t *testing.T) {
+	srv, queries := boundsTestServer(t, "created", "DateTime64(3, 'America/New_York')", "DateTime64(3, 'America/New_York')",
+		map[string]string{
+			"min(toUnixTimestamp64Milli(`created`))": "1762061400123",
+			"max(toUnixTimestamp64Milli(`created`))": "1762065000123",
+		}, nil)
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := client.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key == nil {
+		t.Fatal("DateTime64 key must be band-sliced, got date fallback")
+	}
+	want := []string{
+		"fromUnixTimestamp64Milli(1762061400123)",
+		"fromUnixTimestamp64Milli(1762063200123)",
+		"fromUnixTimestamp64Milli(1762065000123)",
+	}
+	if len(key.Bounds) != len(want) {
+		t.Fatalf("bounds: got %v want %v", key.Bounds, want)
+	}
+	for i, b := range key.Bounds {
+		if b != want[i] {
+			t.Fatalf("bound %d: got %q want %q", i, b, want[i])
+		}
+	}
+	if key.Bounds[0] == key.Bounds[2] {
+		t.Fatalf("distinct instants collapsed to one boundary: %v", key.Bounds)
+	}
+	for _, q := range *queries {
+		if strings.Contains(q, "toString(`created`)") || strings.Contains(q, "toString(min(`created`)") {
+			t.Fatalf("DateTime64 bounds must not come from a wall-clock string: %s", q)
+		}
+	}
+}
+
+// Every DateTime64 precision maps to the epoch unit that represents it
+// exactly; a scale that cannot be parsed degrades to date slicing instead of
+// guessing a unit (which would shift every boundary).
+func TestDateTime64ScaleBuckets(t *testing.T) {
+	for _, tc := range []struct {
+		typ  string
+		kind keyKind
+		expr string
+		lit  string
+	}{
+		{"DateTime64(0)", keyDateTime64Milli, "toUnixTimestamp64Milli(`ts`)", "fromUnixTimestamp64Milli(-1)"},
+		{"DateTime64(3, 'UTC')", keyDateTime64Milli, "toUnixTimestamp64Milli(`ts`)", "fromUnixTimestamp64Milli(-1)"},
+		{"DateTime64(6)", keyDateTime64Micro, "toUnixTimestamp64Micro(`ts`)", "fromUnixTimestamp64Micro(-1)"},
+		{"DateTime64(9, 'Asia/Shanghai')", keyDateTime64Nano, "toUnixTimestamp64Nano(`ts`)", "fromUnixTimestamp64Nano(-1)"},
+	} {
+		if got := boundKind(unwrapType(tc.typ)); got != tc.kind {
+			t.Fatalf("%s: kind %v want %v", tc.typ, got, tc.kind)
+		}
+		if got := tc.kind.numericBoundExpr("`ts`"); got != tc.expr {
+			t.Fatalf("%s: expr %q want %q", tc.typ, got, tc.expr)
+		}
+		lit, err := tc.kind.boundLiteral("-1")
+		if err != nil || lit != tc.lit {
+			t.Fatalf("%s: literal %q (%v) want %q", tc.typ, lit, err, tc.lit)
+		}
+	}
+	for _, typ := range []string{"DateTime64", "DateTime64(x)", "DateTime64(12)", "DateTime64(3, 'UTC'"} {
+		if got := boundKind(unwrapType(typ)); got != keyUnsupported {
+			t.Fatalf("%s: unparsable scale must fall back to date slicing, got kind %v", typ, got)
+		}
+	}
+}
+
+// min()/max() skip NaN, so a Float key holding NaN would produce bands that
+// cover [0,1] while the NaN row matches none of them — a silent row loss.
+// ±Inf bounds would render as literals ClickHouse rejects. Both cases must
+// degrade to date slicing, which keeps the backup complete.
+func TestSliceBoundsFloatNonFiniteFallsBack(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		line string
+	}{
+		{"NaN present", `{"lo":"0","hi":"1","nf":"3"}`},
+		{"infinite bounds", `{"lo":"-Inf","hi":"+Inf","nf":"0"}`},
+		{"all NaN", `{"lo":"nan","hi":"nan","nf":"3"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := boundsTestServerWithFloats(t, "score", "Float64", "DateTime", nil, nil,
+				map[string]string{"countIf(NOT isFinite(": tc.line})
+			client, err := NewClient(Config{URL: srv.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			key, err := client.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if key != nil {
+				t.Fatalf("non-finite Float key must degrade to date slicing, got %+v", key)
+			}
+		})
+	}
+}
+
+// A finite Float key still divides arithmetically, and its bounds are bare
+// numeric literals so the primary index keeps pruning.
+func TestSliceBoundsFloatFinite(t *testing.T) {
+	srv, _ := boundsTestServerWithFloats(t, "score", "Float64", "DateTime", nil, nil,
+		map[string]string{"countIf(NOT isFinite(": `{"lo":"0","hi":"100","nf":"0"}`})
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := client.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"0", "25", "50", "75", "100"}
+	if len(key.Bounds) != len(want) {
+		t.Fatalf("bounds: got %v want %v", key.Bounds, want)
+	}
+	for i, b := range key.Bounds {
+		if b != want[i] {
+			t.Fatalf("bound %d: got %q want %q", i, b, want[i])
+		}
+	}
+}
+
+// Decimal keys keep the float64 interval path (Decimal cannot hold NaN).
+func TestSliceBoundsDecimalKey(t *testing.T) {
+	srv, _ := boundsTestServer(t, "amount", "Decimal(18, 4)", "DateTime",
+		map[string]string{"min(toFloat64(`amount`))": "0", "max(toFloat64(`amount`))": "10"}, nil)
+	client, err := NewClient(Config{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := client.SliceBounds(context.Background(), "qa", "events", dayRangeForBounds(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"0", "5", "10"}
+	if len(key.Bounds) != len(want) {
+		t.Fatalf("bounds: got %v want %v", key.Bounds, want)
+	}
 	for i, b := range key.Bounds {
 		if b != want[i] {
 			t.Fatalf("bound %d: got %q want %q", i, b, want[i])
@@ -363,6 +536,8 @@ func TestKeyRangePredicate(t *testing.T) {
 		{Column: "name", From: "'a\\b'", To: "'c\\d'"},   // escaped backslashes
 		{Column: "name", From: "''", To: "'z'"},          // empty-string bound
 		{Column: "created", From: "toDateTime(1767225600)", To: "toDateTime(1767484800)"},
+		{Column: "ts", From: "fromUnixTimestamp64Milli(1762061400123)", To: "fromUnixTimestamp64Micro(1762065000123456)"}, // DateTime64 epochs
+		{Column: "ts", From: "fromUnixTimestamp64Nano(1762061400123456789)", To: "fromUnixTimestamp64Nano(-1)"},
 		{Column: "ratio", From: "1.5e+30", To: "-2.5E-3"}, // scientific float
 	} {
 		if _, err := good.predicate(); err != nil {
@@ -377,7 +552,10 @@ func TestKeyRangePredicate(t *testing.T) {
 		{Column: "name", From: "'a'x'", To: "'m'"},       // quote mid-literal
 		{Column: "name", From: "a'", To: "'m'"},          // unquoted head
 		{Column: "id", From: "toDateTime(1); DROP TABLE x", To: "1"},
-		{Column: "id", From: "1abc", To: "2"}, // malformed number
+		{Column: "id", From: "fromUnixTimestamp64Milli(1); DROP TABLE x", To: "1"},
+		{Column: "id", From: "fromUnixTimestamp64Milli('1')", To: "1"}, // quoted epoch arg
+		{Column: "id", From: "fromUnixTimestamp64Seconds(1)", To: "1"}, // unknown unit
+		{Column: "id", From: "1abc", To: "2"},                          // malformed number
 	} {
 		if _, err := bad.predicate(); err == nil {
 			t.Fatalf("expected rejection for %+v", bad)

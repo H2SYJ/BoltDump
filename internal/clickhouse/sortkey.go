@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"regexp"
 	"strconv"
@@ -31,17 +32,27 @@ import (
 type keyKind int
 
 const (
-	keyUnsupported keyKind = iota
-	keyInteger             // Int*/UInt*: exact big-int interval math, bare literals
-	keyFloat               // Float*/Decimal*: float64 interval math, bare literals
-	keyDateDays            // Date/Date32: toInt32 days, 'YYYY-MM-DD' literals
-	keyDateSeconds         // DateTime (any zone): toInt64 epoch seconds, toDateTime(epoch) literals
-	keyText                // everything else: min/max + ordered offset sample, quoted literals
+	keyUnsupported     keyKind = iota
+	keyInteger                 // Int*/UInt*: exact big-int interval math, bare literals
+	keyFloat                   // Float32/64: float64 interval math, non-finite guard, bare literals
+	keyDecimal                 // Decimal*: float64 interval math (no NaN/Inf possible), bare literals
+	keyDateDays                // Date/Date32: toInt32 days, 'YYYY-MM-DD' literals
+	keyDateSeconds             // DateTime (any zone): toInt64 epoch seconds, toDateTime(epoch) literals
+	keyDateTime64Milli         // DateTime64(0..3): epoch milliseconds, fromUnixTimestamp64Milli literals
+	keyDateTime64Micro         // DateTime64(4..6): epoch microseconds, fromUnixTimestamp64Micro literals
+	keyDateTime64Nano          // DateTime64(7..9): epoch nanoseconds, fromUnixTimestamp64Nano literals
+	keyText                    // everything else: min/max + ordered offset sample, quoted literals
 )
 
 // boundKind classifies an unwrapped type for boundary computation.
-// DateTime64 stays text: its subsecond precision does not survive an
-// epoch-integer round trip, so its bounds come from rank sampling.
+//
+// DateTime64 is divided on its underlying epoch integer, NOT on a formatted
+// local-time string: during a DST fall-back the same wall-clock reading
+// occurs twice in a zone, so toString() collapses two distinct instants to
+// one boundary and the closed interval drops the second occurrence. An
+// epoch integer keeps the instant (and the type's sub-second precision) —
+// see dateTime64Unit for the precision bucket. A DateTime64 whose scale
+// cannot be parsed degrades to date slicing rather than guessing.
 func boundKind(unwrapped string) keyKind {
 	switch baseDateType(unwrapped) {
 	case "Date", "Date32":
@@ -49,7 +60,15 @@ func boundKind(unwrapped string) keyKind {
 	case "DateTime":
 		return keyDateSeconds
 	case "DateTime64":
-		return keyText
+		switch dateTime64Unit(unwrapped) {
+		case time.Millisecond:
+			return keyDateTime64Milli
+		case time.Microsecond:
+			return keyDateTime64Micro
+		case time.Nanosecond:
+			return keyDateTime64Nano
+		}
+		return keyUnsupported
 	}
 	if strings.HasPrefix(unwrapped, "Int") && validIntSize(unwrapped[3:]) {
 		return keyInteger
@@ -61,9 +80,36 @@ func boundKind(unwrapped string) keyKind {
 		return keyFloat
 	}
 	if strings.HasPrefix(unwrapped, "Decimal") {
-		return keyFloat
+		return keyDecimal
 	}
 	return keyText
+}
+
+// dateTime64Unit buckets a DateTime64 precision into the epoch unit that
+// can represent every value of that precision exactly: 0..3 → ms, 4..6 → µs,
+// 7..9 → ns. Returns 0 when the scale is missing or unparsable.
+func dateTime64Unit(unwrapped string) time.Duration {
+	open := strings.IndexByte(unwrapped, '(')
+	close := strings.IndexByte(unwrapped, ')')
+	if open < 0 || close <= open {
+		return 0
+	}
+	spec := unwrapped[open+1 : close]
+	if comma := strings.IndexByte(spec, ','); comma >= 0 {
+		spec = spec[:comma]
+	}
+	scale, err := strconv.Atoi(strings.TrimSpace(spec))
+	if err != nil || scale < 0 || scale > 9 {
+		return 0
+	}
+	switch {
+	case scale <= 3:
+		return time.Millisecond
+	case scale <= 6:
+		return time.Microsecond
+	default:
+		return time.Nanosecond
+	}
 }
 
 func validIntSize(s string) bool {
@@ -86,8 +132,14 @@ func (k keyKind) numericBoundExpr(col string) string {
 		return "toInt32(" + col + ")"
 	case keyDateSeconds:
 		return "toInt64(" + col + ")"
-	case keyFloat:
+	case keyFloat, keyDecimal:
 		return "toFloat64(" + col + ")"
+	case keyDateTime64Milli:
+		return "toUnixTimestamp64Milli(" + col + ")"
+	case keyDateTime64Micro:
+		return "toUnixTimestamp64Micro(" + col + ")"
+	case keyDateTime64Nano:
+		return "toUnixTimestamp64Nano(" + col + ")"
 	}
 	return col
 }
@@ -106,12 +158,30 @@ func (k keyKind) boundLiteral(v string) (string, error) {
 			return "", fmt.Errorf("invalid integer bound %q", v)
 		}
 		return v, nil
-	case keyFloat:
+	case keyFloat, keyDecimal:
 		f, err := strconv.ParseFloat(v, 64)
 		if err != nil {
 			return "", fmt.Errorf("invalid float bound %q", v)
 		}
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return "", fmt.Errorf("non-finite float bound %q", v)
+		}
 		return strconv.FormatFloat(f, 'g', -1, 64), nil
+	case keyDateTime64Milli, keyDateTime64Micro, keyDateTime64Nano:
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return "", fmt.Errorf("invalid datetime64 bound %q", v)
+		}
+		// A fromUnixTimestamp64* call is an instant, not a wall-clock
+		// string: it cannot be re-interpreted in the column's zone and
+		// cannot collapse across a DST fall-back. The unit matches the
+		// column precision bucket, so the value is exact.
+		fn := map[keyKind]string{
+			keyDateTime64Milli: "fromUnixTimestamp64Milli",
+			keyDateTime64Micro: "fromUnixTimestamp64Micro",
+			keyDateTime64Nano:  "fromUnixTimestamp64Nano",
+		}[k]
+		return fn + "(" + strconv.FormatInt(n, 10) + ")", nil
 	case keyDateDays:
 		days, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {
@@ -171,12 +241,15 @@ func (c *Client) queryStringColumn(ctx context.Context, query string) ([]string,
 // slicing) and when the bound set cannot be computed.
 //
 // Bounds are restricted to the date range so slice sizes reflect the rows
-// actually exported, not the whole table's key space. Integer and date keys
-// divide [min, max] arithmetically; Float/Decimal keys divide on float64;
-// all other types are sampled by rank (see sampledBounds). Boundary literals
-// are exact at the band ends: interior points may repeat (a skewed or
-// low-cardinality column), which yields empty slices but never lost or
-// duplicated rows.
+// actually exported, not the whole table's key space. Integer, date and
+// DateTime64 keys divide [min, max] arithmetically — DateTime64 on its epoch
+// integer, so a DST fall-back cannot collapse two distinct instants into one
+// wall-clock boundary; Float/Decimal keys divide on float64, and a Float key
+// holding NaN or ±Inf falls back to date slicing (min/max skip NaN, so a band
+// plan would silently drop those rows). All other types are sampled by rank
+// (see sampledBounds). Boundary literals are exact at the band ends: interior
+// points may repeat (a skewed or low-cardinality column), which yields empty
+// slices but never lost or duplicated rows.
 func (c *Client) SliceBounds(ctx context.Context, database, table string, dateRange *DateRange, parts int) (*SortKey, error) {
 	if dateRange == nil || parts < 1 {
 		return nil, errors.New("SliceBounds requires a date range and at least one part")
@@ -242,8 +315,9 @@ func (c *Client) residualPredicate(ctx context.Context, database, table string, 
 }
 
 // keyBounds produces parts+1 ordered literals. Numeric and date kinds take
-// the metadata-index-only [min, max] and divide it evenly; text kinds fetch
-// min/max plus interior points sampled at row ranks total/parts apart.
+// the metadata-index-only [min, max] and divide it evenly (DateTime64 on its
+// epoch integer); text kinds fetch min/max plus interior points sampled at
+// row ranks total/parts apart.
 func (c *Client) keyBounds(ctx context.Context, database, table, col string, kind keyKind, filter string, parts int) ([]string, error) {
 	name, err := qualified(database, table)
 	if err != nil {
@@ -280,16 +354,30 @@ func (c *Client) intervalBounds(ctx context.Context, name, key, where string, ki
 		}
 		return rows[0], true, nil
 	}
-	lo, ok, err := bound("min")
-	if err != nil || !ok {
-		return nil, err
-	}
-	hi, ok, err := bound("max")
-	if err != nil || !ok {
-		return nil, err
+	var lo, hi string
+	if kind == keyFloat {
+		// Float keys need the non-finite guard in finiteFloatBounds; an
+		// empty result there means "fall back", not "no rows".
+		var err error
+		lo, hi, err = c.finiteFloatBounds(ctx, name, expr, where)
+		if err != nil {
+			return nil, err
+		}
+		if lo == "" || hi == "" {
+			return nil, nil
+		}
+	} else {
+		var ok bool
+		var err error
+		if lo, ok, err = bound("min"); err != nil || !ok {
+			return nil, err
+		}
+		if hi, ok, err = bound("max"); err != nil || !ok {
+			return nil, err
+		}
 	}
 	var out []string
-	if kind == keyFloat {
+	if kind == keyFloat || kind == keyDecimal {
 		loF, err := strconv.ParseFloat(lo, 64)
 		if err != nil {
 			return nil, fmt.Errorf("invalid lower bound %q", lo)
@@ -341,6 +429,48 @@ func (c *Client) intervalBounds(ctx context.Context, name, key, where string, ki
 		}
 	}
 	return out, nil
+}
+
+// finiteFloatBounds returns the min/max of a Float key column, or empty
+// strings when the column holds any NaN or ±Inf value.
+//
+// min()/max() skip NaN, so a column of [0, 1, NaN] reports 0..1 and the NaN
+// row falls outside every closed band — a silent row loss. ±Inf would render
+// as "-Inf"/"+Inf" literals that ClickHouse rejects. Both cases are detected
+// in the same aggregate scan that computes the bounds, and the caller then
+// degrades to date slicing, which keeps the backup complete at the documented
+// cost instead of dropping rows.
+func (c *Client) finiteFloatBounds(ctx context.Context, name, expr, where string) (string, string, error) {
+	var lo, hi, nonFinite string
+	query := "SELECT toString(min(" + expr + ")) AS lo, toString(max(" + expr + ")) AS hi, " +
+		"toString(countIf(NOT isFinite(" + expr + "))) AS nf FROM " + name + where
+	err := c.queryJSONLines(ctx, query, func(line []byte) error {
+		var row struct {
+			Lo string `json:"lo"`
+			Hi string `json:"hi"`
+			NF string `json:"nf"`
+		}
+		if err := json.Unmarshal(line, &row); err != nil {
+			return err
+		}
+		lo, hi, nonFinite = row.Lo, row.Hi, row.NF
+		return nil
+	})
+	if err != nil || lo == "" || hi == "" {
+		return "", "", err
+	}
+	if n := strings.TrimSpace(nonFinite); n != "" && n != "0" {
+		logging.Default().Infof("clickhouse", "表 %s 排序键含 %s 个 NaN/Inf 值，回退日期切片以避免遗漏行", name, n)
+		return "", "", nil
+	}
+	for _, v := range []string{lo, hi} {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			logging.Default().Infof("clickhouse", "表 %s 排序键边界 %q 非有限，回退日期切片", name, v)
+			return "", "", nil
+		}
+	}
+	return lo, hi, nil
 }
 
 // sampledBounds renders boundaries for kinds without ordered arithmetic.
@@ -491,8 +621,9 @@ func (k *KeyRange) predicate() (string, error) {
 
 var (
 	// bareBoundRE covers every unquoted literal SliceBounds renders:
-	// signed integers, float64 (incl. exponent) and toDateTime(epoch).
-	bareBoundRE = regexp.MustCompile(`^(?:toDateTime\(-?\d+\)|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$`)
+	// signed integers, float64 (incl. exponent), toDateTime(epoch) and the
+	// DateTime64 epoch constructors (milli/micro/nano).
+	bareBoundRE = regexp.MustCompile(`^(?:toDateTime\(-?\d+\)|fromUnixTimestamp64(?:Milli|Micro|Nano)\(-?\d+\)|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$`)
 )
 
 // validBoundLiteral accepts a bare numeric/toDateTime literal or a
