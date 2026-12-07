@@ -29,6 +29,12 @@ type Source interface {
 	CreateStatement(context.Context, string, string) (string, error)
 	ExportTable(context.Context, string, string, *DateRange, io.Writer) (int64, int64, error)
 	SliceBounds(context.Context, string, string, *DateRange, int) (*SortKey, error)
+	// DateColumn reports the resolved day semantics of a date-range column:
+	// its base type and the timezone whose natural days define "one day" —
+	// the declared zone of DateTime('Zone')/DateTime64(P,'Zone'), else the
+	// source server's session timezone. The backup writer uses it both to
+	// align slice windows and to assign every row to its per-day file.
+	DateColumn(context.Context, string, string, string) (*DateColumn, error)
 	ExistingTables(context.Context, string) (map[string]bool, error)
 	Execute(context.Context, string) error
 	InsertJSONEachRow(context.Context, string, string, io.Reader) error
@@ -38,6 +44,12 @@ type DateRange struct {
 	Column string
 	From   time.Time
 	To     time.Time
+	// Zone, when set, declares the timezone in which From/To were computed
+	// (the date column's own timezone for new exports): bounds are instants
+	// aligned to loc's midnight and rendered in that same zone. A nil Zone
+	// keeps the legacy contract — UTC-midnight instants interpreted per
+	// column type — which resumed pre-upgrade manifests still rely on.
+	Zone *time.Location
 	// Key, when set, prepends a sort-key band predicate to the WHERE clause:
 	// the backup planner derives it from system.tables.sorting_key so the
 	// primary index prunes each slice's granules, while Column/From/To stays
@@ -449,45 +461,89 @@ func declaredZone(unwrapped string) string {
 // datePredicate builds the WHERE predicate for a ranged export. The
 // literal shape and its interpretation zone both depend on the column's
 // declared type:
-//   - Date/Date32 columns hold whole days only; bounds are validated to
-//     be UTC-midnight-aligned upstream (model.DateRange.Valid), so plain
-//     'YYYY-MM-DD' literals reproduce the original contract. Hour-level
-//     literal components would be a type mismatch against Date.
-//   - DateTime/DateTime64 literal strings are interpreted in the column's
-//     timezone (declared, else the server's). Bounds are UTC instants;
-//     converting them into the column's zone keeps the time-of-day exact,
-//     so a 'Asia/Shanghai' column sees '... 08:00:00' for a UTC midnight.
+//   - The interpretation zone is r.Zone when the caller resolved it (the
+//     column's own timezone for new exports), else it falls back to the
+//     legacy rule: UTC for Date/Date32 literals and the declared-or-server
+//     zone for DateTime/DateTime64 literals.
+//   - Date/Date32 columns hold whole days only, so bounds must sit exactly
+//     on a midnight of the interpretation zone; the literal is the day
+//     label 'YYYY-MM-DD' rendered in that zone.
+//   - DateTime/DateTime64 literal strings are interpreted by ClickHouse in
+//     the column's timezone, so rendering the bound instant in that same
+//     zone keeps the day boundary exact: a zone-midnight instant yields
+//     '... 00:00:00', and an 'Asia/Shanghai' column sees a Shanghai day.
 func (c *Client) datePredicate(ctx context.Context, r *DateRange, declaredType string) (string, error) {
 	col := quoteIdentifier(r.Column)
 	unwrapped := unwrapType(declaredType)
 	switch baseDateType(unwrapped) {
 	case "Date", "Date32":
-		from := r.From.UTC()
-		to := r.To.UTC()
-		// Bounds are midnight-aligned by contract, but defensively reject a
-		// bound carrying a time-of-day: a Date column cannot represent it.
-		if from.Hour() != 0 || from.Minute() != 0 || from.Second() != 0 || from.Nanosecond() != 0 ||
-			to.Hour() != 0 || to.Minute() != 0 || to.Second() != 0 || to.Nanosecond() != 0 {
-			return "", fmt.Errorf("column %s is %s (whole days); range bounds must be UTC-midnight aligned", r.Column, declaredType)
+		loc := r.Zone
+		if loc == nil {
+			loc = time.UTC
 		}
-		return col + " >= " + quoteLiteral(from.Format("2006-01-02")) + " AND " + col + " < " + quoteLiteral(to.Format("2006-01-02")), nil
+		if !zoneMidnight(r.From, loc) || !zoneMidnight(r.To, loc) {
+			return "", fmt.Errorf("column %s is %s (whole days); range bounds must be midnight-aligned in the interpretation zone", r.Column, declaredType)
+		}
+		return col + " >= " + quoteLiteral(r.From.In(loc).Format("2006-01-02")) + " AND " + col + " < " + quoteLiteral(r.To.In(loc).Format("2006-01-02")), nil
 	case "DateTime", "DateTime64":
-		zone := declaredZone(unwrapped)
-		var loc *time.Location
-		var err error
-		if zone != "" {
-			loc, err = time.LoadLocation(zone)
-		} else {
-			loc, err = c.serverZone(ctx)
-		}
-		if err != nil {
-			return "", fmt.Errorf("resolve timezone for %s (%s): %w", r.Column, declaredType, err)
+		loc := r.Zone
+		if loc == nil {
+			zone := declaredZone(unwrapped)
+			var err error
+			if zone != "" {
+				loc, err = time.LoadLocation(zone)
+			} else {
+				loc, err = c.serverZone(ctx)
+			}
+			if err != nil {
+				return "", fmt.Errorf("resolve timezone for %s (%s): %w", r.Column, declaredType, err)
+			}
 		}
 		const layout = "2006-01-02 15:04:05"
 		return col + " >= " + quoteLiteral(r.From.In(loc).Format(layout)) + " AND " + col + " < " + quoteLiteral(r.To.In(loc).Format(layout)), nil
 	default:
 		return "", fmt.Errorf("column %s has type %s, expected Date/Date32/DateTime/DateTime64 for date-range export", r.Column, declaredType)
 	}
+}
+
+func zoneMidnight(t time.Time, loc *time.Location) bool {
+	l := t.In(loc)
+	return l.Hour() == 0 && l.Minute() == 0 && l.Second() == 0 && l.Nanosecond() == 0
+}
+
+// DateColumn is the resolved day semantics of a date-range column: Base is
+// Date/Date32/DateTime/DateTime64 and Zone is the timezone whose natural
+// days define the file a row belongs to (declared DateTime zone, else the
+// server session timezone; for Date/Date32 the server zone is used for
+// uniformity, though only the 'YYYY-MM-DD' value matters).
+type DateColumn struct {
+	Base string
+	Zone *time.Location
+}
+
+// DateColumn resolves the column's declared type and its day timezone. The
+// type lookup and server timezone are cached on the client, so per-table
+// resolution costs one system.columns query at most.
+func (c *Client) DateColumn(ctx context.Context, database, table, column string) (*DateColumn, error) {
+	declared, err := c.columnType(ctx, database, table, column)
+	if err != nil {
+		return nil, err
+	}
+	base := baseDateType(unwrapType(declared))
+	if base == "" {
+		return nil, fmt.Errorf("column %s has type %s, expected Date/Date32/DateTime/DateTime64 for date-range export", column, declared)
+	}
+	zone := declaredZone(unwrapType(declared))
+	var loc *time.Location
+	if zone != "" {
+		loc, err = time.LoadLocation(zone)
+	} else {
+		loc, err = c.serverZone(ctx)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolve timezone for %s (%s): %w", column, declared, err)
+	}
+	return &DateColumn{Base: base, Zone: loc}, nil
 }
 
 func qualified(db, table string) (string, error) {

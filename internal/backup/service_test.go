@@ -29,6 +29,23 @@ func (sliceFallback) SliceBounds(context.Context, string, string, *clickhouse.Da
 	return nil, nil
 }
 
+// DateColumn gives every test source a UTC DateTime date column, so day
+// routing and the residual date window agree with the UTC fixtures.
+func (sliceFallback) DateColumn(context.Context, string, string, string) (*clickhouse.DateColumn, error) {
+	return &clickhouse.DateColumn{Base: "DateTime", Zone: time.UTC}, nil
+}
+
+// withDay injects the date column into one JSONEachRow line, carrying the
+// export window's first day, so day routing files the row under the day the
+// slice covers.
+func withDay(line string, r *clickhouse.DateRange) string {
+	day := "2026-01-01"
+	if r != nil && !r.From.IsZero() {
+		day = r.From.UTC().Format("2006-01-02")
+	}
+	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "}") + ",\"created\":\"" + day + "\"}\n"
+}
+
 type fakeSource struct {
 	sliceFallback
 	interrupted bool
@@ -45,7 +62,7 @@ func (f *fakeSource) ExportTable(ctx context.Context, _, _ string, _ *clickhouse
 	if f.interrupted {
 		return 0, 0, context.Canceled
 	}
-	data := "{\"id\":1}\n"
+	data := withDay("{\"id\":1}\n", nil)
 	if _, err := io.Copy(dst, strings.NewReader(data)); err != nil {
 		return 0, 0, err
 	}
@@ -114,7 +131,7 @@ func (f *recordingSource) ExportTable(_ context.Context, database, table string,
 	if fail != nil {
 		return 0, 0, fail
 	}
-	data := "{\"id\":1}\n"
+	data := withDay("{\"id\":1}\n", r)
 	if _, err := io.Copy(dst, strings.NewReader(data)); err != nil {
 		return 0, 0, err
 	}
@@ -186,26 +203,45 @@ func TestSplitBackupExportsDailySlices(t *testing.T) {
 			t.Fatalf("missing slice window [%s, %s); calls: %+v", w.from, w.to, source.calls)
 		}
 	}
-	// The final table file exists and slice files are cleaned up.
+	// The per-day files ARE the product: one file per (day, slice), no
+	// assembled single file, and the manifest records each file with its
+	// own digest.
 	store, err := storage.NewStore(dest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(store.TablePath(manifest.ID, "events")); err != nil {
-		t.Fatalf("final table file missing: %v", err)
+	if _, err := os.Stat(store.TablePath(manifest.ID, "events")); !os.IsNotExist(err) {
+		t.Fatalf("days layout must not produce a single table file: %v", err)
+	}
+	if len(table.DateFiles) != 3 {
+		t.Fatalf("expected 3 day files, got %+v", table.DateFiles)
+	}
+	var total int64
+	for i, day := range []string{"2026-01-01", "2026-01-02", "2026-01-03"} {
+		entry := table.DateFiles[i]
+		if entry.Date != day {
+			t.Fatalf("day file %d must be %s, got %+v", i, day, entry)
+		}
+		data, readErr := os.ReadFile(store.DaySlicePath(manifest.ID, "events", day, i))
+		if readErr != nil {
+			t.Fatalf("day file for %s missing: %v", day, readErr)
+		}
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != entry.Digest {
+			t.Fatalf("day file %s must pass its recorded checksum", entry.File)
+		}
+		if strings.Count(string(data), "\"created\":\""+day+"\"") != 1 {
+			t.Fatalf("day file %s must hold exactly its own row, got %q", entry.File, data)
+		}
+		total += entry.Rows
+	}
+	if total != 3 {
+		t.Fatalf("day files must account for all 3 rows, got %d", total)
 	}
 	for i := range table.Slices {
 		if _, err := os.Stat(store.SlicePath(manifest.ID, "events", i)); !os.IsNotExist(err) {
-			t.Fatalf("slice %d file not cleaned up after assembly", i)
+			t.Fatalf("slice %d must not leave a legacy slice file", i)
 		}
-	}
-	// Concatenated content is all slices' rows.
-	data, err := os.ReadFile(store.TablePath(manifest.ID, "events"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Count(string(data), "{\"id\":1}") != 3 {
-		t.Fatalf("expected 3 concatenated rows, got %q", data)
 	}
 }
 
@@ -386,7 +422,7 @@ func (f *flakyCountSource) ExportTable(_ context.Context, database, table string
 	if fail {
 		return 0, 0, errors.New("boom")
 	}
-	n, err := io.WriteString(dst, f.data)
+	n, err := io.WriteString(dst, withDay(f.data, r))
 	return int64(1), int64(n), err
 }
 func (f *flakyCountSource) ExistingTables(context.Context, string) (map[string]bool, error) {
@@ -548,14 +584,15 @@ func TestManualStopDuringSplitKeepsCompletedSlices(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Slice 0's committed file survives; the interrupted slice's .part is gone.
-	if _, err := os.Stat(store.SlicePath(manifest.ID, "events", 0)); err != nil {
-		t.Fatalf("completed slice 0 file missing: %v", err)
+	// Slice 0's committed day file survives; the interrupted slice's .part
+	// day file is gone.
+	if _, err := os.Stat(store.DaySlicePath(manifest.ID, "events", "2026-01-01", 0)); err != nil {
+		t.Fatalf("completed slice 0 day file missing: %v", err)
 	}
-	if _, err := os.Stat(store.SlicePartPath(manifest.ID, "events", 1)); !os.IsNotExist(err) {
+	if _, err := os.Stat(store.DaySlicePartPath(manifest.ID, "events", "2026-01-02", 1)); !os.IsNotExist(err) {
 		t.Fatalf("interrupted slice .part must be removed: %v", err)
 	}
-	// Resume: only the two pending slices are re-exported, then assembly runs.
+	// Resume: only the two pending slices are re-exported.
 	source.cancel = nil
 	source.mu.Lock()
 	source.calls = nil
@@ -609,7 +646,7 @@ func (f *cancelAfterCountSource) ExportTable(ctx context.Context, database, tabl
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
-	n, err := io.WriteString(dst, f.data)
+	n, err := io.WriteString(dst, withDay(f.data, r))
 	return int64(1), int64(n), err
 }
 func (f *cancelAfterCountSource) ExistingTables(context.Context, string) (map[string]bool, error) {
@@ -743,15 +780,10 @@ func TestSlicePersistFailureFallsBackToPending(t *testing.T) {
 	if !strings.Contains(err.Error(), "persist slice") {
 		t.Fatalf("error should name the failed slice persist, got %v", err)
 	}
-	store, storeErr := storage.NewStore(destination)
-	if storeErr != nil {
-		t.Fatal(storeErr)
-	}
-	// The slice file was committed before the failed persist; the manifest
-	// must not claim it is done.
-	if _, statErr := os.Stat(store.SlicePath(manifest.ID, "events", 0)); statErr != nil {
-		t.Fatalf("committed slice file must be kept: %v", statErr)
-	}
+	// The slice's day files were committed before the failed persist; they
+	// are discarded when the slice is re-planned (re-export replaces them),
+	// so the invariant that matters is that the manifest never claims the
+	// slice is done.
 	if manifest.Tables[0].Slices[0].Status == model.TableCompleted {
 		t.Fatalf("slice must not be reported completed: %+v", manifest.Tables[0].Slices[0])
 	}
@@ -778,7 +810,7 @@ func (f *persistBreakSource) ListTables(context.Context, string) ([]string, erro
 func (f *persistBreakSource) CreateStatement(context.Context, string, string) (string, error) {
 	return "CREATE TABLE default.events (id UInt64)", nil
 }
-func (f *persistBreakSource) ExportTable(_ context.Context, _, _ string, _ *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
+func (f *persistBreakSource) ExportTable(_ context.Context, _, _ string, r *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
 	f.once.Do(func() {
 		// The backup root holds exactly one manifest directory by now; swap
 		// its manifest.json for a directory so the atomic rename fails.
@@ -792,7 +824,7 @@ func (f *persistBreakSource) ExportTable(_ context.Context, _, _ string, _ *clic
 		}
 		_ = os.Mkdir(manifestPath, 0o755)
 	})
-	n, err := io.WriteString(dst, f.data)
+	n, err := io.WriteString(dst, withDay(f.data, r))
 	return int64(1), int64(n), err
 }
 func (f *persistBreakSource) ExistingTables(context.Context, string) (map[string]bool, error) {
@@ -920,7 +952,7 @@ func (f *blockingSliceSource) ExportTable(ctx context.Context, database, table s
 			return 0, 0, ctx.Err()
 		}
 	}
-	data := "{\"id\":1}\n"
+	data := withDay("{\"id\":1}\n", r)
 	f.mu.Lock()
 	f.inflight--
 	f.mu.Unlock()
@@ -946,9 +978,9 @@ func (f *blockingSliceSource) InsertJSONEachRow(context.Context, string, string,
 // files pass their own checksum.
 func TestSplitAndWholeExportShareRowMultiset(t *testing.T) {
 	rows := []string{
-		"{\"id\":1,\"day\":\"2026-01-01\"}\n",
-		"{\"id\":2,\"day\":\"2026-01-02\"}\n",
-		"{\"id\":3,\"day\":\"2026-01-03\"}\n",
+		"{\"id\":1,\"day\":\"2026-01-01\",\"created\":\"2026-01-01\"}\n",
+		"{\"id\":2,\"day\":\"2026-01-02\",\"created\":\"2026-01-02\"}\n",
+		"{\"id\":3,\"day\":\"2026-01-03\",\"created\":\"2026-01-03\"}\n",
 	}
 	runShape := func(split *model.SplitConfig) (model.BackupManifest, *storage.Store) {
 		source := &orderedSource{rows: rows}
@@ -969,25 +1001,52 @@ func TestSplitAndWholeExportShareRowMultiset(t *testing.T) {
 			t.Fatal(storeErr)
 		}
 		// Per-file checksum verification: the digest in the manifest must
-		// match the file on disk.
-		data, readErr := os.ReadFile(store.TablePath(manifest.ID, "events"))
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
-		sum := sha256.Sum256(data)
-		if hex.EncodeToString(sum[:]) != manifest.Tables[0].Digest {
-			t.Fatal("file must pass its recorded checksum")
+		// match the file on disk. A days-layout table has no single file —
+		// readRows verifies each day file against its own digest instead.
+		if len(manifest.Tables[0].DateFiles) == 0 {
+			data, readErr := os.ReadFile(store.TablePath(manifest.ID, "events"))
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			sum := sha256.Sum256(data)
+			if hex.EncodeToString(sum[:]) != manifest.Tables[0].Digest {
+				t.Fatal("file must pass its recorded checksum")
+			}
 		}
 		return manifest, store
 	}
 	whole, wholeStore := runShape(&model.SplitConfig{Enabled: false})
 	split, splitStore := runShape(&model.SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 1})
+	// The split (days) shape keeps its rows spread over one file per
+	// (day, slice); read every committed day file back.
 	readRows := func(store *storage.Store, manifest model.BackupManifest) []string {
+		table := manifest.Tables[0]
+		var out []string
+		if len(table.DateFiles) > 0 {
+			for _, entry := range table.DateFiles {
+				data, err := store.OpenDataFile(manifest.ID, entry.File)
+				if err != nil {
+					t.Fatal(err)
+				}
+				buf, err := io.ReadAll(data)
+				data.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				sum := sha256.Sum256(buf)
+				if hex.EncodeToString(sum[:]) != entry.Digest {
+					t.Fatalf("day file %s must pass its recorded checksum", entry.File)
+				}
+				for _, line := range strings.Split(strings.TrimSpace(string(buf)), "\n") {
+					out = append(out, strings.TrimSpace(line))
+				}
+			}
+			return out
+		}
 		data, err := os.ReadFile(store.TablePath(manifest.ID, "events"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		var out []string
 		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
 			out = append(out, strings.TrimSpace(line))
 		}
@@ -1263,7 +1322,7 @@ func (m *matrixSource) ExportTable(_ context.Context, _, _ string, r *clickhouse
 				continue
 			}
 		}
-		line := fmt.Sprintf("{\"id\":%d}\n", row.id)
+		line := fmt.Sprintf("{\"id\":%d,\"created\":\"%s\"}\n", row.id, row.created.Format("2006-01-02"))
 		if _, err := io.Copy(dst, strings.NewReader(line)); err != nil {
 			return rows, bytes, err
 		}
@@ -1315,19 +1374,29 @@ func TestSplitBackupKeyBandsCoverFullDateRange(t *testing.T) {
 				row.id, row.key, row.created.Format("2006-01-02"), source.emitted[row.id], source.emitted)
 		}
 	}
-	// The assembled file must hold all nine rows.
+	// The committed day files must hold all nine rows between them.
 	store, err := storage.NewStore(dest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(store.TablePath(manifest.ID, "events"))
-	if err != nil {
-		t.Fatal(err)
+	var merged strings.Builder
+	for _, entry := range manifest.Tables[0].DateFiles {
+		file, readErr := store.OpenDataFile(manifest.ID, entry.File)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		buf, readErr := io.ReadAll(file)
+		file.Close()
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		merged.Write(buf)
 	}
+	data := merged.String()
 	for _, row := range source.rows {
-		want := fmt.Sprintf("{\"id\":%d}", row.id)
-		if !strings.Contains(string(data), want) {
-			t.Fatalf("row %d missing from assembled file: %q", row.id, data)
+		want := fmt.Sprintf("{\"id\":%d,", row.id)
+		if !strings.Contains(data, want) {
+			t.Fatalf("row %d missing from day files: %q", row.id, data)
 		}
 	}
 	if manifest.Tables[0].Rows != int64(len(source.rows)) {
