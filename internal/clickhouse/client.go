@@ -124,9 +124,10 @@ type Client struct {
 	excluded map[string]bool
 	// Metadata cached for the lifetime of this connection. Session and
 	// server timezones can differ even on the same connection.
-	colTypes   map[string]string
-	sessionTZ  *time.Location
-	serverTZ   *time.Location
+	colTypes            map[string]string
+	sessionTZ           *time.Location
+	serverTZ            *time.Location
+	serverTZUnavailable bool
 }
 
 func Normalize(cfg Config) (Config, error) {
@@ -374,6 +375,26 @@ func (c *Client) columnType(ctx context.Context, database, table, column string)
 	return colType, nil
 }
 
+// Classify the server's error before redaction: even a password can overlap
+// a function name. Only the sanitized diagnostic may reach the caller.
+var unknownFunctionHTTP = regexp.MustCompile(`(?i)^Code:\s*46\.\s*DB::Exception:`)
+var unknownFunctionName = regexp.MustCompile(`(?i)\bunknown function\s+['\x60"]?(\w+)`)
+var errServerTimezoneUnavailable = errors.New("serverTimezone is unavailable")
+var errFormatRowUnavailable = errors.New("formatRow is unavailable")
+
+func classifyUnknownFunction(message string, diagnostic error) error {
+	match := unknownFunctionName.FindStringSubmatch(message)
+	if match != nil {
+		switch strings.ToLower(match[1]) {
+		case "servertimezone":
+			return fmt.Errorf("%w: %w", errServerTimezoneUnavailable, diagnostic)
+		case "formatrow":
+			return fmt.Errorf("%w: %w", errFormatRowUnavailable, diagnostic)
+		}
+	}
+	return diagnostic
+}
+
 // connectionZone resolves and caches either the session's natural-day zone
 // or the server's zone used by stored DateTime columns without a declaration.
 func (c *Client) connectionZone(ctx context.Context, server bool) (*time.Location, error) {
@@ -383,7 +404,11 @@ func (c *Client) connectionZone(ctx context.Context, server bool) (*time.Locatio
 	}
 	c.mu.Lock()
 	loc := *cache
+	unavailable := server && c.serverTZUnavailable
 	c.mu.Unlock()
+	if unavailable {
+		return nil, errServerTimezoneUnavailable
+	}
 	if loc != nil {
 		return loc, nil
 	}
@@ -401,6 +426,15 @@ func (c *Client) connectionZone(ctx context.Context, server bool) (*time.Locatio
 		return nil
 	})
 	if err != nil {
+		// serverTimezone was introduced after 22.8. timeZone() can reflect
+		// session settings or a user profile, so it is not proof of the
+		// stored column's timezone. Signal the caller to serialize as epochs.
+		if server && errors.Is(err, errServerTimezoneUnavailable) {
+			c.mu.Lock()
+			c.serverTZUnavailable = true
+			c.mu.Unlock()
+			return nil, errServerTimezoneUnavailable
+		}
 		return nil, fmt.Errorf("%s: %w", query, err)
 	}
 	if name == "" {
@@ -565,10 +599,10 @@ func (c *Client) DateColumn(ctx context.Context, database, table, column string)
 	dc := &DateColumn{Base: base, Zone: loc}
 	if zone == "" && (base == "DateTime" || base == "DateTime64") {
 		valueZone, err := c.connectionZone(ctx, true)
-		if err != nil {
+		if err != nil && !errors.Is(err, errServerTimezoneUnavailable) {
 			return nil, fmt.Errorf("resolve value timezone for %s (%s): %w", column, declared, err)
 		}
-		if valueZone.String() != loc.String() {
+		if errors.Is(err, errServerTimezoneUnavailable) || valueZone.String() != loc.String() {
 			scale := 0
 			if base == "DateTime64" {
 				scale = dateTime64Scale(unwrapped)
@@ -694,6 +728,9 @@ func (c *Client) roundtrip(ctx context.Context, query string, body io.Reader, ex
 			return nil, fmt.Errorf("ClickHouse HTTP %d：错误正文超过 8 MiB 安全上限，未保存正文", resp.StatusCode)
 		}
 		diagnostic := fmt.Errorf("ClickHouse HTTP %d %s: %s", resp.StatusCode, http.StatusText(resp.StatusCode), c.safeMessage(strings.TrimSpace(string(raw))))
+		if unknownFunctionHTTP.Match(bytes.TrimSpace(raw)) {
+			return nil, classifyUnknownFunction(string(raw), diagnostic)
+		}
 		if key := unknownSetting(string(raw)); key != "" {
 			return nil, &paramFailure{key: key, err: diagnostic}
 		}
