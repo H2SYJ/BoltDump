@@ -45,6 +45,7 @@ container = docker(
     "127.0.0.1::8123", "-p", "127.0.0.1::9000",
     "-e",
     "CLICKHOUSE_PASSWORD=" + password,
+    "-e", "TZ=Asia/Shanghai",
     "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1",  # disposable row-policy fixture
     "clickhouse/clickhouse-server:25.3-alpine",
 )
@@ -122,6 +123,8 @@ try:
             req = {"database": "default", "tables": ["events", "other"]}
             for target, expected in [("target", "1,2"), ("filtered", "2")]:
                 if target == "filtered":
+                    # The restart fixture below edits a legacy single-file checkpoint.
+                    req["split"] = {"enabled": False}
                     req["dateRange"] = {
                         "column": "day",
                         "from": "2024-01-02T00:00:00Z",
@@ -279,6 +282,58 @@ try:
             assert [json.loads(line)["id"] for line in (checkpoint / "tables" / "other.jsonl").read_text().splitlines()] in (["2"], [2])
             print("PASS resume: different profile/account and legacy manifest rejected unchanged; original visible row restored")
             assert len(api("history")["backups"]) == 2
+
+            # APP-19: stored zone-less DateTime64 values use the server's
+            # wall clock, but backup ranges and day files use session days.
+            sql("CREATE DATABASE zoneless_restore")
+            sql("CREATE TABLE default.zoneless (id UInt8, day DateTime64(3)) ENGINE=MergeTree ORDER BY id")
+            sql(
+                "INSERT INTO default.zoneless SELECT toUInt8(n + 1), "
+                "toDateTime64(ts, 3, 'UTC') FROM (SELECT arrayJoin(arrayZip("
+                "range(9), ['2018-11-03 02:59:59.999','2018-11-03 03:00:00',"
+                "'2018-11-04 02:59:59.999','2018-11-04 03:00:00',"
+                "'2018-11-04 04:00:00','2018-11-05 01:59:59.999',"
+                "'2018-11-05 02:00:00','2018-11-06 01:59:59.999',"
+                "'2018-11-06 02:00:00'])) AS row, row.1 AS n, row.2 AS ts)"
+            )
+            assert sql(
+                "SELECT timeZone(), timezoneOf(day) FROM default.zoneless LIMIT 1 "
+                "SETTINGS session_timezone='America/Sao_Paulo'"
+            ) == "America/Sao_Paulo\tAsia/Shanghai"
+            api("config", {"clickhouse": {
+                "url": endpoint, "username": "default", "password": password,
+                "params": [{"key": "session_timezone", "value": "America/Sao_Paulo"}],
+            }, "destination": tmp})
+            request = {
+                "database": "default", "tables": ["zoneless"],
+                "dateRange": {"column": "day", "from": "2018-11-03T00:00:00Z", "to": "2018-11-06T00:00:00Z"},
+                "split": {"enabled": True, "sliceHours": 24, "concurrency": 1},
+            }
+            zoneless = api("backups", request)
+            assert zoneless["status"] == "completed", zoneless
+            root = pathlib.Path(tmp) / "backups" / zoneless["id"]
+            got = {}
+            for file in zoneless["tables"][0]["dateFiles"]:
+                ids = [int(json.loads(line)["id"]) for line in (root / file["file"]).read_text().splitlines()]
+                assert len(ids) == file["rows"]
+                got.setdefault(file["date"], []).extend(ids)
+            assert {day: sorted(ids) for day, ids in got.items()} == {
+                "2018-11-03": [2, 3], "2018-11-04": [4, 5, 6], "2018-11-05": [7, 8],
+            }, got
+            dates = {"from": "2018-11-04T00:00:00Z", "to": "2018-11-05T00:00:00Z"}
+            restored = api("restores", {"backupPath": str(root), "targetDatabase": "zoneless_restore", "dates": dates})
+            assert restored["status"] == "completed", restored
+            assert restored["tables"][0]["restoredDates"] == ["2018-11-04"], restored
+            got_rows = sql("SELECT id, toUnixTimestamp64Milli(day) FROM zoneless_restore.zoneless ORDER BY id")
+            expected_rows = sql("SELECT id, toUnixTimestamp64Milli(day) FROM default.zoneless WHERE id IN (4,5,6) ORDER BY id")
+            assert got_rows == expected_rows, (got_rows, expected_rows)
+            whole = api("backups", {**request, "split": {"enabled": False}})
+            assert whole["status"] == "completed", whole
+            whole_path = pathlib.Path(tmp) / "backups" / whole["id"] / whole["tables"][0]["dataFile"]
+            assert sorted(int(json.loads(line)["id"]) for line in whole_path.read_text().splitlines()) == list(range(2, 9))
+            print("PASS session vs server timezone: 7 rows by day, selected-day restore, and unsplit export")
+            sql("DROP TABLE default.zoneless")
+
             # Use only the disposable loopback ClickHouse, never a production address.
             sql("CREATE DATABASE profiles_test")
             sql("CREATE TABLE profiles_test.unique_table (id UInt8) ENGINE=Memory")
@@ -288,7 +343,9 @@ try:
                 assert cfg["clickhouse"]["url"].startswith("clickhouse://")
                 assert api("tables", cfg["clickhouse"]) == names
             assert password not in (pathlib.Path(tmp) / "BoltDump/config.json").read_text(encoding="utf-8")
-            assert password not in (pathlib.Path(tmp) / "BoltDump/events.json").read_text(encoding="utf-8")
+            logs = list((pathlib.Path(tmp) / "BoltDump/logs").glob("boltdump-*.log"))
+            assert logs
+            assert all(password not in log.read_text(encoding="utf-8") for log in logs)
         finally:
             if proc.poll() is None:
                 proc.kill()

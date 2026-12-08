@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -40,8 +41,9 @@ type DateRange struct {
 
 // SplitConfig controls slice-based export for date-range backups. Enabled
 // defaults to true when the key is absent from a request (see ResolveSplit);
-// SliceHours is the slice granularity in hours (24 = one day, aligned to UTC
-// midnight) and Concurrency caps how many slices export at once.
+// SliceHours is the slice granularity in hours (24 = one day, aligned to the
+// date column's timezone midnight) and Concurrency caps how many slices
+// export at once.
 type SplitConfig struct {
 	Enabled     bool `json:"enabled"`
 	SliceHours  int  `json:"sliceHours"`
@@ -85,30 +87,124 @@ func (c SplitConfig) Valid() error {
 }
 
 // SliceWindows partitions [from, to) into half-open windows of sliceHours,
-// aligned so that 24-hour slices always start at a UTC midnight. Adjacent
-// windows share exactly one boundary instant, so a row on a boundary belongs
-// to exactly one slice.
-func SliceWindows(from, to time.Time, sliceHours int) [][2]time.Time {
+// aligned so that 24-hour slices start at the first valid instant of a
+// calendar day in the date column's timezone (loc). On a spring-forward day
+// whose local midnight does not exist (America/Sao_Paulo 2018-11-04), the
+// bound is that day's first surviving instant (01:00) — never a normalized
+// instant inside the previous day. from/to are whole-day date labels —
+// UTC-midnight carriers — interpreted against loc's days, so day slices are
+// calendar days in the column's own timezone, not UTC's. Adjacent windows
+// share exactly one boundary instant: a row on a boundary belongs to
+// exactly one slice. ctx aborts a pathological loop, and every emitted
+// window asserts strict advance so a calendar that skips a whole local day
+// can never spin the planner.
+func SliceWindows(ctx context.Context, from, to time.Time, sliceHours int, loc *time.Location) ([][2]time.Time, error) {
 	if sliceHours < 1 {
 		sliceHours = DefaultSliceHours
 	}
-	step := time.Duration(sliceHours) * time.Hour
-	start := from.UTC()
-	end := to.UTC()
+	if loc == nil {
+		loc = time.UTC
+	}
+	start := sliceBound(from, loc)
+	end := sliceBound(to, loc)
 	var windows [][2]time.Time
-	for cur := start; cur.Before(end); {
-		next := cur.Add(step)
-		if sliceHours%24 == 0 {
-			// Re-align to UTC midnight so day slices are calendar days.
-			next = cur.Truncate(24 * time.Hour).Add(step)
+	appendWindow := func(w [2]time.Time) error {
+		// A window that does not advance would re-emit the same boundary
+		// forever; the bound helpers below guarantee progress, and this
+		// assert turns any future calendar regression into an error instead
+		// of a stall.
+		if len(windows) > 0 && !w[0].After(windows[len(windows)-1][0]) {
+			return fmt.Errorf("slice window does not advance: %v -> %v", windows[len(windows)-1][0], w[0])
 		}
+		windows = append(windows, w)
+		return nil
+	}
+	if sliceHours%24 == 0 {
+		// Day-aligned slices step by calendar days so a DST shift inside the
+		// range cannot drift the boundaries off loc's day starts.
+		days := sliceHours / 24
+		for cur := start; cur.Before(end); {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			next := nextLocalDayBound(cur, days)
+			if next.After(end) {
+				next = end
+			}
+			if err := appendWindow([2]time.Time{cur, next}); err != nil {
+				return nil, err
+			}
+			cur = next
+		}
+		return windows, nil
+	}
+	step := time.Duration(sliceHours) * time.Hour
+	for cur := start; cur.Before(end); {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		next := cur.Add(step)
 		if next.After(end) {
 			next = end
 		}
-		windows = append(windows, [2]time.Time{cur, next})
+		if err := appendWindow([2]time.Time{cur, next}); err != nil {
+			return nil, err
+		}
 		cur = next
 	}
-	return windows
+	return windows, nil
+}
+
+// firstInstantOfLocalDay returns the first valid instant of the local day
+// (y, m, d) in loc. When the nominal midnight does not exist, time.Date
+// normalizes the wall clock into the previous day (Sao Paulo 2018-11-04
+// 00:00 becomes 2018-11-03 23:00): the first valid instant is a step or two
+// later, and stepping forward in 15-minute hops reaches it. A whole skipped
+// local day (Apia 2011-12-30) lands on the next existing day's first
+// instant, which is still strictly after the previous bound.
+func firstInstantOfLocalDay(y int, m time.Month, d int, loc *time.Location) time.Time {
+	cand := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	for !localDateAtOrAfter(cand, y, m, d) {
+		cand = cand.Add(15 * time.Minute)
+	}
+	return cand
+}
+
+// localDateAtOrAfter reports whether t's local calendar date is the target
+// day or already past it (which is how an over-normalized or whole-day skip
+// resolves).
+func localDateAtOrAfter(t time.Time, y int, m time.Month, d int) bool {
+	cy, cm, cd := t.Date()
+	if cy != y {
+		return cy > y
+	}
+	if cm != m {
+		return cm > m
+	}
+	return cd >= d
+}
+
+// sliceBound resolves one range bound. A whole-day label (a UTC midnight,
+// the only shape the UI and NormalizeLegacy produce) names a calendar day
+// and is interpreted as that day's first valid instant in loc; any other
+// instant is already a precise boundary and is kept as-is.
+func sliceBound(t time.Time, loc *time.Location) time.Time {
+	u := t.UTC()
+	if u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0 {
+		y, m, d := u.Date()
+		return firstInstantOfLocalDay(y, m, d, loc)
+	}
+	return t
+}
+
+// nextLocalDayBound returns the first valid instant of the local day that
+// is `days` calendar days after the local day containing t, in t's own
+// location. Adding a fixed duration would drift off day bounds across a DST
+// shift; stepping calendar days and then resolving the first valid instant
+// does not — even when that instant is not midnight.
+func nextLocalDayBound(t time.Time, days int) time.Time {
+	y, m, d := t.Date()
+	return firstInstantOfLocalDay(y, m, d+days, t.Location())
 }
 
 func (r *DateRange) Enabled() bool {
@@ -116,10 +212,11 @@ func (r *DateRange) Enabled() bool {
 }
 
 // Valid reports why a range cannot be exported. Besides being enabled and
-// ordered, both bounds must sit exactly on a UTC midnight: the confirmed
-// product semantics only address whole days, and silently re-interpreting a
-// non-midnight bound would silently drop rows inside the range or export
-// rows outside it.
+// ordered, both bounds must be UTC-midnight-aligned date labels: each bound
+// names a whole calendar day, and the exporter interprets that day at the
+// DATE COLUMN'S timezone midnight (declared DateTime zone, else the source
+// server's session timezone). A bound carrying a time-of-day is rejected
+// because the confirmed product semantics only address whole days.
 func (r *DateRange) Valid() error {
 	switch {
 	case r == nil:
@@ -129,9 +226,19 @@ func (r *DateRange) Valid() error {
 	case !r.To.After(r.From):
 		return errors.New("结束日期须晚于开始日期")
 	case !utcMidnight(r.From) || !utcMidnight(r.To):
-		return errors.New("起止时间须对齐 UTC 零点（精确到日期），不支持带时分秒的范围")
+		return errors.New("起止时间须精确到日期（日期列所在时区的零点），不支持带时分秒的范围")
 	}
 	return nil
+}
+
+// LocalBounds interprets the stored UTC-midnight date labels as the
+// corresponding whole-day instants in the date column's timezone loc — the
+// new semantics for backups: one day is that column zone's natural day, not
+// a UTC day. Callers feed the returned instants to the export predicate.
+func (r *DateRange) LocalBounds(loc *time.Location) (from, to time.Time) {
+	fy, fm, fd := r.From.UTC().Date()
+	ty, tm, td := r.To.UTC().Date()
+	return firstInstantOfLocalDay(fy, fm, fd, loc), firstInstantOfLocalDay(ty, tm, td, loc)
 }
 
 func utcMidnight(t time.Time) bool {
@@ -214,6 +321,26 @@ type BackupRequest struct {
 // (KeyColumn empty), preserving the pre-optimization behavior. Completed
 // slices carry their sha256 so a resume can verify and skip them; the
 // table's final file is the concatenation of its slices in index order.
+// DayLayout marks a table whose sliced export was demultiplexed by record
+// date into per-day files (tables/<table>/<YYYY-MM-DD>.sliceNNNN.jsonl) at
+// write time — there is no merge step, so the per-day files ARE the final
+// product. Empty means the legacy layout: slices are concatenated at the end
+// into one tables/<table>.jsonl and then removed. Layout is persisted so a
+// resume uses the same write path and verification as the original run.
+const DayLayout = "days"
+
+// DateFile is one committed per-day data file. Date is the day label
+// (YYYY-MM-DD) in the date column's own timezone; File is the manifest-root-
+// relative path; Digest/Rows/Bytes describe the file's content for resume
+// verification and restore-time checksum.
+type DateFile struct {
+	Date   string `json:"date"`
+	File   string `json:"file"`
+	Digest string `json:"sha256"`
+	Rows   int64  `json:"rows"`
+	Bytes  int64  `json:"bytes"`
+}
+
 type SliceManifest struct {
 	Digest    string      `json:"sha256"`
 	File      string      `json:"file"`
@@ -226,6 +353,11 @@ type SliceManifest struct {
 	KeyColumn string      `json:"keyColumn,omitempty"`
 	KeyFrom   string      `json:"keyFrom,omitempty"`
 	KeyTo     string      `json:"keyTo,omitempty"`
+	// Days lists the per-day files this slice produced under the "days"
+	// layout (a sort-key band may span several days, or a sub-day window may
+	// emit none/one). A completed days-layout slice is verified by hashing
+	// every file in Days; File/Digest stay empty.
+	Days []DateFile `json:"days,omitempty"`
 	// KeyEndInclusive marks the band whose upper bound is the column
 	// maximum: it must compare with <= rather than < or rows whose key
 	// equals the maximum would be dropped from every slice.
@@ -235,17 +367,23 @@ type SliceManifest struct {
 }
 
 type TableManifest struct {
-	Digest      string          `json:"sha256"`
-	Name        string          `json:"name"`
-	CreateSQL   string          `json:"createSql"`
-	DataFile    string          `json:"dataFile"`
-	Status      TableStatus     `json:"status"`
-	Rows        int64           `json:"rows"`
-	Bytes       int64           `json:"bytes"`
-	Error       string          `json:"error,omitempty"`
-	Slices      []SliceManifest `json:"slices,omitempty"`
-	StartedAt   time.Time       `json:"startedAt,omitempty"`
-	CompletedAt time.Time       `json:"completedAt,omitempty"`
+	Digest    string          `json:"sha256"`
+	Name      string          `json:"name"`
+	CreateSQL string          `json:"createSql"`
+	DataFile  string          `json:"dataFile"`
+	Status    TableStatus     `json:"status"`
+	Rows      int64           `json:"rows"`
+	Bytes     int64           `json:"bytes"`
+	Error     string          `json:"error,omitempty"`
+	Slices    []SliceManifest `json:"slices,omitempty"`
+	// Layout is "days" when this table's data was written as per-day files
+	// (see DayLayout); it stays empty for the single-file layout. DateFiles
+	// is the day→files mapping a restore filters on; for the legacy layout
+	// it is empty and DataFile points at the whole-table file.
+	Layout      string     `json:"layout,omitempty"`
+	DateFiles   []DateFile `json:"dateFiles,omitempty"`
+	StartedAt   time.Time  `json:"startedAt,omitempty"`
+	CompletedAt time.Time  `json:"completedAt,omitempty"`
 }
 
 type BackupManifest struct {
@@ -283,11 +421,60 @@ const (
 	ConflictSkip RestoreConflictPolicy = "skip"
 )
 
+// DayRange is a half-open day-label range [From, To) used to select per-day
+// backup files at restore time. Like DateRange, bounds are UTC-midnight
+// carriers of calendar-day labels; matching against a table's DateFiles is a
+// string comparison on day labels, which are already stored in the date
+// column's own timezone, so restore needs no timezone math.
+type DayRange struct {
+	From time.Time `json:"from"`
+	To   time.Time `json:"to"`
+}
+
+func (r *DayRange) Enabled() bool {
+	return r != nil && !r.From.IsZero() && !r.To.IsZero()
+}
+
+func (r *DayRange) Valid() error {
+	switch {
+	case r == nil:
+		return nil
+	case r.From.IsZero() || r.To.IsZero():
+		return errors.New("恢复日期范围须包含起止日期")
+	case !r.To.After(r.From):
+		return errors.New("恢复结束日期须晚于开始日期")
+	case !utcMidnight(r.From) || !utcMidnight(r.To):
+		return errors.New("恢复起止时间须精确到日期（日期列所在时区的零点），不支持带时分秒的范围")
+	}
+	return nil
+}
+
+// CoversDay reports whether the YYYY-MM-DD day label falls inside [From, To).
+func (r *DayRange) CoversDay(day string) bool {
+	return r == nil || (day >= r.From.Format("2006-01-02") && day < r.To.Format("2006-01-02"))
+}
+
+// Days lists every calendar-day label in [From, To), day by day.
+func (r *DayRange) Days() []string {
+	if r == nil {
+		return nil
+	}
+	var days []string
+	for cur := r.From.UTC(); cur.Before(r.To.UTC()); cur = cur.AddDate(0, 0, 1) {
+		days = append(days, cur.Format("2006-01-02"))
+	}
+	return days
+}
+
 type RestoreRequest struct {
 	ID         string                `json:"id,omitempty"`
 	BackupPath string                `json:"backupPath"`
 	TargetDB   string                `json:"targetDatabase"`
 	Policy     RestoreConflictPolicy `json:"policy"`
+	// Dates optionally restricts the restore to backups' per-day files whose
+	// day label lies in [From, To). Tables stored in the legacy single-file
+	// layout ignore it (their file is the whole export).
+	Dates *DayRange `json:"dates,omitempty"`
 }
 
 type RestoreStatus string
@@ -301,16 +488,22 @@ const (
 )
 
 type RestoreTable struct {
-	BackupRows  *int64      `json:"backupRows,string,omitempty"`
-	TargetRows  *int64      `json:"targetRows,string,omitempty"`
-	CountError  string      `json:"countError,omitempty"`
-	UUID        string      `json:"uuid,omitempty"`
-	Name        string      `json:"name"`
-	Status      TableStatus `json:"status"`
-	Skipped     bool        `json:"skipped,omitempty"`
-	Error       string      `json:"error,omitempty"`
-	StartedAt   time.Time   `json:"startedAt,omitempty"`
-	CompletedAt time.Time   `json:"completedAt,omitempty"`
+	BackupRows *int64      `json:"backupRows,string,omitempty"`
+	TargetRows *int64      `json:"targetRows,string,omitempty"`
+	CountError string      `json:"countError,omitempty"`
+	UUID       string      `json:"uuid,omitempty"`
+	Name       string      `json:"name"`
+	Status     TableStatus `json:"status"`
+	Skipped    bool        `json:"skipped,omitempty"`
+	Error      string      `json:"error,omitempty"`
+	// RestoredDates/SkippedDates report the actual day coverage for per-day
+	// backups: RestoredDates are day labels whose files were read into the
+	// target, SkippedDates are selected days that had no data file (or whose
+	// selection was empty). They stay empty for whole-file restores.
+	RestoredDates []string  `json:"restoredDates,omitempty"`
+	SkippedDates  []string  `json:"skippedDates,omitempty"`
+	StartedAt     time.Time `json:"startedAt,omitempty"`
+	CompletedAt   time.Time `json:"completedAt,omitempty"`
 }
 
 type RestoreTask struct {
@@ -327,7 +520,10 @@ type RestoreTask struct {
 	Conflicts  []string              `json:"conflicts,omitempty"`
 	Restored   []string              `json:"restored,omitempty"`
 	Skipped    []string              `json:"skipped,omitempty"`
-	Error      string                `json:"error,omitempty"`
+	// Dates is the day-label range the task was asked to restore (from
+	// RestoreRequest); nil means every stored day.
+	Dates *DayRange `json:"dates,omitempty"`
+	Error string    `json:"error,omitempty"`
 }
 
 type Schedule struct {

@@ -108,7 +108,7 @@ func TestSliceBoundsIntegerKey(t *testing.T) {
 	// Bound queries carry the residual date filter so slices reflect the
 	// exported window, not the whole table.
 	joined := strings.Join(*queries, " ")
-	if !strings.Contains(joined, "`created` >= '2026-01-01") {
+	if !strings.Contains(joined, "`created` >= toDateTime('2026-01-01") {
 		t.Fatalf("bound queries missing residual date filter: %s", joined)
 	}
 }
@@ -681,7 +681,7 @@ func TestExportPrependsKeyBand(t *testing.T) {
 	if _, _, err := client.ExportTable(context.Background(), "qa", "events", r, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	want := "`id` >= 0 AND `id` < 1000 AND `created` >= '2026-01-01 00:00:00'"
+	want := "`id` >= 0 AND `id` < 1000 AND `created` >= toDateTime('2026-01-01 00:00:00', 'UTC')"
 	if !strings.Contains(*query, want) {
 		t.Fatalf("export query missing key band: %s", *query)
 	}

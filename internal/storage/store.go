@@ -207,6 +207,35 @@ func (s *Store) SlicePartPath(id, table string, index int) string {
 func (s *Store) SlicePath(id, table string, index int) string {
 	return filepath.Join(s.TableDir(id), SliceName(table, index))
 }
+
+// TableDayDir is the per-day data directory of a days-layout table:
+// tables/<safe(table)>/. Split exports demultiplex rows by record date into
+// one file per (day, slice) inside it; the directory itself is the table's
+// final product, so unlike the legacy slice files nothing is deleted once
+// the table completes.
+func (s *Store) TableDayDir(id, table string) string {
+	return filepath.Join(s.TableDir(id), SafePart(table))
+}
+
+// DaySliceName is the canonical filename for one slice's rows of one day.
+// The day comes first so a directory listing groups by date; the zero-
+// padded slice index keeps the per-day order deterministic for restore.
+func DaySliceName(day string, index int) string {
+	return fmt.Sprintf("%s.slice%04d.jsonl", day, index)
+}
+
+// DaySliceRel is the manifest-root-relative path of a days-layout file —
+// the value persisted in DateFile.File / SliceManifest.Days[].File.
+func DaySliceRel(table, day string, index int) string {
+	return filepath.ToSlash(filepath.Join("tables", SafePart(table), DaySliceName(day, index)))
+}
+
+func (s *Store) DaySlicePartPath(id, table, day string, index int) string {
+	return filepath.Join(s.TableDayDir(id, table), DaySliceName(day, index)+".part")
+}
+func (s *Store) DaySlicePath(id, table, day string, index int) string {
+	return filepath.Join(s.TableDayDir(id, table), DaySliceName(day, index))
+}
 func (s *Store) RestoreDir(id string) string { return filepath.Join(s.Root, "restores", SafePart(id)) }
 func (s *Store) RestoreTaskPath(id string) string {
 	return filepath.Join(s.RestoreDir(id), "task.json")
@@ -301,8 +330,17 @@ func (s *Store) OpenTable(manifest model.BackupManifest, table model.TableManife
 	if !manifest.Restorable() {
 		return nil, errors.New("backup is incomplete and cannot be restored")
 	}
-	path := filepath.Join(s.BackupDir(manifest.ID), filepath.FromSlash(table.DataFile))
-	root, err := filepath.Abs(s.BackupDir(manifest.ID))
+	return s.OpenDataFile(manifest.ID, table.DataFile)
+}
+
+// OpenDataFile opens a manifest-relative data file — a whole-table file
+// ("tables/x.jsonl") or a days-layout day file ("tables/x/2026-01-01.slice0000.jsonl").
+// The path is resolved inside the backup's directory and rejected when it
+// would escape it, same contract as OpenTable but for arbitrary entries
+// recorded in the manifest (TableManifest.DateFiles, SliceManifest.Days).
+func (s *Store) OpenDataFile(id, rel string) (io.ReadCloser, error) {
+	path := filepath.Join(s.BackupDir(id), filepath.FromSlash(rel))
+	root, err := filepath.Abs(s.BackupDir(id))
 	if err != nil {
 		return nil, err
 	}

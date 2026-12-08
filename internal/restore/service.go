@@ -10,6 +10,7 @@ import (
 	"io"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -67,6 +68,9 @@ func (s *Service) Start(ctx context.Context, request model.RestoreRequest) (mode
 	if request.Policy != model.ConflictStop && request.Policy != model.ConflictSkip {
 		return model.RestoreTask{}, errors.New("restore conflict policy must be stop or skip")
 	}
+	if err := request.Dates.Valid(); err != nil {
+		return model.RestoreTask{}, err
+	}
 	store, manifest, err := openBackup(request.BackupPath)
 	if err != nil {
 		return model.RestoreTask{}, err
@@ -90,11 +94,24 @@ func (s *Service) Start(ctx context.Context, request model.RestoreRequest) (mode
 		Endpoint: s.Source.Name(), Version: 1, ID: "restore-" + fmt.Sprintf("%d", time.Now().UnixNano()), CreatedAt: time.Now().UTC(),
 		UpdatedAt: time.Now().UTC(), BackupPath: request.BackupPath, TargetDB: request.TargetDB,
 		Policy: request.Policy, Status: model.RestorePreflight,
+		Dates:  request.Dates,
 		Tables: make([]model.RestoreTable, 0, len(manifest.Tables)),
 	}
 	for _, table := range manifest.Tables {
 		rows := table.Rows
-		state := model.RestoreTable{Name: table.Name, Status: model.TablePending, BackupRows: &rows}
+		// A date selection makes the preflight compare against only the
+		// selected day files, and surfaces days that have no file before
+		// anything is written.
+		var plannedSkipped []string
+		if table.Layout == model.DayLayout && request.Dates.Enabled() {
+			plan := planDayFiles(table, request.Dates)
+			rows = 0
+			for _, entry := range plan.files {
+				rows += entry.Rows
+			}
+			plannedSkipped = plan.skipped
+		}
+		state := model.RestoreTable{Name: table.Name, Status: model.TablePending, BackupRows: &rows, SkippedDates: plannedSkipped}
 		if existing[table.Name] {
 			s.observeRows(ctx, request.TargetDB, &state)
 			task.Conflicts = append(task.Conflicts, table.Name)
@@ -230,6 +247,26 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		if manifestTable == nil {
 			return s.failed(store, task, state, errors.New("table is missing from backup manifest"))
 		}
+		// A days-layout table is read file by file, so the date selection
+		// decides which files to insert. When nothing selected exists, no
+		// staging table is created at all: the table is reported skipped
+		// together with the requested days that had no data.
+		plan := planDayFiles(*manifestTable, task.Dates)
+		if manifestTable.Layout == model.DayLayout && len(plan.files) == 0 {
+			state.Status = model.TableCompleted
+			state.Skipped = true
+			state.CompletedAt = time.Now().UTC()
+			state.SkippedDates = plan.skipped
+			done++
+			task.Skipped = append(task.Skipped, state.Name)
+			task.UpdatedAt = time.Now().UTC()
+			if err := store.SaveRestoreTask(task); err != nil {
+				return task, err
+			}
+			logging.Default().Warnf(module, "恢复跳过 %s：所选日期无备份数据（%s）", state.Name, strings.Join(plan.skipped, ", "))
+			s.emit(Progress{ID: task.ID, Status: task.Status, Table: state.Name, Done: done, Total: len(task.Tables), Message: "所选日期无数据，已跳过"})
+			continue
+		}
 		var nonce [16]byte
 		if _, err := rand.Read(nonce[:]); err != nil {
 			return task, err
@@ -242,18 +279,12 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		if err := s.Source.Execute(ctx, createSQL); err != nil {
 			return s.failed(store, task, state, fmt.Errorf("create staging table: %w", err))
 		}
-		file, err := store.OpenTable(manifest, *manifestTable)
-		if err != nil {
-			return s.failed(store, task, state, err)
-		}
-		h := sha256.New()
-		err = s.Source.InsertJSONEachRow(ctx, task.TargetDB, stage, io.TeeReader(file, h))
-		if err == nil && hex.EncodeToString(h.Sum(nil)) != manifestTable.Digest {
-			err = errors.New("backup checksum mismatch")
-		}
-		closeErr := file.Close()
-		if err == nil {
-			err = closeErr
+		var restoredDates, skippedDates []string
+		var inserted int64
+		if manifestTable.Layout == model.DayLayout {
+			restoredDates, skippedDates, inserted, err = s.insertDayFiles(ctx, store, manifest, *manifestTable, plan, task.TargetDB, stage)
+		} else {
+			inserted, err = s.insertWholeTable(ctx, store, manifest, *manifestTable, task.TargetDB, stage)
 		}
 		if err != nil {
 			return s.pausedOrFailed(ctx, store, task, state, err)
@@ -261,6 +292,16 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		state.UUID, err = s.uuid(ctx, task.TargetDB, stage)
 		if err != nil {
 			return s.failed(store, task, state, err)
+		}
+		// The actual restore outcome is checkpointed together with the stage
+		// UUID, BEFORE the atomic rename: when the rename lands on the server
+		// but its reply (or this process) is lost, resume sees our own target
+		// by UUID and completes — and this checkpoint already carries the same
+		// restored/skipped dates and row count an uninterrupted run records.
+		state.RestoredDates, state.SkippedDates = restoredDates, skippedDates
+		if manifestTable.Layout == model.DayLayout {
+			rows := inserted
+			state.BackupRows = &rows
 		}
 		if err := store.SaveRestoreTask(task); err != nil {
 			return task, err
@@ -280,13 +321,18 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		if state.BackupRows != nil {
 			rows = *state.BackupRows
 		}
+		if len(skippedDates) > 0 {
+			logging.Default().Warnf(module, "表已部分恢复 %s -> %s：%d 行，跳过日期 %s", state.Name, task.TargetDB, rows, strings.Join(skippedDates, ", "))
+		}
 		logging.Default().Debugf(module, "表已恢复 %s -> %s：%d 行，耗时 %s", state.Name, task.TargetDB, rows, state.CompletedAt.Sub(state.StartedAt).Round(time.Millisecond))
 		s.emit(Progress{ID: task.ID, Status: task.Status, Table: state.Name, Done: done, Total: len(task.Tables), Message: "已恢复"})
 	}
 	// Reconcile committed targets after normal execution and checkpoint recovery.
 	for i := range task.Tables {
 		row := &task.Tables[i]
-		if m := findManifestTable(manifest, row.Name); m != nil {
+		if m := findManifestTable(manifest, row.Name); m != nil && m.Layout != model.DayLayout {
+			// A days-layout table already recorded the rows it actually
+			// inserted (a date-filtered restore is a subset of m.Rows).
 			row.BackupRows = &m.Rows
 		}
 		if !row.Skipped {
@@ -349,6 +395,111 @@ func (s *Service) failed(store *storage.Store, task model.RestoreTask, table *mo
 	s.emit(Progress{ID: task.ID, Status: task.Status, Table: table.Name, Message: err.Error()})
 	logging.Default().Errorf(module, "恢复失败（任务 %s）表 %s：%s", task.ID, table.Name, clickhouse.SafeReason(err.Error()))
 	return task, err
+}
+
+// dayFilePlan is one days-layout table's read plan: the committed day
+// files selected by the restore's date range, plus the selected days that
+// have no file in the backup at all.
+type dayFilePlan struct {
+	files   []model.DateFile
+	skipped []string
+}
+
+// planDayFiles selects which committed day files a restore reads. A nil
+// dates range selects every file (the documented "no filter" case).
+// Selected days with no file are listed as skipped — a missing day in a
+// days-layout backup is a normal gap in the data, not an error.
+func planDayFiles(table model.TableManifest, dates *model.DayRange) dayFilePlan {
+	var plan dayFilePlan
+	covered := map[string]bool{}
+	for _, entry := range table.DateFiles {
+		if dates != nil && !dates.CoversDay(entry.Date) {
+			continue
+		}
+		plan.files = append(plan.files, entry)
+		covered[entry.Date] = true
+	}
+	if dates != nil {
+		for _, day := range dates.Days() {
+			if !covered[day] {
+				plan.skipped = append(plan.skipped, day)
+			}
+		}
+	}
+	return plan
+}
+
+// insertWholeTable streams a legacy single-file backup into the staging
+// table, verifying the whole-file sha256 while reading. Returns the rows
+// the backup recorded for the table.
+func (s *Service) insertWholeTable(ctx context.Context, store *storage.Store, manifest model.BackupManifest, table model.TableManifest, targetDB, stage string) (int64, error) {
+	file, err := store.OpenTable(manifest, table)
+	if err != nil {
+		return 0, err
+	}
+	h := sha256.New()
+	err = s.Source.InsertJSONEachRow(ctx, targetDB, stage, io.TeeReader(file, h))
+	if err == nil && hex.EncodeToString(h.Sum(nil)) != table.Digest {
+		err = errors.New("backup checksum mismatch")
+	}
+	closeErr := file.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return 0, err
+	}
+	return table.Rows, nil
+}
+
+// insertDayFiles streams a days-layout backup into the staging table: each
+// committed day file is verified against its own sha256. Every file the
+// manifest registered must exist on disk and must digest-match — a missing
+// or corrupt file is an integrity failure that fails the table instead of
+// silently publishing a partial restore. Returns the days actually
+// restored, the selected days skipped (days the manifest never covered),
+// and the row count the inserted files recorded.
+func (s *Service) insertDayFiles(ctx context.Context, store *storage.Store, manifest model.BackupManifest, table model.TableManifest, plan dayFilePlan, targetDB, stage string) ([]string, []string, int64, error) {
+	skippedSet := map[string]bool{}
+	for _, day := range plan.skipped {
+		skippedSet[day] = true
+	}
+	restoredSet := map[string]bool{}
+	var rows int64
+	for _, entry := range plan.files {
+		file, openErr := store.OpenDataFile(manifest.ID, entry.File)
+		if openErr != nil {
+			return nil, nil, rows, fmt.Errorf("backup file missing: %s: %w", entry.File, openErr)
+		}
+		h := sha256.New()
+		insertErr := s.Source.InsertJSONEachRow(ctx, targetDB, stage, io.TeeReader(file, h))
+		closeErr := file.Close()
+		if insertErr == nil {
+			insertErr = closeErr
+		}
+		if insertErr != nil {
+			return nil, nil, rows, fmt.Errorf("insert %s: %w", entry.File, insertErr)
+		}
+		if entry.Digest != "" && hex.EncodeToString(h.Sum(nil)) != entry.Digest {
+			return nil, nil, rows, fmt.Errorf("backup checksum mismatch: %s", entry.File)
+		}
+		rows += entry.Rows
+		restoredSet[entry.Date] = true
+	}
+	restored := make([]string, 0, len(restoredSet))
+	for day := range restoredSet {
+		restored = append(restored, day)
+	}
+	sort.Strings(restored)
+	var skipped []string
+	if len(skippedSet) > 0 {
+		skipped = make([]string, 0, len(skippedSet))
+		for day := range skippedSet {
+			skipped = append(skipped, day)
+		}
+		sort.Strings(skipped)
+	}
+	return restored, skipped, rows, nil
 }
 
 func findManifestTable(manifest model.BackupManifest, name string) *model.TableManifest {

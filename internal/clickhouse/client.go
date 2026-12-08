@@ -29,6 +29,12 @@ type Source interface {
 	CreateStatement(context.Context, string, string) (string, error)
 	ExportTable(context.Context, string, string, *DateRange, io.Writer) (int64, int64, error)
 	SliceBounds(context.Context, string, string, *DateRange, int) (*SortKey, error)
+	// DateColumn reports the resolved day semantics of a date-range column:
+	// its base type and the timezone whose natural days define "one day" —
+	// the declared zone of DateTime('Zone')/DateTime64(P,'Zone'), else the
+	// source session timezone. It also reports whether the range column
+	// needs timezone-independent serialization.
+	DateColumn(context.Context, string, string, string) (*DateColumn, error)
 	ExistingTables(context.Context, string) (map[string]bool, error)
 	Execute(context.Context, string) error
 	InsertJSONEachRow(context.Context, string, string, io.Reader) error
@@ -38,6 +44,13 @@ type DateRange struct {
 	Column string
 	From   time.Time
 	To     time.Time
+	// Zone is the calendar zone for interpreting Date/Date32 bounds. A nil
+	// Zone keeps the legacy UTC interpretation. DateTime bounds represent
+	// instants independently of Zone.
+	Zone *time.Location
+	// EpochDateColumn serializes the range column as integer epoch ticks
+	// when the session and stored column use different wall clocks.
+	EpochDateColumn bool
 	// Key, when set, prepends a sort-key band predicate to the WHERE clause:
 	// the backup planner derives it from system.tables.sorting_key so the
 	// primary index prunes each slice's granules, while Column/From/To stays
@@ -109,14 +122,11 @@ type Client struct {
 
 	mu       sync.Mutex
 	excluded map[string]bool
-	// Predicate construction needs the column's declared type and, for
-	// DateTime columns without an explicit zone, the server's timezone.
-	// Both are stable for a connection's lifetime, so they are cached per
-	// client: one extra metadata query on the first ranged export of a
-	// column, none afterwards.
+	// Metadata cached for the lifetime of this connection. Session and
+	// server timezones can differ even on the same connection.
 	colTypes   map[string]string
-	tzName     string
-	tzResolved bool
+	sessionTZ  *time.Location
+	serverTZ   *time.Location
 }
 
 func Normalize(cfg Config) (Config, error) {
@@ -364,18 +374,21 @@ func (c *Client) columnType(ctx context.Context, database, table, column string)
 	return colType, nil
 }
 
-// serverZone resolves the server's timezone name once and caches it; a
-// missing zoneinfo name is reported to the caller, never assumed.
-func (c *Client) serverZone(ctx context.Context) (*time.Location, error) {
-	c.mu.Lock()
-	if c.tzResolved {
-		name := c.tzName
-		c.mu.Unlock()
-		return time.LoadLocation(name)
+// connectionZone resolves and caches either the session's natural-day zone
+// or the server's zone used by stored DateTime columns without a declaration.
+func (c *Client) connectionZone(ctx context.Context, server bool) (*time.Location, error) {
+	cache, query := &c.sessionTZ, "SELECT timeZone() AS tz"
+	if server {
+		cache, query = &c.serverTZ, "SELECT serverTimezone() AS tz"
 	}
+	c.mu.Lock()
+	loc := *cache
 	c.mu.Unlock()
+	if loc != nil {
+		return loc, nil
+	}
 	var name string
-	err := c.queryJSONLines(ctx, "SELECT timeZone() AS tz", func(line []byte) error {
+	err := c.queryJSONLines(ctx, query, func(line []byte) error {
 		var row struct {
 			TZ string `json:"tz"`
 		}
@@ -388,15 +401,19 @@ func (c *Client) serverZone(ctx context.Context) (*time.Location, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("read server timezone: %w", err)
+		return nil, fmt.Errorf("%s: %w", query, err)
 	}
 	if name == "" {
-		return nil, errors.New("server returned empty timezone")
+		return nil, fmt.Errorf("%s: empty timezone", query)
+	}
+	loc, err = time.LoadLocation(name)
+	if err != nil {
+		return nil, err
 	}
 	c.mu.Lock()
-	c.tzName, c.tzResolved = name, true
+	*cache = loc
 	c.mu.Unlock()
-	return time.LoadLocation(name)
+	return loc, nil
 }
 
 // unwrapType strips Nullable/LowCardinality wrappers, returning the
@@ -449,45 +466,123 @@ func declaredZone(unwrapped string) string {
 // datePredicate builds the WHERE predicate for a ranged export. The
 // literal shape and its interpretation zone both depend on the column's
 // declared type:
-//   - Date/Date32 columns hold whole days only; bounds are validated to
-//     be UTC-midnight-aligned upstream (model.DateRange.Valid), so plain
-//     'YYYY-MM-DD' literals reproduce the original contract. Hour-level
-//     literal components would be a type mismatch against Date.
-//   - DateTime/DateTime64 literal strings are interpreted in the column's
-//     timezone (declared, else the server's). Bounds are UTC instants;
-//     converting them into the column's zone keeps the time-of-day exact,
-//     so a 'Asia/Shanghai' column sees '... 08:00:00' for a UTC midnight.
-func (c *Client) datePredicate(ctx context.Context, r *DateRange, declaredType string) (string, error) {
+//   - Date/Date32 columns hold whole days only, so each bound only
+//     supplies a calendar-day label; the literal is 'YYYY-MM-DD' rendered
+//     in the interpretation zone. A bound must still sit on a day boundary
+//     in that zone — the first valid instant of a local day. That is a
+//     local midnight normally, but on a day whose midnight is skipped by a
+//     timezone shift (America/Sao_Paulo 2018-11-04) it is the first
+//     surviving instant, matching the planner's day windows.
+//   - For an explicitly zoned DateTime/DateTime64, keep rendering in the
+//     column's declared zone. Otherwise bind the instant to UTC explicitly:
+//     ClickHouse interprets bare strings in the stored column's server zone,
+//     even when session_timezone differs from it.
+func datePredicate(r *DateRange, declaredType string) (string, error) {
 	col := quoteIdentifier(r.Column)
 	unwrapped := unwrapType(declaredType)
-	switch baseDateType(unwrapped) {
+	base := baseDateType(unwrapped)
+	switch base {
 	case "Date", "Date32":
-		from := r.From.UTC()
-		to := r.To.UTC()
-		// Bounds are midnight-aligned by contract, but defensively reject a
-		// bound carrying a time-of-day: a Date column cannot represent it.
-		if from.Hour() != 0 || from.Minute() != 0 || from.Second() != 0 || from.Nanosecond() != 0 ||
-			to.Hour() != 0 || to.Minute() != 0 || to.Second() != 0 || to.Nanosecond() != 0 {
-			return "", fmt.Errorf("column %s is %s (whole days); range bounds must be UTC-midnight aligned", r.Column, declaredType)
+		loc := r.Zone
+		if loc == nil {
+			loc = time.UTC
 		}
-		return col + " >= " + quoteLiteral(from.Format("2006-01-02")) + " AND " + col + " < " + quoteLiteral(to.Format("2006-01-02")), nil
+		if !localDayStart(r.From, loc) || !localDayStart(r.To, loc) {
+			return "", fmt.Errorf("column %s is %s (whole days); range bounds must sit on a day boundary of the interpretation zone", r.Column, declaredType)
+		}
+		return col + " >= " + quoteLiteral(r.From.In(loc).Format("2006-01-02")) + " AND " + col + " < " + quoteLiteral(r.To.In(loc).Format("2006-01-02")), nil
 	case "DateTime", "DateTime64":
-		zone := declaredZone(unwrapped)
-		var loc *time.Location
-		var err error
-		if zone != "" {
-			loc, err = time.LoadLocation(zone)
-		} else {
-			loc, err = c.serverZone(ctx)
-		}
-		if err != nil {
-			return "", fmt.Errorf("resolve timezone for %s (%s): %w", r.Column, declaredType, err)
-		}
 		const layout = "2006-01-02 15:04:05"
-		return col + " >= " + quoteLiteral(r.From.In(loc).Format(layout)) + " AND " + col + " < " + quoteLiteral(r.To.In(loc).Format(layout)), nil
+		if zone := declaredZone(unwrapped); zone != "" {
+			loc, err := time.LoadLocation(zone)
+			if err != nil {
+				return "", fmt.Errorf("resolve timezone for %s (%s): %w", r.Column, declaredType, err)
+			}
+			return col + " >= " + quoteLiteral(r.From.In(loc).Format(layout)) + " AND " + col + " < " + quoteLiteral(r.To.In(loc).Format(layout)), nil
+		}
+		literal := func(t time.Time) string {
+			wall := quoteLiteral(t.UTC().Format(layout))
+			if base == "DateTime" {
+				return "toDateTime(" + wall + ", 'UTC')"
+			}
+			// The planner emits whole-second boundaries. Keep the literal at
+			// scale zero so higher-scale columns retain their own precision.
+			return "toDateTime64(" + wall + ", 0, 'UTC')"
+		}
+		return col + " >= " + literal(r.From) + " AND " + col + " < " + literal(r.To), nil
 	default:
 		return "", fmt.Errorf("column %s has type %s, expected Date/Date32/DateTime/DateTime64 for date-range export", r.Column, declaredType)
 	}
+}
+
+// localDayStart reports whether t is the first valid instant of its
+// calendar day in loc: rendering the instant just before it in the same
+// zone must land on a different calendar day. Unlike a 00:00 check this
+// accepts a day whose local midnight does not exist — Sao_Paulo 2018-11-04
+// starts at 01:00, Apia 2011-12-31 (after the whole skipped day) still
+// starts at 00:00 — while still rejecting a mid-day instant that would
+// silently truncate a caller's bound to a day label.
+func localDayStart(t time.Time, loc *time.Location) bool {
+	ly, lm, ld := t.In(loc).Date()
+	py, pm, pd := t.Add(-time.Nanosecond).In(loc).Date()
+	return ly != py || lm != pm || ld != pd
+}
+
+// DateColumn is the resolved day semantics of a date-range column: Base is
+// Date/Date32/DateTime/DateTime64 and Zone is the timezone whose natural
+// days define the file a row belongs to (declared DateTime zone, else the
+// session timezone; for Date/Date32 only the 'YYYY-MM-DD' value matters).
+type DateColumn struct {
+	Base string
+	Zone *time.Location
+	// EpochTicksPerSecond is nonzero for mixed-zone exports, where the
+	// range column is serialized as an integer in its native precision.
+	EpochTicksPerSecond int64
+}
+
+// DateColumn resolves the declared type and its day and value timezones.
+// The column type and connection timezone lookups are cached on the client.
+func (c *Client) DateColumn(ctx context.Context, database, table, column string) (*DateColumn, error) {
+	declared, err := c.columnType(ctx, database, table, column)
+	if err != nil {
+		return nil, err
+	}
+	unwrapped := unwrapType(declared)
+	base := baseDateType(unwrapped)
+	if base == "" {
+		return nil, fmt.Errorf("column %s has type %s, expected Date/Date32/DateTime/DateTime64 for date-range export", column, declared)
+	}
+	zone := declaredZone(unwrapped)
+	var loc *time.Location
+	if zone != "" {
+		loc, err = time.LoadLocation(zone)
+	} else {
+		loc, err = c.connectionZone(ctx, false)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolve timezone for %s (%s): %w", column, declared, err)
+	}
+	dc := &DateColumn{Base: base, Zone: loc}
+	if zone == "" && (base == "DateTime" || base == "DateTime64") {
+		valueZone, err := c.connectionZone(ctx, true)
+		if err != nil {
+			return nil, fmt.Errorf("resolve value timezone for %s (%s): %w", column, declared, err)
+		}
+		if valueZone.String() != loc.String() {
+			scale := 0
+			if base == "DateTime64" {
+				scale = dateTime64Scale(unwrapped)
+				if scale < 0 {
+					return nil, fmt.Errorf("invalid datetime precision for %s (%s)", column, declared)
+				}
+			}
+			dc.EpochTicksPerSecond = 1
+			for i := 0; i < scale; i++ {
+				dc.EpochTicksPerSecond *= 10
+			}
+		}
+	}
+	return dc, nil
 }
 
 func qualified(db, table string) (string, error) {
@@ -719,6 +814,20 @@ func (c *Client) CreateStatement(ctx context.Context, database, table string) (s
 	return statement, nil
 }
 
+// withEpochDateColumn changes only the exported range column, after WHERE
+// has filtered on the original typed column. JSONEachRow reads numeric
+// DateTime64 values as native ticks, including before the Unix epoch.
+// Decimal(19,0) keeps JSON integer tokens unquoted regardless of the
+// output_format_json_quote_64bit_integers setting.
+func withEpochDateColumn(query, column, declaredType string) string {
+	name := quoteIdentifier(column)
+	value := "toUnixTimestamp(" + name + ")"
+	if baseDateType(unwrapType(declaredType)) == "DateTime64" {
+		value = "reinterpretAsInt64(" + name + ")"
+	}
+	return "SELECT * REPLACE (CAST(" + value + " AS Decimal(19, 0)) AS " + name + ") FROM (" + query + ")"
+}
+
 func (c *Client) ExportTable(ctx context.Context, database, table string, dateRange *DateRange, destination io.Writer) (int64, int64, error) {
 	qualifiedName, err := qualified(database, table)
 	if err != nil {
@@ -733,7 +842,7 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 		if typeErr != nil {
 			return 0, 0, fmt.Errorf("resolve type of %s.%s: %w", table, dateRange.Column, typeErr)
 		}
-		predicate, predErr := c.datePredicate(ctx, dateRange, columnType)
+		predicate, predErr := datePredicate(dateRange, columnType)
 		if predErr != nil {
 			return 0, 0, predErr
 		}
@@ -745,6 +854,9 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 			predicate = keyPredicate + " AND " + predicate
 		}
 		query += " WHERE " + predicate
+		if dateRange.EpochDateColumn {
+			query = withEpochDateColumn(query, dateRange.Column, columnType)
+		}
 	}
 	if c.baseURL.Scheme == "clickhouse" {
 		return c.nativeExport(ctx, query, destination)

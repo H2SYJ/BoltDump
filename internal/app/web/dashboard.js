@@ -48,7 +48,10 @@ function rangeLabel(dr){return `${dr.column}：[${fmtDay(dr.from)}, ${fmtDay(dr.
 function status(t){return labels[t.status]||t.status;}
 function pathOf(m){return state.destination.replace(/[\\/]$/,'')+'\\backups\\'+m.id;}
 function ready(m){return m.status==='completed'&&m.tables?.length&&m.tables.every(t=>t.status==='completed'&&t.createSql&&t.dataFile);}
-function pick(m){state.selected=m;$('selectedVersion').textContent=`版本：${m.id} · 源库：${m.database}`;steps('restore',2);show('restore');}
+function pick(m){state.selected=m;$('selectedVersion').textContent=`版本：${m.id} · 源库：${m.database}`;const days=[...new Set((m.tables||[]).flatMap(t=>t.dateFiles||[]).map(f=>f.date).sort())];const from=$('restoreFrom'),to=$('restoreTo');from.value='';to.value='';$('restoreDays').hidden=!days.length;if(days.length){from.min=days[0];from.max=days[days.length-1];to.min=days[0];to.max=days[days.length-1];$('restoreDayHint').textContent=`按天存储：可恢复日期 ${days[0]} ~ ${days[days.length-1]}（共 ${days.length} 天）。留空表示全部日期；只读取所选日期的文件，缺失日期会在恢复结果中列出。`;}else{for(const el of [from,to]){el.removeAttribute('min');el.removeAttribute('max');}}steps('restore',2);show('restore');}
+// selectedDates maps the wizard's inclusive day pickers to the API's
+// half-open [from, to) range, which is how the server filters day files.
+function selectedDates(){if($('restoreDays').hidden)return null;const from=$('restoreFrom').value,to=$('restoreTo').value;if(!from&&!to)return null;if(!from||!to)throw validation('v6','请同时选择恢复的起始与结束日期');if(to<from)throw validation('v6','恢复结束日期不能早于起始日期');const end=new Date(to+'T00:00:00Z');end.setUTCDate(end.getUTCDate()+1);return{from:new Date(from+'T00:00:00Z').toISOString(),to:end.toISOString()};}
 function report(t){
   state.report=t;
   const manifest=state.backups.find(m=>pathOf(m)===t.backupPath);
@@ -58,7 +61,8 @@ function report(t){
     const actual=row.targetRows;
     const conflict=conflicts.includes(row.name);
     const restored=t.restored?.includes(row.name);
-    const result=row.skipped?'已跳过，未写入':restored?'已恢复':conflict?'目标已有同名表':status(row);
+    const dayNote=row.skippedDates?.length?`，跳过 ${row.skippedDates.join('、')}`:'';
+    const result=(row.skipped?'已跳过，未写入':restored?'已恢复':conflict?'目标已有同名表':status(row))+(row.restoredDates?.length?`（已恢复 ${row.restoredDates.join('、')}${dayNote}）`:dayNote?`（${dayNote.slice(1)}）`:'');
     let verdict='未核验';
     if(row.skipped) verdict='未写入，不作恢复核验';
     else if(row.countError) verdict='未核验：目标行数读取失败';
@@ -73,7 +77,7 @@ function report(t){
 }
 async function runJob(label,work,after){if(state.pending||state.busy)throw validation('v4','另一任务正在运行');state.pending=label;show('overview');$('activeTask').textContent=label;try{const result=await work();await refresh(true);after(result);}catch(e){if(!/手动停止/.test(e?.message||''))throw e;}finally{state.pending='';await refresh(true);}}
 $('startBackup').onclick=()=>runJob('正在启动备份…',async()=>{const req=request();await save();return api('backups',req);},()=>show('history'));
-function restore(policy){const target=$('target').value.trim();if(!target)throw validation('v5','请输入已存在的 Atomic 目标库');return runJob('正在预检并恢复…',()=>api('restores',{backupPath:pathOf(state.selected),targetDatabase:target,policy}),report);}
+function restore(policy){const target=$('target').value.trim();if(!target)throw validation('v5','请输入已存在的 Atomic 目标库');const dates=selectedDates();return runJob('正在预检并恢复…',()=>api('restores',{backupPath:pathOf(state.selected),targetDatabase:target,policy,...(dates?{dates}:{})}),report);}
 $('choose').onclick=()=>steps('restore',1);$('startRestore').onclick=()=>restore('stop');$('retarget').onclick=()=>steps('restore',state.selected?2:1);$('skip').onclick=()=>modal('确认跳过同名表？',`以下表保持原样，不覆盖、不追加：${state.report.tables.filter(r=>state.report.conflicts.includes(r.name)).map(r=>r.name+'（目标 '+(r.targetRows??'未知')+' 行 / 备份 '+(r.backupRows??'未知')+' 行）').join('、')}。其余表继续恢复。`,()=>restore('skip'));
 function resume(kind,item){return runJob('正在核验断点…',()=>api('resume',{kind,id:item.id,path:item.backupPath||pathOf(item)}),kind==='restore'?report:()=>show('history'));}
 function backupRows(filter=''){return state.backups.filter(m=>`${m.id} ${m.database}`.toLowerCase().includes(filter.toLowerCase())).map(m=>[`${m.database} · ${m.id}`,new Date(m.createdAt).toLocaleString(),m.dateRange?'日期范围':'全量',`${m.tables?.length||0} 表 · ${(m.tables||[]).reduce((n,t)=>n+t.rows,0)} 行`,ready(m)?'已完成 · 可恢复':`不可恢复 · ${m.error||status(m)}`,ready(m)?action('选择此版本',()=>pick(m)):action('续接备份',()=>resume('backup',m))]);}
