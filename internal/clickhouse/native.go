@@ -54,7 +54,12 @@ func (c *Client) nativeError(err error) error {
 	if errors.As(err, &cert) || errors.As(err, &unknown) {
 		return fmt.Errorf("无法验证服务器身份，连接已停止。请检查证书是否受信任，以及连接地址是否与证书中的主机名匹配。\n%s", detail)
 	}
-	return errors.New(detail)
+	diagnostic := errors.New(detail)
+	var ex *ch.Exception
+	if errors.As(err, &ex) && ex.Code == 46 {
+		return classifyUnknownFunction(ex.Message, diagnostic)
+	}
+	return diagnostic
 }
 
 // nativeRetry mirrors the HTTP fallback: when the server rejects a system-
@@ -136,7 +141,16 @@ func (c *Client) nativeExport(ctx context.Context, q string, w io.Writer) (int64
 		}
 		return c.nativeError(rows.Err())
 	})
-	return count, size, err
+	// Test the actual capability, not a version threshold: some 22.8
+	// builds have formatRow. HTTP uses FORMAT JSONEachRow directly.
+	return count, size, nativeExportError(err)
+}
+
+func nativeExportError(err error) error {
+	if errors.Is(err, errFormatRowUnavailable) {
+		return fmt.Errorf("当前 ClickHouse 不支持 native 导出所需的 formatRow；请改用 HTTP/HTTPS 连接后重试：%w", err)
+	}
+	return err
 }
 
 // Let ClickHouse parse its own JSONEachRow with the destination's exact types.
