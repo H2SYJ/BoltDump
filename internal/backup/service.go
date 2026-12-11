@@ -202,15 +202,16 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			if table.Status == model.TableCompleted {
 				continue
 			}
-			if err := s.planSlices(ctx, manifest, table); err != nil {
+			if err := s.planDaySlices(ctx, manifest, table); err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 					return s.interrupted(ctx, store, manifest, err)
 				}
-				return s.failed(store, manifest, table, fmt.Errorf("plan slices for %s: %w", table.Name, err))
+				return s.failed(store, manifest, table, fmt.Errorf("plan day slices for %s: %w", table.Name, err))
 			}
-			// A days-layout table discards partial slices by name before
-			// exporting: leftover .part files and committed files of slices
-			// about to be re-exported are garbage, never data.
+			// A days-layout table discards leftovers by day before exporting:
+			// stale .part files and the committed file of every day about to be
+			// re-exported are garbage, never data — the resumption unit is the
+			// whole day.
 			if table.Layout == model.DayLayout {
 				if err := removeDayPartFiles(store, manifest.ID, table.Name); err != nil {
 					return s.failed(store, manifest, table, fmt.Errorf("clean partial day files for %s: %w", table.Name, err))
@@ -219,7 +220,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			for i := range table.Slices {
 				slice := &table.Slices[i]
 				total++
-				logging.Default().Debugf(module, "切片计划 %s 分片 %d %s", table.Name, slice.Index+1, sliceRangeLabel(slice))
+				logging.Default().Debugf(module, "按天计划 %s 第 %d/%d 天 %s", table.Name, slice.Index+1, len(table.Slices), slice.Day)
 				if slice.Status == model.TableCompleted && s.sliceDigestOK(store, manifest.ID, table, slice) {
 					done++
 					continue
@@ -227,9 +228,9 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 				slice.Status = model.TablePending
 				slice.Digest = ""
 				slice.Days = nil
-				if table.Layout == model.DayLayout {
-					if err := removeDaySliceFiles(store, manifest.ID, table.Name, slice.Index); err != nil {
-						return s.failed(store, manifest, table, fmt.Errorf("clean day files for %s slice %d: %w", table.Name, slice.Index, err))
+				if table.Layout == model.DayLayout && slice.Day != "" {
+					if err := removeDayFile(store, manifest.ID, table.Name, slice.Day); err != nil {
+						return s.failed(store, manifest, table, fmt.Errorf("clean day file for %s day %s: %w", table.Name, slice.Day, err))
 					}
 				}
 			}
@@ -296,32 +297,31 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 	return manifest, nil
 }
 
-// planSlices materializes a table's slice plan once. A resume finds the
+// planDaySlices materializes a table's day plan once. A resume finds the
 // plan already persisted and keeps it, so every resume exports the identical
-// bands — no boundary can shift between attempts.
+// day windows — no boundary can shift between attempts.
 //
-// The slice dimension is the table's first sorting-key column whenever
-// Source.SliceBounds reports one: the source returns N+1 boundary literals
-// over the user's date range and each slice is the half-open key band
-// [Bounds[i], Bounds[i+1]) with the WHOLE date range kept as a residual
-// filter — the date window must not be sub-sliced per band. A key band and
-// a date window are independent predicates: unless the key column is
-// perfectly correlated with the date column, pairing window i with band i
-// would silently skip every row in the off-diagonal cells. (The window
-// count still sizes the plan — parts == len(windows) — so SliceHours keeps
-// controlling slice granularity.) Tables without a usable sorting key get
-// nil bounds and fall back to the original date-window slicing (KeyColumn
-// left empty, bands = the hour-aligned date windows).
+// One slice = one calendar day in the date column's timezone (the resolved
+// DateColumn.Zone): each day is a single query bounded by [dayStart,
+// nextDayStart) rendered with explicit toDateTime/toDateTime64 literals and
+// written to one file named YYYY-MM-DD.jsonl. The resumption unit is
+// 「表 × 天」: a re-exported day is deleted first, so its file always holds
+// a whole day's rows.
 //
-// New plans are days-layout (model.DayLayout): every slice demultiplexes
-// its rows into per-day files at write time and no merge step runs at the
-// end. The column's resolved timezone (DateColumn) aligns the windows, the
-// residual bounds and the per-row day assignment to the same natural day.
-// Manifests persisted before this layout keep Slices populated and Layout
-// empty, so this function returns early for them and the legacy write path
-// stays untouched.
-func (s *Service) planSlices(ctx context.Context, manifest model.BackupManifest, table *model.TableManifest) error {
+// A manifest planned by a pre-day-granularity version is rejected: the old
+// Slices carry key-band or sub-day window state this version cannot
+// reproduce, so resume fails the run with a clear message instead of
+// silently mixing layouts.
+func (s *Service) planDaySlices(ctx context.Context, manifest model.BackupManifest, table *model.TableManifest) error {
 	if len(table.Slices) != 0 {
+		if table.Layout != model.DayLayout {
+			return errors.New("分片清单是旧版粒度（排序键或子日窗口），无法续接；请新建备份")
+		}
+		for i := range table.Slices {
+			if table.Slices[i].KeyColumn != "" || table.Slices[i].Day == "" {
+				return errors.New("分片清单是旧版粒度（排序键或子日窗口），无法续接；请新建备份")
+			}
+		}
 		return nil
 	}
 	dc, err := s.Source.DateColumn(ctx, manifest.Database, table.Name, manifest.DateRange.Column)
@@ -329,57 +329,30 @@ func (s *Service) planSlices(ctx context.Context, manifest model.BackupManifest,
 		return fmt.Errorf("resolve date column for %s: %w", table.Name, err)
 	}
 	table.Layout = model.DayLayout
-	rng := toClickHouseRange(manifest.DateRange, dc)
-	windows, err := model.SliceWindows(ctx, manifest.DateRange.From, manifest.DateRange.To, manifest.Split.SliceHours, dc.Zone)
+	windows, err := model.DayWindows(ctx, manifest.DateRange.From, manifest.DateRange.To, dc.Zone)
 	if err != nil {
-		return fmt.Errorf("plan slices for %s: %w", table.Name, err)
-	}
-	sortKey, err := s.Source.SliceBounds(ctx, manifest.Database, table.Name, rng, len(windows))
-	if err != nil {
-		return err
+		return fmt.Errorf("plan day slices for %s: %w", table.Name, err)
 	}
 	table.Slices = make([]model.SliceManifest, 0, len(windows))
-	if sortKey != nil && len(sortKey.Bounds) == len(windows)+1 {
-		for i := range windows {
-			table.Slices = append(table.Slices, model.SliceManifest{
-				// Every key band pairs with the full user date range as the
-				// residual filter, never with windows[i] — key and date are
-				// not assumed correlated. From/To are the column-zone midnight
-				// instants matching rng's interpretation.
-				Index: i, From: rng.From, To: rng.To, Status: model.TablePending,
-				KeyColumn: sortKey.Column, KeyFrom: sortKey.Bounds[i], KeyTo: sortKey.Bounds[i+1],
-				// The top band's upper bound is the column maximum: close it
-				// inclusively so rows keyed exactly at the max are exported.
-				KeyEndInclusive: i == len(sortKey.Bounds)-2,
-			})
-		}
-		logging.Default().Infof(module, "表 %s 使用排序键 %s 分片（%d 片）", table.Name, sortKey.Column, len(windows))
-		return nil
-	}
 	for i, w := range windows {
 		table.Slices = append(table.Slices, model.SliceManifest{
 			Index: i, From: w[0], To: w[1], Status: model.TablePending,
+			Day: w[0].In(dc.Zone).Format("2006-01-02"),
 		})
 	}
 	return nil
 }
 
-// sliceDigestOK re-verifies a persisted completed slice. A missing file or a
-// checksum mismatch marks the slice pending again so it is re-exported rather
-// than trusted. Days-layout slices verify every committed day file instead
-// of a single per-slice file.
+// sliceDigestOK re-verifies a persisted completed day slice: its day file
+// must exist and match the recorded sha256, otherwise the slice is marked
+// pending again so the whole day is re-exported rather than trusted.
 func (s *Service) sliceDigestOK(store *storage.Store, id string, table *model.TableManifest, slice *model.SliceManifest) bool {
 	if table.Layout == model.DayLayout {
 		return sliceDayDigestsOK(store, id, slice)
 	}
-	f, err := os.Open(store.SlicePath(id, table.Name, slice.Index))
-	if err != nil {
-		return false
-	}
-	h := sha256.New()
-	_, err = io.Copy(h, f)
-	f.Close()
-	return err == nil && hex.EncodeToString(h.Sum(nil)) == slice.Digest
+	// Legacy layouts (Layout empty, or Slices carrying key-band state) can no
+	// longer be verified — planDaySlices already refused to continue them.
+	return false
 }
 
 // exportWhole is the unsplit path: one query streams the whole range into a
@@ -432,21 +405,16 @@ func (s *Service) exportWhole(ctx context.Context, store *storage.Store, manifes
 	return store.SaveManifest(*manifest)
 }
 
-// exportSliced runs a table's pending slices concurrently (bounded by
-// Split.Concurrency), then commits the table. A legacy (slices-only)
-// manifest still assembles its slice files into one table file; a
-// days-layout manifest already wrote the final per-day files while
-// streaming and only records them here. Completed slices persist their
-// digest in the manifest after every commit, so an interruption loses at
-// most the slices still in flight.
+// exportSliced runs a table's pending day slices concurrently (bounded by
+// Split.Concurrency), then commits the table. Each day slice already wrote
+// its final YYYY-MM-DD.jsonl file while streaming, so committing the table
+// only records them. A completed day persists its digest in the manifest
+// after every commit, so an interruption loses at most the days still in
+// flight.
 func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manifest *model.BackupManifest, table *model.TableManifest, done *int, total int) error {
-	var dc *clickhouse.DateColumn
-	if table.Layout == model.DayLayout {
-		resolved, err := s.Source.DateColumn(ctx, manifest.Database, table.Name, manifest.DateRange.Column)
-		if err != nil {
-			return fmt.Errorf("resolve date column for %s: %w", table.Name, err)
-		}
-		dc = resolved
+	dc, err := s.Source.DateColumn(ctx, manifest.Database, table.Name, manifest.DateRange.Column)
+	if err != nil {
+		return fmt.Errorf("resolve date column for %s: %w", table.Name, err)
 	}
 	sem := make(chan struct{}, manifest.Split.Concurrency)
 	var wg sync.WaitGroup
@@ -516,7 +484,7 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 		go func(slice *model.SliceManifest) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			res, err := s.exportSlice(ctx, store, manifest, table.Name, *slice, dc)
+			res, err := s.exportDay(ctx, store, manifest, table.Name, *slice, dc)
 			s.manifest.Lock()
 			defer s.manifest.Unlock()
 			if err != nil {
@@ -537,10 +505,10 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 				return
 			}
 			*done++
-			logging.Default().Debugf(module, "分片完成 %s 分片 %d/%d [%s, %s)：%d 行 / %s，耗时 %s",
-				table.Name, slice.Index+1, len(table.Slices), sliceBoundLabel(slice.From), sliceBoundLabel(slice.To), res.rows, humanBytes(res.bytes), slice.CompletedAt.Sub(slice.StartedAt).Round(time.Millisecond))
+			logging.Default().Debugf(module, "按天导出完成 %s 第 %d/%d 天 %s：%d 行 / %s，耗时 %s",
+				table.Name, slice.Index+1, len(table.Slices), slice.Day, res.rows, humanBytes(res.bytes), slice.CompletedAt.Sub(slice.StartedAt).Round(time.Millisecond))
 			s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: *done, Total: total,
-				Message: fmt.Sprintf("分片 %d/%d 已导出 %s", slice.Index+1, len(table.Slices), sliceRangeLabel(slice))})
+				Message: fmt.Sprintf("第 %d/%d 天（%s）已导出", slice.Index+1, len(table.Slices), slice.Day)})
 		}(slice)
 	}
 	wg.Wait()
@@ -550,15 +518,11 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if table.Layout == model.DayLayout {
-		return s.finalizeDayTable(store, manifest, table)
-	}
-	return s.assembleTable(ctx, store, manifest, table)
+	return s.finalizeDayTable(store, manifest, table)
 }
 
-// sliceExport is one slice's export outcome. days is set only for the
-// days layout and carries one entry per committed day file; digest is set
-// only for the legacy slices layout (one sha256 over the whole slice file).
+// sliceExport is one day slice's export outcome. days carries the single
+// committed day file entry (kept as a list for restore planning).
 type sliceExport struct {
 	rows   int64
 	bytes  int64
@@ -566,39 +530,26 @@ type sliceExport struct {
 	days   []model.DateFile
 }
 
-// exportSlice streams one slice through the source. A legacy (dc == nil)
-// slice lands in its own .part file committed under the slice name; a
-// days-layout slice demultiplexes rows into per-day files — each committed
-// day file is final output, no merge step follows.
-func (s *Service) exportSlice(ctx context.Context, store *storage.Store, manifest *model.BackupManifest, table string, slice model.SliceManifest, dc *clickhouse.DateColumn) (*sliceExport, error) {
+// exportDay streams one day window through the source into a single
+// .part file which is committed under the day name (YYYY-MM-DD.jsonl).
+// Every row of that day lives in this one file — the resumption unit is
+// the whole day, so a re-export deletes it first and rewrites it whole.
+func (s *Service) exportDay(ctx context.Context, store *storage.Store, manifest *model.BackupManifest, table string, slice model.SliceManifest, dc *clickhouse.DateColumn) (*sliceExport, error) {
 	rng := &clickhouse.DateRange{Column: manifest.DateRange.Column, From: slice.From, To: slice.To}
-	if slice.KeyColumn != "" {
-		rng.Key = &clickhouse.KeyRange{Column: slice.KeyColumn, From: slice.KeyFrom, To: slice.KeyTo, EndInclusive: slice.KeyEndInclusive}
+	// The day bounds are already instants; Date/Date32 still need the day
+	// zone to turn them into calendar labels.
+	rng.Zone = dc.Zone
+	rng.EpochDateColumn = dc.EpochTicksPerSecond != 0
+	partPath := store.DayFilePartPath(manifest.ID, table, slice.Day)
+	if err := os.MkdirAll(filepath.Dir(partPath), 0o755); err != nil {
+		return nil, fmt.Errorf("create day directory: %w", err)
 	}
-	if dc != nil {
-		// The slice bounds are already instants; Date/Date32 still need
-		// the day zone to turn them into calendar labels.
-		rng.Zone = dc.Zone
-		rng.EpochDateColumn = dc.EpochTicksPerSecond != 0
-		w := newDayWriter(store, manifest.ID, table, slice.Index, manifest.DateRange.Column, dc)
-		rows, bytes, exportErr := s.Source.ExportTable(ctx, manifest.Database, table, rng, w)
-		var days []model.DateFile
-		if exportErr == nil {
-			days, exportErr = w.finish()
-		}
-		if exportErr != nil {
-			w.abort()
-			return nil, fmt.Errorf("export %s slice %s: %w", table, sliceRangeLabel(&slice), exportErr)
-		}
-		return &sliceExport{rows: rows, bytes: bytes, days: days}, nil
-	}
-	partPath := store.SlicePartPath(manifest.ID, table, slice.Index)
 	if err := os.Remove(partPath); err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
 	part, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("open partial slice file: %w", err)
+		return nil, fmt.Errorf("open partial day file: %w", err)
 	}
 	h := sha256.New()
 	rows, bytes, exportErr := s.Source.ExportTable(ctx, manifest.Database, table, rng, io.MultiWriter(part, h))
@@ -611,12 +562,16 @@ func (s *Service) exportSlice(ctx context.Context, store *storage.Store, manifes
 	}
 	if exportErr != nil {
 		_ = os.Remove(partPath)
-		return nil, fmt.Errorf("export %s slice %s: %w", table, sliceRangeLabel(&slice), exportErr)
+		return nil, fmt.Errorf("export %s day %s: %w", table, slice.Day, exportErr)
 	}
-	if err := os.Rename(partPath, store.SlicePath(manifest.ID, table, slice.Index)); err != nil {
-		return nil, fmt.Errorf("commit %s slice %d: %w", table, slice.Index, err)
+	finalPath := store.DayFilePath(manifest.ID, table, slice.Day)
+	if err := os.Rename(partPath, finalPath); err != nil {
+		return nil, fmt.Errorf("commit %s day %s: %w", table, slice.Day, err)
 	}
-	return &sliceExport{rows: rows, bytes: bytes, digest: hex.EncodeToString(h.Sum(nil))}, nil
+	digest := hex.EncodeToString(h.Sum(nil))
+	return &sliceExport{rows: rows, bytes: bytes, digest: digest, days: []model.DateFile{
+		{Date: slice.Day, File: storage.DayFileRel(table, slice.Day), Digest: digest, Rows: rows, Bytes: bytes},
+	}}, nil
 }
 
 // finalizeDayTable commits a days-layout table: the per-day slice files are
@@ -659,104 +614,6 @@ func (s *Service) finalizeDayTable(store *storage.Store, manifest *model.BackupM
 	return nil
 }
 
-// assembleTable concatenates a table's committed slices in index order into
-// the final table file. It stays cancelable: a stop arriving during the
-// copy discards the partial file and reports interruption instead of
-// letting the task commit and claim a completed table. The completed state
-// is persisted before slice files are removed — an orphaned slice file is
-// harmless (a completed table is never re-read), whereas removing them
-// first would strand a manifest that still points at slices which no
-// longer exist.
-func (s *Service) assembleTable(ctx context.Context, store *storage.Store, manifest *model.BackupManifest, table *model.TableManifest) error {
-	partPath := store.TablePartPath(manifest.ID, table.Name)
-	if err := os.Remove(partPath); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	out, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("open partial table file: %w", err)
-	}
-	discard := func() {
-		out.Close()
-		_ = os.Remove(partPath)
-	}
-	h := sha256.New()
-	var rows, bytes int64
-	for _, slice := range table.Slices {
-		if err := ctx.Err(); err != nil {
-			discard()
-			return err
-		}
-		f, err := os.Open(store.SlicePath(manifest.ID, table.Name, slice.Index))
-		if err != nil {
-			discard()
-			return fmt.Errorf("open %s slice %d: %w", table.Name, slice.Index, err)
-		}
-		_, copyErr := io.Copy(io.MultiWriter(out, h), f)
-		f.Close()
-		if copyErr != nil {
-			discard()
-			return fmt.Errorf("assemble %s slice %d: %w", table.Name, slice.Index, copyErr)
-		}
-		rows += slice.Rows
-		bytes += slice.Bytes
-	}
-	if err := out.Sync(); err != nil {
-		discard()
-		return err
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(partPath)
-		return err
-	}
-	// Last cancellation gate: after the rename the table is committed and
-	// cannot be reported as interrupted, so a pending stop must win here.
-	if err := ctx.Err(); err != nil {
-		_ = os.Remove(partPath)
-		return err
-	}
-	finalPath := store.TablePath(manifest.ID, table.Name)
-	if err := os.Rename(partPath, finalPath); err != nil {
-		_ = os.Remove(partPath)
-		return fmt.Errorf("commit table %s: %w", table.Name, err)
-	}
-	table.DataFile = filepath.ToSlash(filepath.Join("tables", storage.SafePart(table.Name)+".jsonl"))
-	table.Digest = hex.EncodeToString(h.Sum(nil))
-	table.Rows, table.Bytes = rows, bytes
-	table.Status = model.TableCompleted
-	table.CompletedAt = time.Now().UTC()
-	manifest.UpdatedAt = time.Now().UTC()
-	logging.Default().Debugf(module, "分片合并完成 %s：%d 行 / %s，耗时 %s", table.Name, rows, humanBytes(bytes), table.CompletedAt.Sub(table.StartedAt).Round(time.Millisecond))
-	if err := store.SaveManifest(*manifest); err != nil {
-		return fmt.Errorf("persist completed table %s: %w", table.Name, err)
-	}
-	for _, slice := range table.Slices {
-		_ = os.Remove(store.SlicePath(manifest.ID, table.Name, slice.Index))
-		_ = os.Remove(store.SlicePartPath(manifest.ID, table.Name, slice.Index))
-	}
-	return nil
-}
-
-// sliceRangeLabel renders a slice's extent for progress and error messages:
-// the sorting-key band when the plan uses one (`key:[a, b)` plus the date
-// residual window), otherwise the plain date window. The top band is
-// closed — [a, b] — because its upper bound is the column maximum.
-func sliceRangeLabel(s *model.SliceManifest) string {
-	window := "[" + sliceBoundLabel(s.From) + ", " + sliceBoundLabel(s.To) + ")"
-	if s.KeyColumn == "" {
-		return window
-	}
-	close_ := ")"
-	if s.KeyEndInclusive {
-		close_ = "]"
-	}
-	return fmt.Sprintf("%s∈[%s, %s%s %s", s.KeyColumn, s.KeyFrom, s.KeyTo, close_, window)
-}
-
-// sliceBoundLabel renders a window bound for progress and error messages.
-// Midnight-aligned instants (whole-day boundaries) show as a plain date;
-// intra-day slice boundaries keep their time-of-day so sub-day granularity
-// progress is distinguishable.
 // humanBytes renders a byte count for log lines (the UI has its own
 // formatting; this one is compact and stable for the file log).
 func humanBytes(n int64) string {
@@ -770,14 +627,6 @@ func humanBytes(n int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGT"[exp])
-}
-
-func sliceBoundLabel(t time.Time) string {
-	u := t.UTC()
-	if u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0 {
-		return u.Format("2006-01-02")
-	}
-	return u.Format("2006-01-02 15:04:05")
 }
 
 // toClickHouseRange converts a manifest date range into the source predicate.

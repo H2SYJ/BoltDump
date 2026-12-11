@@ -194,47 +194,31 @@ func (s *Store) TablePath(id, table string) string {
 	return filepath.Join(s.TableDir(id), SafePart(table)+".jsonl")
 }
 
-// SliceName is the canonical filename (without directory) for one slice of a
-// table. The zero-padded index keeps lexicographic order equal to time order
-// and avoids collisions between slices.
-func SliceName(table string, index int) string {
-	return fmt.Sprintf("%s.slice%04d.jsonl", SafePart(table), index)
-}
-
-func (s *Store) SlicePartPath(id, table string, index int) string {
-	return filepath.Join(s.TableDir(id), SliceName(table, index)+".part")
-}
-func (s *Store) SlicePath(id, table string, index int) string {
-	return filepath.Join(s.TableDir(id), SliceName(table, index))
-}
-
 // TableDayDir is the per-day data directory of a days-layout table:
-// tables/<safe(table)>/. Split exports demultiplex rows by record date into
-// one file per (day, slice) inside it; the directory itself is the table's
-// final product, so unlike the legacy slice files nothing is deleted once
-// the table completes.
+// tables/<safe(table)>/. A split export writes one file per calendar day
+// inside it; the directory itself is the table's final product.
 func (s *Store) TableDayDir(id, table string) string {
 	return filepath.Join(s.TableDir(id), SafePart(table))
 }
 
-// DaySliceName is the canonical filename for one slice's rows of one day.
-// The day comes first so a directory listing groups by date; the zero-
-// padded slice index keeps the per-day order deterministic for restore.
-func DaySliceName(day string, index int) string {
-	return fmt.Sprintf("%s.slice%04d.jsonl", day, index)
+// DayFileName is the canonical filename for one day's rows: YYYY-MM-DD.jsonl.
+// Every row of that day lives in this single file — resumption deletes and
+// re-exports a day as a whole, so day files never merge partial data.
+func DayFileName(day string) string {
+	return day + ".jsonl"
 }
 
-// DaySliceRel is the manifest-root-relative path of a days-layout file —
-// the value persisted in DateFile.File / SliceManifest.Days[].File.
-func DaySliceRel(table, day string, index int) string {
-	return filepath.ToSlash(filepath.Join("tables", SafePart(table), DaySliceName(day, index)))
+// DayFileRel is the manifest-root-relative path of a day file — the value
+// persisted in DateFile.File.
+func DayFileRel(table, day string) string {
+	return filepath.ToSlash(filepath.Join("tables", SafePart(table), DayFileName(day)))
 }
 
-func (s *Store) DaySlicePartPath(id, table, day string, index int) string {
-	return filepath.Join(s.TableDayDir(id, table), DaySliceName(day, index)+".part")
+func (s *Store) DayFilePartPath(id, table, day string) string {
+	return filepath.Join(s.TableDayDir(id, table), DayFileName(day)+".part")
 }
-func (s *Store) DaySlicePath(id, table, day string, index int) string {
-	return filepath.Join(s.TableDayDir(id, table), DaySliceName(day, index))
+func (s *Store) DayFilePath(id, table, day string) string {
+	return filepath.Join(s.TableDayDir(id, table), DayFileName(day))
 }
 func (s *Store) RestoreDir(id string) string { return filepath.Join(s.Root, "restores", SafePart(id)) }
 func (s *Store) RestoreTaskPath(id string) string {

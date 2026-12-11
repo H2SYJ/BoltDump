@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +34,10 @@ type Config struct {
 	Active      string            `json:"active"`
 	ClickHouse  clickhouse.Config `json:"clickhouse"`
 	Destination string            `json:"destination"`
+	// DataTimezone 是应用级「数据时区」：空的表示跟随操作系统（启动时
+	// 解析为 IANA 名），否则是 IANA 时区名。它作为 session_timezone 发送
+	// 到每个 ClickHouse 请求，让按天切分与边界字面量共用同一时区。
+	DataTimezone string           `json:"dataTimezone,omitempty"`
 	Schedules   []model.Schedule  `json:"schedules"`
 }
 type runningTask struct {
@@ -194,6 +199,10 @@ func (a *App) servicesFor(id string) (*backup.Service, *restore.Service, error) 
 	if cfg.Password == "" && id == "legacy" {
 		cfg.Password = os.Getenv("BOLTDUMP_PASSWORD")
 	}
+	cfg.SessionTimezone = a.resolvedDataTimezone()
+	if cfg.SessionTimezone == "" {
+		warnUnresolvedDataTimezone()
+	}
 	client, e := clickhouse.NewClient(cfg)
 	if e != nil {
 		return nil, nil, e
@@ -268,7 +277,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 			progress := a.progress
 			schedules := a.sched.List()
 			a.mu.RUnlock()
-			out := map[string]any{"progress": progress, "busy": progress != "", "schedules": schedules, "destination": cfg.Destination, "historyVersion": storage.HistoryVersion(), "logs": a.log.LatestSignature()}
+			out := map[string]any{"progress": progress, "busy": progress != "", "schedules": schedules, "destination": cfg.Destination, "dataTimezone": cfg.DataTimezone, "resolvedDataTimezone": a.resolvedDataTimezone(), "historyVersion": storage.HistoryVersion(), "logs": a.log.LatestSignature()}
 			if task := a.currentTask(); task != nil {
 				out["task"] = map[string]any{"kind": task.kind, "source": task.source}
 			}
@@ -352,6 +361,14 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 			return nil, errors.New("请选择绝对目录或 UNC 路径")
 		}
 		cfg.Destination = c.Destination
+		if tz := strings.TrimSpace(c.DataTimezone); tz != "" {
+			if _, err := time.LoadLocation(tz); err != nil {
+				return nil, errors.New("数据时区无效：请输入 IANA 时区名（如 Asia/Shanghai），或留空跟随操作系统")
+			}
+			cfg.DataTimezone = tz
+		} else {
+			cfg.DataTimezone = ""
+		}
 		p, _ := cfg.profile(cfg.Active)
 		if c.ProfileID != nil {
 			selected, found := cfg.profile(*c.ProfileID)

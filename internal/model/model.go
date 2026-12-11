@@ -41,17 +41,15 @@ type DateRange struct {
 
 // SplitConfig controls slice-based export for date-range backups. Enabled
 // defaults to true when the key is absent from a request (see ResolveSplit);
-// SliceHours is the slice granularity in hours (24 = one day, aligned to the
-// date column's timezone midnight) and Concurrency caps how many slices
-// export at once.
+// Concurrency caps how many day windows export at once. The slice granularity
+// is fixed at one natural day in the date column's timezone — every day is
+// one query and one data file.
 type SplitConfig struct {
 	Enabled     bool `json:"enabled"`
-	SliceHours  int  `json:"sliceHours"`
 	Concurrency int  `json:"concurrency"`
 }
 
 const (
-	DefaultSliceHours      = 24
 	DefaultSliceConcurrent = 2
 	MaxSliceConcurrent     = 8
 )
@@ -60,12 +58,9 @@ const (
 // never expressed a choice: splitting stays on (the product default). An
 // explicit config keeps the user's enabled flag but still fills zero values.
 func ResolveSplit(split *SplitConfig, dateRange *DateRange) SplitConfig {
-	cfg := SplitConfig{Enabled: true, SliceHours: DefaultSliceHours, Concurrency: DefaultSliceConcurrent}
+	cfg := SplitConfig{Enabled: true, Concurrency: DefaultSliceConcurrent}
 	if split != nil {
 		cfg.Enabled = split.Enabled
-		if split.SliceHours != 0 {
-			cfg.SliceHours = split.SliceHours
-		}
 		if split.Concurrency != 0 {
 			cfg.Concurrency = split.Concurrency
 		}
@@ -77,79 +72,46 @@ func ResolveSplit(split *SplitConfig, dateRange *DateRange) SplitConfig {
 }
 
 func (c SplitConfig) Valid() error {
-	if c.SliceHours < 1 || c.SliceHours > 24*366 {
-		return errors.New("切片粒度须在 1 小时到 366 天之间")
-	}
 	if c.Concurrency < 1 || c.Concurrency > MaxSliceConcurrent {
-		return fmt.Errorf("切片并发数须在 1 到 %d 之间", MaxSliceConcurrent)
+		return fmt.Errorf("分片并发数须在 1 到 %d 之间", MaxSliceConcurrent)
 	}
 	return nil
 }
 
-// SliceWindows partitions [from, to) into half-open windows of sliceHours,
-// aligned so that 24-hour slices start at the first valid instant of a
-// calendar day in the date column's timezone (loc). On a spring-forward day
-// whose local midnight does not exist (America/Sao_Paulo 2018-11-04), the
-// bound is that day's first surviving instant (01:00) — never a normalized
-// instant inside the previous day. from/to are whole-day date labels —
-// UTC-midnight carriers — interpreted against loc's days, so day slices are
-// calendar days in the column's own timezone, not UTC's. Adjacent windows
-// share exactly one boundary instant: a row on a boundary belongs to
-// exactly one slice. ctx aborts a pathological loop, and every emitted
-// window asserts strict advance so a calendar that skips a whole local day
-// can never spin the planner.
-func SliceWindows(ctx context.Context, from, to time.Time, sliceHours int, loc *time.Location) ([][2]time.Time, error) {
-	if sliceHours < 1 {
-		sliceHours = DefaultSliceHours
-	}
+// DayWindows partitions [from, to) into half-open windows of exactly one
+// calendar day each, where "one day" is a calendar day in the date column's
+// timezone (loc). Each window starts at the first valid instant of its local
+// day — on a spring-forward day whose local midnight does not exist
+// (America/Sao_Paulo 2018-11-04), the bound is that day's first surviving
+// instant (01:00), never a normalized instant inside the previous day.
+// from/to are whole-day date labels — UTC-midnight carriers — interpreted
+// against loc's days. Adjacent windows share exactly one boundary instant: a
+// row on a boundary belongs to exactly one window. ctx aborts a pathological
+// loop, and every emitted window asserts strict advance so a calendar that
+// skips a whole local day can never spin the planner.
+func DayWindows(ctx context.Context, from, to time.Time, loc *time.Location) ([][2]time.Time, error) {
 	if loc == nil {
 		loc = time.UTC
 	}
 	start := sliceBound(from, loc)
 	end := sliceBound(to, loc)
 	var windows [][2]time.Time
-	appendWindow := func(w [2]time.Time) error {
-		// A window that does not advance would re-emit the same boundary
-		// forever; the bound helpers below guarantee progress, and this
-		// assert turns any future calendar regression into an error instead
-		// of a stall.
-		if len(windows) > 0 && !w[0].After(windows[len(windows)-1][0]) {
-			return fmt.Errorf("slice window does not advance: %v -> %v", windows[len(windows)-1][0], w[0])
-		}
-		windows = append(windows, w)
-		return nil
-	}
-	if sliceHours%24 == 0 {
-		// Day-aligned slices step by calendar days so a DST shift inside the
-		// range cannot drift the boundaries off loc's day starts.
-		days := sliceHours / 24
-		for cur := start; cur.Before(end); {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			next := nextLocalDayBound(cur, days)
-			if next.After(end) {
-				next = end
-			}
-			if err := appendWindow([2]time.Time{cur, next}); err != nil {
-				return nil, err
-			}
-			cur = next
-		}
-		return windows, nil
-	}
-	step := time.Duration(sliceHours) * time.Hour
 	for cur := start; cur.Before(end); {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		next := cur.Add(step)
+		next := nextLocalDayBound(cur, 1)
 		if next.After(end) {
 			next = end
 		}
-		if err := appendWindow([2]time.Time{cur, next}); err != nil {
-			return nil, err
+		// A window that does not advance would re-emit the same boundary
+		// forever; the bound helpers below guarantee progress, and this
+		// assert turns any future calendar regression into an error instead
+		// of a stall.
+		if len(windows) > 0 && !cur.After(windows[len(windows)-1][0]) {
+			return nil, fmt.Errorf("day window does not advance: %v -> %v", windows[len(windows)-1][0], cur)
 		}
+		windows = append(windows, [2]time.Time{cur, next})
 		cur = next
 	}
 	return windows, nil
@@ -343,27 +305,26 @@ type DateFile struct {
 
 type SliceManifest struct {
 	Digest    string      `json:"sha256"`
-	File      string      `json:"file"`
 	Status    TableStatus `json:"status"`
 	Index     int         `json:"index"`
 	Rows      int64       `json:"rows"`
 	Bytes     int64       `json:"bytes"`
 	From      time.Time   `json:"from"`
 	To        time.Time   `json:"to"`
-	KeyColumn string      `json:"keyColumn,omitempty"`
-	KeyFrom   string      `json:"keyFrom,omitempty"`
-	KeyTo     string      `json:"keyTo,omitempty"`
-	// Days lists the per-day files this slice produced under the "days"
-	// layout (a sort-key band may span several days, or a sub-day window may
-	// emit none/one). A completed days-layout slice is verified by hashing
-	// every file in Days; File/Digest stay empty.
+	// Day is the calendar-day label (YYYY-MM-DD) this window covers in the
+	// date column's timezone; it is the file name of the day's output and
+	// the resumption unit. Days lists the single file this window produced
+	// under the "days" layout (kept as a list for restore planning); a
+	// completed window is verified by hashing its file.
+	Day  string     `json:"day,omitempty"`
 	Days []DateFile `json:"days,omitempty"`
-	// KeyEndInclusive marks the band whose upper bound is the column
-	// maximum: it must compare with <= rather than < or rows whose key
-	// equals the maximum would be dropped from every slice.
-	KeyEndInclusive bool      `json:"keyEndInclusive,omitempty"`
-	StartedAt       time.Time `json:"startedAt,omitempty"`
-	CompletedAt     time.Time `json:"completedAt,omitempty"`
+	// KeyColumn is retained only as a tombstone: manifests planned by
+	// pre-day-granularity versions carry sort-key band fields this version
+	// can no longer reproduce, so a non-empty value marks the slice plan as
+	// a legacy format that resume refuses to continue.
+	KeyColumn   string    `json:"keyColumn,omitempty"`
+	StartedAt   time.Time `json:"startedAt,omitempty"`
+	CompletedAt time.Time `json:"completedAt,omitempty"`
 }
 
 type TableManifest struct {

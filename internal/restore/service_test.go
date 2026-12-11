@@ -36,9 +36,6 @@ func (f *conflictSource) CreateStatement(context.Context, string, string) (strin
 func (f *conflictSource) ExportTable(context.Context, string, string, *clickhouse.DateRange, io.Writer) (int64, int64, error) {
 	return 0, 0, nil
 }
-func (f *conflictSource) SliceBounds(context.Context, string, string, *clickhouse.DateRange, int) (*clickhouse.SortKey, error) {
-	return nil, nil
-}
 func (f *conflictSource) DateColumn(context.Context, string, string, string) (*clickhouse.DateColumn, error) {
 	return &clickhouse.DateColumn{Base: "DateTime", Zone: time.UTC}, nil
 }
@@ -225,7 +222,7 @@ func dayBackup(t *testing.T) (string, *storage.Store, string) {
 	}
 	for i, day := range []string{"2026-01-01", "2026-01-02", "2026-01-03"} {
 		data := []byte(`{"id":` + strconv.Itoa(i+1) + `,"created":"` + day + `"}` + "\n")
-		path := store.DaySlicePath(id, "events", day, i)
+		path := store.DayFilePath(id, "events", day)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -234,7 +231,7 @@ func dayBackup(t *testing.T) (string, *storage.Store, string) {
 		}
 		sum := sha256.Sum256(data)
 		table.DateFiles = append(table.DateFiles, model.DateFile{
-			Date: day, File: storage.DaySliceRel("events", day, i),
+			Date: day, File: storage.DayFileRel("events", day),
 			Digest: hex.EncodeToString(sum[:]), Rows: 1, Bytes: int64(len(data)),
 		})
 		table.Rows++
@@ -438,7 +435,7 @@ func TestDayRestoreReportsMissingDates(t *testing.T) {
 // table that is missing rows the manifest promised.
 func TestDayRestoreFailsOnMissingManifestFile(t *testing.T) {
 	_, store, path := dayBackup(t)
-	if err := os.Remove(store.DaySlicePath("backup-days", "events", "2026-01-02", 1)); err != nil {
+	if err := os.Remove(store.DayFilePath("backup-days", "events", "2026-01-02")); err != nil {
 		t.Fatal(err)
 	}
 	source := &daySource{conflictSource: conflictSource{existing: map[string]bool{}}}
@@ -465,8 +462,8 @@ func TestDayRestoreFailsOnMissingManifestFile(t *testing.T) {
 // days must not degrade into a skipped table.
 func TestDayRestoreFailsWhenAllManifestFilesMissing(t *testing.T) {
 	_, store, path := dayBackup(t)
-	for i, day := range []string{"2026-01-01", "2026-01-02", "2026-01-03"} {
-		if err := os.Remove(store.DaySlicePath("backup-days", "events", day, i)); err != nil {
+	for _, day := range []string{"2026-01-01", "2026-01-02", "2026-01-03"} {
+		if err := os.Remove(store.DayFilePath("backup-days", "events", day)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -527,7 +524,7 @@ func TestDayRestoreRejectsNonMidnightSelection(t *testing.T) {
 // the file, instead of inserting unverified rows.
 func TestDayRestoreRejectsCorruptDayFile(t *testing.T) {
 	_, store, path := dayBackup(t)
-	if err := os.WriteFile(store.DaySlicePath("backup-days", "events", "2026-01-02", 1), []byte("{\"id\":9}\n"), 0o600); err != nil {
+	if err := os.WriteFile(store.DayFilePath("backup-days", "events", "2026-01-02"), []byte("{\"id\":9}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	service := NewService(&daySource{conflictSource: conflictSource{existing: map[string]bool{}}}, nil)

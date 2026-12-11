@@ -287,7 +287,7 @@ func TestExportSkippedMidnightDayBounds(t *testing.T) {
 	}
 	// The planner's actual output for the day range 2018-11-04..2018-11-06
 	// in Sao_Paulo: the DST day's first valid instant is 01:00.
-	windows, err := model.SliceWindows(context.Background(), utcDate(2018, 11, 4), utcDate(2018, 11, 6), 24, sp)
+	windows, err := model.DayWindows(context.Background(), utcDate(2018, 11, 4), utcDate(2018, 11, 6), sp)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,7 +333,7 @@ func TestExportWholeSkippedDayBounds(t *testing.T) {
 	if err != nil {
 		t.Skipf("tzdata unavailable: %v", err)
 	}
-	windows, err := model.SliceWindows(context.Background(), utcDate(2011, 12, 29), utcDate(2011, 12, 31), 24, apia)
+	windows, err := model.DayWindows(context.Background(), utcDate(2011, 12, 29), utcDate(2011, 12, 31), apia)
 	if err != nil {
 		t.Fatal(err)
 	}

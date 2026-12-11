@@ -7,12 +7,12 @@ import (
 	"time"
 )
 
-// mustWindows wraps SliceWindows for tests that expect planning to succeed.
-func mustWindows(t *testing.T, from, to time.Time, hours int, loc *time.Location) [][2]time.Time {
+// mustWindows wraps DayWindows for tests that expect planning to succeed.
+func mustWindows(t *testing.T, from, to time.Time, loc *time.Location) [][2]time.Time {
 	t.Helper()
-	windows, err := SliceWindows(context.Background(), from, to, hours, loc)
+	windows, err := DayWindows(context.Background(), from, to, loc)
 	if err != nil {
-		t.Fatalf("SliceWindows: %v", err)
+		t.Fatalf("DayWindows: %v", err)
 	}
 	return windows
 }
@@ -20,12 +20,12 @@ func mustWindows(t *testing.T, from, to time.Time, hours int, loc *time.Location
 // Day windows follow the date column's own timezone: a UI range of
 // 2026-01-01..2026-01-04 on an Asia/Shanghai column is three Shanghai days,
 // starting at Shanghai midnight — not at UTC midnight.
-func TestSliceWindowsLocalMidnight(t *testing.T) {
+func TestDayWindowsLocalMidnight(t *testing.T) {
 	shanghai, err := time.LoadLocation("Asia/Shanghai")
 	if err != nil {
 		t.Skipf("tzdata unavailable: %v", err)
 	}
-	windows := mustWindows(t, utc(2026, 1, 1), utc(2026, 1, 4), 24, shanghai)
+	windows := mustWindows(t, utc(2026, 1, 1), utc(2026, 1, 4), shanghai)
 	if len(windows) != 3 {
 		t.Fatalf("expected 3 local-day windows, got %d", len(windows))
 	}
@@ -44,14 +44,14 @@ func TestSliceWindowsLocalMidnight(t *testing.T) {
 	}
 }
 
-// A 24-hour slice steps by calendar day, so a DST transition keeps day
+// Day slicing steps by calendar day, so a DST transition keeps day
 // boundaries at local midnight instead of drifting by an hour.
-func TestSliceWindowsKeepsDSTDays(t *testing.T) {
+func TestDayWindowsKeepsDSTDays(t *testing.T) {
 	ny, err := time.LoadLocation("America/New_York")
 	if err != nil {
 		t.Skipf("tzdata unavailable: %v", err)
 	}
-	windows := mustWindows(t, utc(2026, 3, 7), utc(2026, 3, 10), 24, ny)
+	windows := mustWindows(t, utc(2026, 3, 7), utc(2026, 3, 10), ny)
 	if len(windows) != 3 {
 		t.Fatalf("expected 3 windows across the DST switch, got %d", len(windows))
 	}
@@ -131,12 +131,12 @@ func TestDayRangeCoversDay(t *testing.T) {
 // that earlier instant back as the next bound stalled the planner
 // forever. Day bounds must resolve to each day's first surviving instant,
 // which keeps every window strictly advancing.
-func TestSliceWindowsSkippedMidnightDay(t *testing.T) {
+func TestDayWindowsSkippedMidnightDay(t *testing.T) {
 	sp, err := time.LoadLocation("America/Sao_Paulo")
 	if err != nil {
 		t.Skipf("tzdata unavailable: %v", err)
 	}
-	windows := mustWindows(t, utc(2018, 11, 4), utc(2018, 11, 7), 24, sp)
+	windows := mustWindows(t, utc(2018, 11, 4), utc(2018, 11, 7), sp)
 	if len(windows) != 3 {
 		t.Fatalf("expected 3 windows, got %d", len(windows))
 	}
@@ -169,15 +169,15 @@ func TestSliceWindowsSkippedMidnightDay(t *testing.T) {
 
 // A cancelled context aborts slice planning instead of spinning the window
 // loop on a pathological calendar.
-func TestSliceWindowsCancelled(t *testing.T) {
+func TestDayWindowsCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := SliceWindows(ctx, utc(2026, 1, 1), utc(2026, 3, 1), 24, time.UTC); !errors.Is(err, context.Canceled) {
+	if _, err := DayWindows(ctx, utc(2026, 1, 1), utc(2026, 3, 1), time.UTC); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
 
-// LocalBounds shares the same day-bound semantics as SliceWindows: a day
+// LocalBounds shares the same day-bound semantics as DayWindows: a day
 // whose midnight does not exist starts at its first valid instant, so the
 // exported query literals and the slice plan agree.
 func TestDateRangeLocalBoundsSkippedMidnightDay(t *testing.T) {
