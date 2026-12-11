@@ -5,11 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,28 +18,25 @@ import (
 	"github.com/H2SYJ/BoltDump/internal/storage"
 )
 
-// sliceFallback gives test sources the default SliceBounds answer: no
-// usable sorting key, so the planner exercises date-window slicing. Tests
-// for sort-key slicing embed it too but override the method.
+// sliceFallback gives every test source a UTC DateTime date column, so day
+// windows and the exported literals agree with the UTC fixtures.
 type sliceFallback struct{}
 
-func (sliceFallback) SliceBounds(context.Context, string, string, *clickhouse.DateRange, int) (*clickhouse.SortKey, error) {
-	return nil, nil
-}
-
-// DateColumn gives every test source a UTC DateTime date column, so day
-// routing and the residual date window agree with the UTC fixtures.
 func (sliceFallback) DateColumn(context.Context, string, string, string) (*clickhouse.DateColumn, error) {
 	return &clickhouse.DateColumn{Base: "DateTime", Zone: time.UTC}, nil
 }
 
-// withDay injects the date column into one JSONEachRow line, carrying the
-// export window's first day, so day routing files the row under the day the
-// slice covers.
+// withDay injects the date column into one JSONEachRow line, stamped with
+// the day the export window opens on in its own zone — how a day-slice
+// export's rows actually look.
 func withDay(line string, r *clickhouse.DateRange) string {
 	day := "2026-01-01"
 	if r != nil && !r.From.IsZero() {
-		day = r.From.UTC().Format("2006-01-02")
+		loc := r.Zone
+		if loc == nil {
+			loc = time.UTC
+		}
+		day = r.From.In(loc).Format("2006-01-02")
 	}
 	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "}") + ",\"created\":\"" + day + "\"}\n"
 }
@@ -228,15 +223,18 @@ func TestSplitBackupExportsDailySlices(t *testing.T) {
 			t.Fatalf("missing slice window [%s, %s); calls: %+v", w.from, w.to, source.calls)
 		}
 	}
-	// The per-day files ARE the product: one file per (day, slice), no
-	// assembled single file, and the manifest records each file with its
-	// own digest.
+	// The per-day files ARE the product: one <YYYY-MM-DD>.jsonl per slice
+	// day, no assembled single file, and the manifest records each file
+	// with its own digest.
 	store, err := storage.NewStore(dest)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(store.TablePath(manifest.ID, "events")); !os.IsNotExist(err) {
 		t.Fatalf("days layout must not produce a single table file: %v", err)
+	}
+	if table.Layout != model.DayLayout {
+		t.Fatalf("sliced export must record the days layout, got %q", table.Layout)
 	}
 	if len(table.DateFiles) != 3 {
 		t.Fatalf("expected 3 day files, got %+v", table.DateFiles)
@@ -247,7 +245,10 @@ func TestSplitBackupExportsDailySlices(t *testing.T) {
 		if entry.Date != day {
 			t.Fatalf("day file %d must be %s, got %+v", i, day, entry)
 		}
-		data, readErr := os.ReadFile(store.DaySlicePath(manifest.ID, "events", day, i))
+		if entry.File != "tables/events/"+day+".jsonl" {
+			t.Fatalf("day file %s must be named <YYYY-MM-DD>.jsonl, got %q", day, entry.File)
+		}
+		data, readErr := os.ReadFile(store.DayFilePath(manifest.ID, "events", day))
 		if readErr != nil {
 			t.Fatalf("day file for %s missing: %v", day, readErr)
 		}
@@ -263,9 +264,9 @@ func TestSplitBackupExportsDailySlices(t *testing.T) {
 	if total != 3 {
 		t.Fatalf("day files must account for all 3 rows, got %d", total)
 	}
-	for i := range table.Slices {
-		if _, err := os.Stat(store.SlicePath(manifest.ID, "events", i)); !os.IsNotExist(err) {
-			t.Fatalf("slice %d must not leave a legacy slice file", i)
+	for _, s := range table.Slices {
+		if s.Day == "" || len(s.Days) != 1 {
+			t.Fatalf("each day slice must record its day file: %+v", s)
 		}
 	}
 }
@@ -340,7 +341,7 @@ func TestSplitBackupAcrossSkippedMidnightDay(t *testing.T) {
 		if entry.Date != day || entry.Rows != 1 {
 			t.Fatalf("day file %d must hold one %s row, got %+v", i, day, entry)
 		}
-		data, readErr := os.ReadFile(store.DaySlicePath(manifest.ID, "events", day, i))
+		data, readErr := os.ReadFile(store.DayFilePath(manifest.ID, "events", day))
 		if readErr != nil {
 			t.Fatalf("day file for %s missing: %v", day, readErr)
 		}
@@ -364,7 +365,7 @@ func TestSplitResumeSkipsCompletedSlices(t *testing.T) {
 	dest := t.TempDir()
 	req := model.BackupRequest{
 		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
-		Split: &model.SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 1},
+		Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
 	}
 	first, err := service.Start(context.Background(), req)
 	if err == nil {
@@ -434,59 +435,13 @@ func TestNonMidnightRangeIsRejected(t *testing.T) {
 	}
 }
 
-// Sub-day granularity slices must carry their time-of-day into the export
-// windows, so each slice exports its own rows instead of collapsing into
-// empty same-day ranges (the date-literal truncation defect).
-func TestSubDaySlicesCarryTimeOfDay(t *testing.T) {
-	source := &recordingSource{}
-	service := NewService(nil, source, "test-origin", nil)
-	manifest, err := service.Start(context.Background(), model.BackupRequest{
-		Database: "default", Tables: []string{"events"}, Destination: t.TempDir(),
-		DateRange: &model.DateRange{Column: "created", From: utcTime(2026, 1, 1), To: utcTime(2026, 1, 2)},
-		Split:     &model.SplitConfig{Enabled: true, SliceHours: 6, Concurrency: 2},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	table := manifest.Tables[0]
-	if len(table.Slices) != 4 {
-		t.Fatalf("expected 4 six-hour slices, got %d", len(table.Slices))
-	}
-	source.mu.Lock()
-	defer source.mu.Unlock()
-	if len(source.calls) != 4 {
-		t.Fatalf("expected 4 export calls, got %d", len(source.calls))
-	}
-	type window struct{ from, to time.Time }
-	seen := map[window]bool{}
-	for _, call := range source.calls {
-		if call.Range == nil {
-			t.Fatal("slice export must carry a date range")
-		}
-		w := window{call.Range.From, call.Range.To}
-		if seen[w] {
-			t.Fatalf("duplicate slice window: %+v", w)
-		}
-		seen[w] = true
-		if !w.to.After(w.from) {
-			t.Fatalf("empty or inverted slice window (same-day truncation regression): %+v", w)
-		}
-	}
-	for h := 0; h < 24; h += 6 {
-		want := window{utcTime(2026, 1, 1).Add(time.Duration(h) * time.Hour), utcTime(2026, 1, 1).Add(time.Duration(h+6) * time.Hour)}
-		if !seen[want] {
-			t.Fatalf("missing slice window %v; calls: %+v", want, source.calls)
-		}
-	}
-}
-
 // Explicitly disabled splitting falls back to one whole-range export.
 func TestSplitDisabledUsesWholeRangeExport(t *testing.T) {
 	source := &recordingSource{}
 	service := NewService(nil, source, "test-origin", nil)
 	manifest, err := service.Start(context.Background(), model.BackupRequest{
 		Database: "default", Tables: []string{"events"}, Destination: t.TempDir(), DateRange: dayRange(),
-		Split: &model.SplitConfig{Enabled: false, SliceHours: 24, Concurrency: 2},
+		Split: &model.SplitConfig{Enabled: false, Concurrency: 2},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -658,7 +613,7 @@ func TestManualStopDuringSplitKeepsCompletedSlices(t *testing.T) {
 	source.cancel = func() { cancel(model.ErrManuallyStopped) }
 	manifest, err := service.Start(ctx, model.BackupRequest{
 		Database: "default", Tables: []string{"events"}, Destination: destination, DateRange: dayRange(),
-		Split: &model.SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 1},
+		Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
 	})
 	if err == nil {
 		t.Fatal("expected stop error")
@@ -695,10 +650,10 @@ func TestManualStopDuringSplitKeepsCompletedSlices(t *testing.T) {
 	}
 	// Slice 0's committed day file survives; the interrupted slice's .part
 	// day file is gone.
-	if _, err := os.Stat(store.DaySlicePath(manifest.ID, "events", "2026-01-01", 0)); err != nil {
+	if _, err := os.Stat(store.DayFilePath(manifest.ID, "events", "2026-01-01")); err != nil {
 		t.Fatalf("completed slice 0 day file missing: %v", err)
 	}
-	if _, err := os.Stat(store.DaySlicePartPath(manifest.ID, "events", "2026-01-02", 1)); !os.IsNotExist(err) {
+	if _, err := os.Stat(store.DayFilePartPath(manifest.ID, "events", "2026-01-02")); !os.IsNotExist(err) {
 		t.Fatalf("interrupted slice .part must be removed: %v", err)
 	}
 	// Resume: only the two pending slices are re-exported.
@@ -766,106 +721,79 @@ func (f *cancelAfterCountSource) InsertJSONEachRow(context.Context, string, stri
 	return nil
 }
 
-// A stop that lands while the table is being assembled must interrupt the
-// task before the commit, discarding the partial table file and keeping the
-// per-slice files that resume will re-assemble from.
-func TestStopDuringAssemblyKeepsSlicesAndSkipsCommit(t *testing.T) {
+// finalizeDayTable folds all completed day slices into the manifest's
+// DateFiles list: sorted by day, rows/bytes summed, layout marked "days",
+// and the table committed — its output feeds restore planning directly.
+func TestFinalizeDayTableMergesCompletedSlices(t *testing.T) {
 	store, err := storage.NewStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest := model.BackupManifest{ID: "bk-assembly", Database: "default", Status: model.BackupRunning}
+	manifest := model.BackupManifest{ID: "bk-finalize", Database: "default", Status: model.BackupRunning}
 	manifest.Tables = []model.TableManifest{{Name: "events", Status: model.TableInProgress}}
 	table := &manifest.Tables[0]
 	table.Slices = []model.SliceManifest{
-		{Index: 0, From: utcTime(2026, 1, 1), To: utcTime(2026, 1, 2), Status: model.TableCompleted, Rows: 1, Bytes: 6},
-		{Index: 1, From: utcTime(2026, 1, 2), To: utcTime(2026, 1, 3), Status: model.TableCompleted, Rows: 1, Bytes: 6},
+		{Index: 0, Day: "2026-01-01", Status: model.TableCompleted, Rows: 2, Bytes: 6, Days: []model.DateFile{{Date: "2026-01-01", File: "tables/events/2026-01-01.jsonl", Rows: 2, Bytes: 6}}},
+		{Index: 1, Day: "2026-01-02", Status: model.TablePending},
+		{Index: 2, Day: "2026-01-03", Status: model.TableCompleted, Rows: 1, Bytes: 3, Days: []model.DateFile{{Date: "2026-01-03", File: "tables/events/2026-01-03.jsonl", Rows: 1, Bytes: 3}}},
 	}
-	if err := store.CreateBackup(manifest.ID); err != nil {
+	service := NewService(nil, &fakeSource{}, "test-origin", nil)
+	if err := service.finalizeDayTable(store, &manifest, table); err != nil {
 		t.Fatal(err)
 	}
-	for _, slice := range table.Slices {
-		if err := os.WriteFile(store.SlicePath(manifest.ID, "events", slice.Index), []byte("{}\n{}\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	if table.Layout != model.DayLayout || table.Status != model.TableCompleted {
+		t.Fatalf("table must be committed as days layout: %+v", table)
 	}
-	ctx, cancel := context.WithCancelCause(context.Background())
-	cancel(model.ErrManuallyStopped)
-	service := NewService(nil, &fakeSource{}, "test-origin", nil)
-	if err := service.assembleTable(ctx, store, &manifest, table); !errors.Is(err, context.Canceled) {
-		t.Fatalf("assembly must report cancellation, got %v", err)
+	if len(table.DateFiles) != 2 || table.DateFiles[0].Date != "2026-01-01" || table.DateFiles[1].Date != "2026-01-03" {
+		t.Fatalf("completed slice days must be merged in day order: %+v", table.DateFiles)
 	}
-	if _, err := os.Stat(store.TablePartPath(manifest.ID, "events")); !os.IsNotExist(err) {
-		t.Fatalf("partial table must be removed on cancellation: %v", err)
-	}
-	if _, err := os.Stat(store.TablePath(manifest.ID, "events")); !os.IsNotExist(err) {
-		t.Fatalf("table must not be committed on cancellation: %v", err)
-	}
-	for _, slice := range table.Slices {
-		if _, err := os.Stat(store.SlicePath(manifest.ID, "events", slice.Index)); err != nil {
-			t.Fatalf("completed slice %d must survive: %v", slice.Index, err)
-		}
-	}
-	if table.Status == model.TableCompleted {
-		t.Fatalf("table must not be marked completed: %+v", table)
+	if table.Rows != 3 || table.Bytes != 9 {
+		t.Fatalf("rows/bytes must sum over completed slices: %+v", table)
 	}
 }
 
-// A failure persisting the completed-table state must roll forward: the
-// committed table file and its slices are all kept, so a retry re-assembles
-// from the same slices instead of finding a manifest that points at files
-// already deleted.
-func TestAssemblyPersistFailureKeepsSlicesForRetry(t *testing.T) {
+// A persist failure in finalizeDayTable must surface as an error while the
+// committed day files stay on disk — resume re-runs the same finalize.
+func TestFinalizeDayTablePersistFailureRollsForward(t *testing.T) {
 	store, err := storage.NewStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest := model.BackupManifest{ID: "bk-persist", Database: "default", Status: model.BackupRunning}
+	manifest := model.BackupManifest{ID: "bk-finalize-err", Database: "default", Status: model.BackupRunning}
 	manifest.Tables = []model.TableManifest{{Name: "events", Status: model.TableInProgress}}
 	table := &manifest.Tables[0]
 	table.Slices = []model.SliceManifest{
-		{Index: 0, From: utcTime(2026, 1, 1), To: utcTime(2026, 1, 2), Status: model.TableCompleted, Rows: 1, Bytes: 3},
-		{Index: 1, From: utcTime(2026, 1, 2), To: utcTime(2026, 1, 3), Status: model.TableCompleted, Rows: 1, Bytes: 3},
+		{Index: 0, Day: "2026-01-01", Status: model.TableCompleted, Rows: 1, Bytes: 3, Days: []model.DateFile{{Date: "2026-01-01", File: "tables/events/2026-01-01.jsonl", Rows: 1, Bytes: 3}}},
 	}
 	if err := store.CreateBackup(manifest.ID); err != nil {
 		t.Fatal(err)
 	}
-	for _, slice := range table.Slices {
-		if err := os.WriteFile(store.SlicePath(manifest.ID, "events", slice.Index), []byte("{}\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(store.TableDayDir(manifest.ID, "events"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.DayFilePath(manifest.ID, "events", "2026-01-01"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	// A directory where the manifest file belongs makes the atomic rename fail.
 	if err := os.Mkdir(store.ManifestPath(manifest.ID), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	service := NewService(nil, &fakeSource{}, "test-origin", nil)
-	if err := service.assembleTable(context.Background(), store, &manifest, table); err == nil {
+	if err := service.finalizeDayTable(store, &manifest, table); err == nil {
 		t.Fatal("expected the manifest persist failure to surface")
 	}
-	for _, slice := range table.Slices {
-		if _, err := os.Stat(store.SlicePath(manifest.ID, "events", slice.Index)); err != nil {
-			t.Fatalf("slice %d must be kept until the completion is persisted: %v", slice.Index, err)
-		}
+	if _, err := os.Stat(store.DayFilePath(manifest.ID, "events", "2026-01-01")); err != nil {
+		t.Fatalf("committed day file must survive a finalize failure: %v", err)
 	}
-	if _, err := os.Stat(store.TablePath(manifest.ID, "events")); err != nil {
-		t.Fatalf("committed table file must be kept: %v", err)
-	}
-	// Retry after the storage fault clears: assembly succeeds and the slices
-	// are cleaned up only now.
+	// Retry after the storage fault clears.
 	if err := os.RemoveAll(store.ManifestPath(manifest.ID)); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.assembleTable(context.Background(), store, &manifest, table); err != nil {
+	if err := service.finalizeDayTable(store, &manifest, table); err != nil {
 		t.Fatalf("retry must succeed: %v", err)
 	}
 	if table.Status != model.TableCompleted {
 		t.Fatalf("retry must mark the table completed: %+v", table)
-	}
-	for _, slice := range table.Slices {
-		if _, err := os.Stat(store.SlicePath(manifest.ID, "events", slice.Index)); !os.IsNotExist(err) {
-			t.Fatalf("slice %d must be cleaned up after the persisted commit: %v", slice.Index, err)
-		}
 	}
 }
 
@@ -878,7 +806,7 @@ func TestSlicePersistFailureFallsBackToPending(t *testing.T) {
 	service := NewService(nil, source, "test-origin", nil)
 	manifest, err := service.Start(context.Background(), model.BackupRequest{
 		Database: "default", Tables: []string{"events"}, Destination: destination, DateRange: dayRange(),
-		Split: &model.SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 1},
+		Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
 	})
 	if err == nil {
 		t.Fatal("expected the manifest persist failure to surface")
@@ -889,9 +817,9 @@ func TestSlicePersistFailureFallsBackToPending(t *testing.T) {
 	if !strings.Contains(err.Error(), "persist slice") {
 		t.Fatalf("error should name the failed slice persist, got %v", err)
 	}
-	// The slice's day files were committed before the failed persist; they
-	// are discarded when the slice is re-planned (re-export replaces them),
-	// so the invariant that matters is that the manifest never claims the
+	// The slice's day file was committed before the failed persist; it is
+	// discarded when the slice is re-planned (re-export replaces it), so
+	// the invariant that matters is that the manifest never claims the
 	// slice is done.
 	if manifest.Tables[0].Slices[0].Status == model.TableCompleted {
 		t.Fatalf("slice must not be reported completed: %+v", manifest.Tables[0].Slices[0])
@@ -958,7 +886,7 @@ func TestConcurrentStopInterruptsInFlightSlices(t *testing.T) {
 	source.mu.Unlock()
 	manifest, err := service.Start(ctx, model.BackupRequest{
 		Database: "default", Tables: []string{"events"}, Destination: destination, DateRange: dayRange(),
-		Split: &model.SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 2},
+		Split: &model.SplitConfig{Enabled: true, Concurrency: 2},
 	})
 	if err == nil {
 		t.Fatal("expected stop error")
@@ -981,9 +909,9 @@ func TestConcurrentStopInterruptsInFlightSlices(t *testing.T) {
 	if storeErr != nil {
 		t.Fatal(storeErr)
 	}
-	for idx := 1; idx < len(manifest.Tables[0].Slices); idx++ {
-		if _, statErr := os.Stat(store.SlicePartPath(manifest.ID, "events", idx)); !os.IsNotExist(statErr) {
-			t.Fatalf("in-flight slice %d .part must be removed: %v", idx, statErr)
+	for _, slice := range manifest.Tables[0].Slices[1:] {
+		if _, statErr := os.Stat(store.DayFilePartPath(manifest.ID, "events", slice.Day)); !os.IsNotExist(statErr) {
+			t.Fatalf("in-flight slice day %s .part must be removed: %v", slice.Day, statErr)
 		}
 	}
 	// Resume re-exports exactly the two pending windows.
@@ -1125,7 +1053,7 @@ func TestSplitAndWholeExportShareRowMultiset(t *testing.T) {
 		return manifest, store
 	}
 	whole, wholeStore := runShape(&model.SplitConfig{Enabled: false})
-	split, splitStore := runShape(&model.SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 1})
+	split, splitStore := runShape(&model.SplitConfig{Enabled: true, Concurrency: 1})
 	// The split (days) shape keeps its rows spread over one file per
 	// (day, slice); read every committed day file back.
 	readRows := func(store *storage.Store, manifest model.BackupManifest) []string {
@@ -1253,7 +1181,7 @@ func TestProgressCountsVerifiedSlicesInTotal(t *testing.T) {
 	destination := t.TempDir()
 	manifest, err := service.Start(context.Background(), model.BackupRequest{
 		Database: "default", Tables: []string{"events"}, Destination: destination, DateRange: dayRange(),
-		Split: &model.SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 1},
+		Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
 	})
 	if err == nil {
 		t.Fatal("expected the injected slice failure")
@@ -1299,242 +1227,17 @@ func TestProgressCountsVerifiedSlicesInTotal(t *testing.T) {
 	}
 }
 
-// keySource overrides SliceBounds with real sort-key boundaries so the
-// planner can exercise the sort-key slicing path.
-type keySource struct {
-	recordingSource
-	sortKey *clickhouse.SortKey
-	err     error
-}
-
-func (k *keySource) SliceBounds(context.Context, string, string, *clickhouse.DateRange, int) (*clickhouse.SortKey, error) {
-	return k.sortKey, k.err
-}
-
-// When the source reports sort-key bounds, the planner slices each date
-// window into key bands: every slice records its half-open key band and the
-// export call carries it as a leading key predicate alongside the residual
-// date window.
-func TestSplitBackupPrefersSortKeySlices(t *testing.T) {
-	source := &keySource{sortKey: &clickhouse.SortKey{
-		Column: "id", Bounds: []string{"0", "1000", "2000", "3000"},
+// A manifest whose slice plan still carries the OLD key-band granularity
+// (KeyColumn set, Day empty) must be refused by the day planner with a
+// migration hint — mixing the two granularities silently loses data.
+func TestPlanDaySlicesRejectsLegacyGranularity(t *testing.T) {
+	service := NewService(nil, &fakeSource{}, "test-origin", nil)
+	manifest := model.BackupManifest{ID: "bk-legacy", Database: "default"}
+	table := &model.TableManifest{Slices: []model.SliceManifest{
+		{Index: 0, Status: model.TablePending, KeyColumn: "id"},
 	}}
-	service := NewService(nil, source, "test-origin", nil)
-	dest := t.TempDir()
-	manifest, err := service.Start(context.Background(), model.BackupRequest{
-		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if manifest.Status != model.BackupCompleted {
-		t.Fatalf("unexpected manifest: %+v", manifest)
-	}
-	slices := manifest.Tables[0].Slices
-	if len(slices) != 3 {
-		t.Fatalf("expected 3 key-band slices, got %d", len(slices))
-	}
-	wantBands := [][2]string{{"0", "1000"}, {"1000", "2000"}, {"2000", "3000"}}
-	for i, s := range slices {
-		if s.KeyColumn != "id" || s.KeyFrom != wantBands[i][0] || s.KeyTo != wantBands[i][1] {
-			t.Fatalf("slice %d missing key band: %+v", i, s)
-		}
-		if s.Status != model.TableCompleted {
-			t.Fatalf("slice %d not completed: %+v", i, s)
-		}
-	}
-	source.mu.Lock()
-	defer source.mu.Unlock()
-	seen := map[string]bool{}
-	for _, call := range source.calls {
-		if call.Range == nil || call.Range.Key == nil {
-			t.Fatalf("slice export must carry a key range: %+v", call.Range)
-		}
-		if call.Range.Key.Column != "id" {
-			t.Fatalf("unexpected key column: %+v", call.Range.Key)
-		}
-		// Every key band must pair with the WHOLE date range as residual
-		// filter, never with a single date window — pairing window i with
-		// band i silently drops all rows in the off-diagonal cells when
-		// key and date are uncorrelated.
-		if !call.Range.From.Equal(utcTime(2026, 1, 1)) || !call.Range.To.Equal(utcTime(2026, 1, 4)) {
-			t.Fatalf("key slice must keep the full date range, got [%s, %s)", call.Range.From, call.Range.To)
-		}
-		seen[call.Range.Key.From+"|"+call.Range.Key.To] = true
-	}
-	for _, band := range wantBands {
-		if !seen[band[0]+"|"+band[1]] {
-			t.Fatalf("missing export for band %v; calls: %+v", band, source.calls)
-		}
-	}
-}
-
-// matrixSource simulates a table whose sorting key is UNCORRELATED with
-// the date column: rows exist in every (date day, key band) cell, not just
-// on the diagonal. ExportTable applies the same predicates ClickHouse
-// would — the date residual filter plus the half-open key band — so a
-// diagonal window×band plan loses every off-diagonal row exactly like the
-// real regression did, and the fixed full-range plan exports each row once.
-type matrixSource struct {
-	sliceFallback
-	mu      sync.Mutex
-	sortKey *clickhouse.SortKey
-	emitted map[int]int // row id -> times exported across all slices
-	rows    []matrixRow
-}
-
-type matrixRow struct {
-	id      int
-	key     int
-	created time.Time
-}
-
-func (m *matrixSource) Name() string { return "matrix" }
-func (m *matrixSource) ListTables(context.Context, string) ([]string, error) {
-	return []string{"events"}, nil
-}
-func (m *matrixSource) CreateStatement(context.Context, string, string) (string, error) {
-	return "CREATE TABLE default.events (id UInt64, key UInt64, created DateTime)", nil
-}
-func (m *matrixSource) ExistingTables(context.Context, string) (map[string]bool, error) {
-	return map[string]bool{}, nil
-}
-func (m *matrixSource) Execute(context.Context, string) error { return nil }
-func (m *matrixSource) InsertJSONEachRow(context.Context, string, string, io.Reader) error {
-	return nil
-}
-func (m *matrixSource) SliceBounds(context.Context, string, string, *clickhouse.DateRange, int) (*clickhouse.SortKey, error) {
-	return m.sortKey, nil
-}
-
-func (m *matrixSource) ExportTable(_ context.Context, _, _ string, r *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var rows, bytes int64
-	for _, row := range m.rows {
-		// Same predicates ClickHouse applies: residual date window plus
-		// the key band (half-open, last band inclusive).
-		if row.created.Before(r.From) || !row.created.Before(r.To) {
-			continue
-		}
-		if r.Key != nil {
-			lo, err := strconv.Atoi(r.Key.From)
-			if err != nil {
-				return 0, 0, err
-			}
-			hi, err := strconv.Atoi(r.Key.To)
-			if err != nil {
-				return 0, 0, err
-			}
-			inBand := row.key >= lo && (row.key < hi || (r.Key.EndInclusive && row.key <= hi))
-			if !inBand {
-				continue
-			}
-		}
-		line := fmt.Sprintf("{\"id\":%d,\"created\":\"%s\"}\n", row.id, row.created.Format("2006-01-02"))
-		if _, err := io.Copy(dst, strings.NewReader(line)); err != nil {
-			return rows, bytes, err
-		}
-		m.emitted[row.id]++
-		rows++
-		bytes += int64(len(line))
-	}
-	return rows, bytes, nil
-}
-
-// With the sorting key uncorrelated to the date column, every row lives in
-// an off-diagonal (window, band) cell except the diagonal ones. A plan
-// that pairs windows[i] with Bounds[i] exports only the diagonal cells and
-// silently drops the rest; the full-range plan must emit each row exactly
-// once. This is the regression test for the P0 diagonal-pairing bug.
-func TestSplitBackupKeyBandsCoverFullDateRange(t *testing.T) {
-	// 3 days x 3 key bands, one row per cell: id = day*10+band*100+...
-	// Spread keys across bands [0,300) so band index is NOT the day index.
-	source := &matrixSource{
-		sortKey: &clickhouse.SortKey{Column: "key", Bounds: []string{"0", "100", "200", "300"}},
-		emitted: map[int]int{},
-	}
-	for day := 0; day < 3; day++ {
-		for band := 0; band < 3; band++ {
-			source.rows = append(source.rows, matrixRow{
-				id:      day*3 + band + 1,
-				key:     band*100 + day, // key band uncorrelated to the day
-				created: utcTime(2026, 1, day+1),
-			})
-		}
-	}
-	service := NewService(nil, source, "test-origin", nil)
-	dest := t.TempDir()
-	manifest, err := service.Start(context.Background(), model.BackupRequest{
-		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
-		Split: &model.SplitConfig{Enabled: true, SliceHours: 24, Concurrency: 1},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if manifest.Status != model.BackupCompleted {
-		t.Fatalf("unexpected manifest: %+v", manifest)
-	}
-	source.mu.Lock()
-	defer source.mu.Unlock()
-	for _, row := range source.rows {
-		if source.emitted[row.id] != 1 {
-			t.Fatalf("row %d (key %d, day %s) exported %d times, expected exactly once; emitted: %+v",
-				row.id, row.key, row.created.Format("2006-01-02"), source.emitted[row.id], source.emitted)
-		}
-	}
-	// The committed day files must hold all nine rows between them.
-	store, err := storage.NewStore(dest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var merged strings.Builder
-	for _, entry := range manifest.Tables[0].DateFiles {
-		file, readErr := store.OpenDataFile(manifest.ID, entry.File)
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
-		buf, readErr := io.ReadAll(file)
-		file.Close()
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
-		merged.Write(buf)
-	}
-	data := merged.String()
-	for _, row := range source.rows {
-		want := fmt.Sprintf("{\"id\":%d,", row.id)
-		if !strings.Contains(data, want) {
-			t.Fatalf("row %d missing from day files: %q", row.id, data)
-		}
-	}
-	if manifest.Tables[0].Rows != int64(len(source.rows)) {
-		t.Fatalf("expected %d rows, got %d", len(source.rows), manifest.Tables[0].Rows)
-	}
-}
-
-// A source without a usable sort key (nil bounds) keeps the original
-// day-window slicing — every slice spans a full day and carries no key band.
-func TestSplitBackupFallsBackWithoutSortKey(t *testing.T) {
-	source := &keySource{}
-	service := NewService(nil, source, "test-origin", nil)
-	dest := t.TempDir()
-	manifest, err := service.Start(context.Background(), model.BackupRequest{
-		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, s := range manifest.Tables[0].Slices {
-		if s.KeyColumn != "" {
-			t.Fatalf("date-window slices must not carry a key band: %+v", s)
-		}
-	}
-	source.mu.Lock()
-	defer source.mu.Unlock()
-	for _, call := range source.calls {
-		if call.Range.Key != nil {
-			t.Fatalf("fallback export must not send a key range: %+v", call.Range.Key)
-		}
+	err := service.planDaySlices(context.Background(), manifest, table)
+	if err == nil || !strings.Contains(err.Error(), "分片清单是旧版粒度") {
+		t.Fatalf("expected the legacy-granularity refusal, got %v", err)
 	}
 }

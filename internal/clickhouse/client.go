@@ -28,7 +28,6 @@ type Source interface {
 	ListTables(context.Context, string) ([]string, error)
 	CreateStatement(context.Context, string, string) (string, error)
 	ExportTable(context.Context, string, string, *DateRange, io.Writer) (int64, int64, error)
-	SliceBounds(context.Context, string, string, *DateRange, int) (*SortKey, error)
 	// DateColumn reports the resolved day semantics of a date-range column:
 	// its base type and the timezone whose natural days define "one day" —
 	// the declared zone of DateTime('Zone')/DateTime64(P,'Zone'), else the
@@ -51,35 +50,6 @@ type DateRange struct {
 	// EpochDateColumn serializes the range column as integer epoch ticks
 	// when the session and stored column use different wall clocks.
 	EpochDateColumn bool
-	// Key, when set, prepends a sort-key band predicate to the WHERE clause:
-	// the backup planner derives it from system.tables.sorting_key so the
-	// primary index prunes each slice's granules, while Column/From/To stays
-	// the residual filter. The bounds are pre-rendered ClickHouse literals
-	// persisted on the slice manifest, so a resumed task reproduces the
-	// identical predicate without re-reading metadata.
-	Key *KeyRange
-}
-
-// KeyRange is one slice's band on the table's first sorting-key column.
-// From/To hold bound literals exactly as SliceBounds rendered them (quoted
-// strings/dates or bare numerals), never raw values. Bands are half-open
-// (key >= From AND key < To) so adjacent slices cannot overlap; the slice
-// covering the column maximum sets EndInclusive (key <= To) because an
-// exclusive upper bound would drop every row whose key equals the maximum.
-type KeyRange struct {
-	Column       string
-	From         string
-	To           string
-	EndInclusive bool
-}
-
-// SortKey carries a table's first sorting-key column and the ordered slice
-// boundary literals computed by SliceBounds: len(Bounds) is parts+1 and each
-// adjacent pair is one slice's band — [from, to) for interior slices,
-// [from, to] for the last one so the maximum key is not dropped.
-type SortKey struct {
-	Column string
-	Bounds []string
 }
 
 // Param is a connection-level key/value pair sent with every request of its
@@ -104,6 +74,12 @@ type Config struct {
 	// intent. A server rejection (Code 115 unknown setting) reaches the user
 	// verbatim — these parameters are never silently dropped.
 	Params []Param `json:"params,omitempty"`
+	// SessionTimezone is the 数据时区 (data timezone): the app-level
+	// session_timezone sent with every request of this connection so that
+	// natural-day slicing, literal interpretation and exported wall clocks
+	// all share one consistent zone. It overrides a user-configured
+	// session_timezone connection parameter (the explicit setting wins).
+	SessionTimezone string `json:"-"`
 	// SystemParams is the architectural hook for parameters the client
 	// itself must send (never the UI): when the server rejects one as an
 	// unknown setting it is dropped and the request retried once, so an
@@ -203,6 +179,17 @@ func NewClient(cfg Config) (*Client, error) {
 	u, _ := url.Parse(cfg.URL)
 	var params []Param
 	params = append(params, slices.Clone(cfg.Params)...)
+	if cfg.SessionTimezone != "" {
+		// The 数据时区 setting wins over a user param: a session_timezone the
+		// user typed can only fight it, never complement it.
+		filtered := params[:0]
+		for _, p := range params {
+			if !strings.EqualFold(p.Key, "session_timezone") {
+				filtered = append(filtered, p)
+			}
+		}
+		params = append(filtered, Param{Key: "session_timezone", Value: cfg.SessionTimezone})
+	}
 	for _, p := range cfg.SystemParams {
 		params = append(params, Param{Key: p.Key, Value: p.Value, system: true})
 	}
@@ -508,9 +495,14 @@ func declaredZone(unwrapped string) string {
 //     timezone shift (America/Sao_Paulo 2018-11-04) it is the first
 //     surviving instant, matching the planner's day windows.
 //   - For an explicitly zoned DateTime/DateTime64, keep rendering in the
-//     column's declared zone. Otherwise bind the instant to UTC explicitly:
-//     ClickHouse interprets bare strings in the stored column's server zone,
-//     even when session_timezone differs from it.
+//     column's declared zone — a bare wall literal is already unambiguous
+//     there, the stored column never re-interprets it through the session
+//     or server zone.
+//   - Unzoned DateTime/DateTime64 columns store server-zone walls; the
+//     instant is bound through an explicit toDateTime/toDateTime64 call
+//     whose zone argument is the data timezone (r.Zone — the app-level
+//     session_timezone every request runs under), never a bare literal
+//     the server could reinterpret in another zone.
 func datePredicate(r *DateRange, declaredType string) (string, error) {
 	col := quoteIdentifier(r.Column)
 	unwrapped := unwrapType(declaredType)
@@ -534,19 +526,45 @@ func datePredicate(r *DateRange, declaredType string) (string, error) {
 			}
 			return col + " >= " + quoteLiteral(r.From.In(loc).Format(layout)) + " AND " + col + " < " + quoteLiteral(r.To.In(loc).Format(layout)), nil
 		}
+		loc := r.Zone
+		if loc == nil {
+			loc = time.UTC
+		}
+		zoneLiteral := quoteLiteral(loc.String())
 		literal := func(t time.Time) string {
-			wall := quoteLiteral(t.UTC().Format(layout))
+			wall := quoteLiteral(t.In(loc).Format(layout))
 			if base == "DateTime" {
-				return "toDateTime(" + wall + ", 'UTC')"
+				return "toDateTime(" + wall + ", " + zoneLiteral + ")"
 			}
-			// The planner emits whole-second boundaries. Keep the literal at
-			// scale zero so higher-scale columns retain their own precision.
-			return "toDateTime64(" + wall + ", 0, 'UTC')"
+			scale := dateTime64Scale(unwrapped)
+			if scale < 0 {
+				scale = 0
+			}
+			return "toDateTime64(" + wall + ", " + strconv.Itoa(scale) + ", " + zoneLiteral + ")"
 		}
 		return col + " >= " + literal(r.From) + " AND " + col + " < " + literal(r.To), nil
 	default:
 		return "", fmt.Errorf("column %s has type %s, expected Date/Date32/DateTime/DateTime64 for date-range export", r.Column, declaredType)
 	}
+}
+
+// dateTime64Scale extracts the declared precision of DateTime64(P[, 'Zone']);
+// -1 reports a malformed spec.
+func dateTime64Scale(unwrapped string) int {
+	open := strings.IndexByte(unwrapped, '(')
+	close := strings.IndexByte(unwrapped, ')')
+	if open < 0 || close <= open {
+		return -1
+	}
+	spec := unwrapped[open+1 : close]
+	if comma := strings.IndexByte(spec, ','); comma >= 0 {
+		spec = spec[:comma]
+	}
+	scale, err := strconv.Atoi(strings.TrimSpace(spec))
+	if err != nil || scale < 0 || scale > 9 {
+		return -1
+	}
+	return scale
 }
 
 // localDayStart reports whether t is the first valid instant of its
@@ -882,13 +900,6 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 		predicate, predErr := datePredicate(dateRange, columnType)
 		if predErr != nil {
 			return 0, 0, predErr
-		}
-		if dateRange.Key != nil {
-			keyPredicate, keyErr := dateRange.Key.predicate()
-			if keyErr != nil {
-				return 0, 0, keyErr
-			}
-			predicate = keyPredicate + " AND " + predicate
 		}
 		query += " WHERE " + predicate
 		if dateRange.EpochDateColumn {
