@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/H2SYJ/BoltDump/internal/logging"
 )
 
 // Source is the data-source boundary. Backup and restore services depend on
@@ -77,14 +79,18 @@ type Config struct {
 	// SessionTimezone is the 数据时区 (data timezone): the app-level
 	// session_timezone sent with every request of this connection so that
 	// natural-day slicing, literal interpretation and exported wall clocks
-	// all share one consistent zone. It overrides a user-configured
-	// session_timezone connection parameter (the explicit setting wins).
+	// all share one consistent zone. It is a system-level parameter: a
+	// server that predates the setting (22.8 and earlier) drops it and
+	// retries instead of failing the task. A session_timezone the user
+	// configured is explicit intent and wins over it — that parameter is
+	// kept verbatim and its rejection reaches the user.
 	SessionTimezone string `json:"-"`
 	// SystemParams is the architectural hook for parameters the client
 	// itself must send (never the UI): when the server rejects one as an
 	// unknown setting it is dropped and the request retried once, so an
-	// instance that lacks the setting stays usable. No system parameter is
-	// registered today; the field is never serialized or persisted.
+	// instance that lacks the setting stays usable. The app registers one
+	// today — session_timezone from SessionTimezone — and the field is
+	// never serialized or persisted.
 	SystemParams []Param `json:"-"`
 }
 
@@ -104,6 +110,13 @@ type Client struct {
 	sessionTZ           *time.Location
 	serverTZ            *time.Location
 	serverTZUnavailable bool
+	// dataTZ is Config.SessionTimezone as a location, and sessionTZDropped
+	// records that the server rejected the auto-appended session_timezone
+	// parameter. Together they keep "one day" on the configured data
+	// timezone after that downgrade instead of silently following the
+	// server's session default.
+	dataTZ           *time.Location
+	sessionTZDropped bool
 }
 
 func Normalize(cfg Config) (Config, error) {
@@ -179,21 +192,33 @@ func NewClient(cfg Config) (*Client, error) {
 	u, _ := url.Parse(cfg.URL)
 	var params []Param
 	params = append(params, slices.Clone(cfg.Params)...)
+	var dataTZ *time.Location
 	if cfg.SessionTimezone != "" {
-		// The 数据时区 setting wins over a user param: a session_timezone the
-		// user typed can only fight it, never complement it.
-		filtered := params[:0]
+		if loc, err := time.LoadLocation(cfg.SessionTimezone); err == nil {
+			dataTZ = loc
+		}
+		// 数据时区 is an app-level setting, so its parameter is registered at
+		// system level: only that kind may be dropped and retried when a
+		// server predating session_timezone (22.8 and earlier) rejects it
+		// with Code 115. A session_timezone the user typed is explicit
+		// intent — it stays on the wire untouched, and a rejection reaches
+		// the user verbatim — so the automatic parameter is added only when
+		// the user did not configure one.
+		userSessionZone := false
 		for _, p := range params {
-			if !strings.EqualFold(p.Key, "session_timezone") {
-				filtered = append(filtered, p)
+			if strings.EqualFold(p.Key, "session_timezone") {
+				userSessionZone = true
+				break
 			}
 		}
-		params = append(filtered, Param{Key: "session_timezone", Value: cfg.SessionTimezone})
+		if !userSessionZone {
+			params = append(params, Param{Key: "session_timezone", Value: cfg.SessionTimezone, system: true})
+		}
 	}
 	for _, p := range cfg.SystemParams {
 		params = append(params, Param{Key: p.Key, Value: p.Value, system: true})
 	}
-	return &Client{cfg: cfg, baseURL: u, username: cfg.Username, password: cfg.Password, params: params, excluded: map[string]bool{}, http: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	return &Client{cfg: cfg, baseURL: u, username: cfg.Username, password: cfg.Password, params: params, excluded: map[string]bool{}, dataTZ: dataTZ, http: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
 var unknownSettingRE = regexp.MustCompile(`(?i)unknown setting\s+'?([A-Za-z0-9_.]+)'?`)
@@ -206,7 +231,12 @@ func unknownSetting(message string) string {
 	if match == nil {
 		return ""
 	}
-	return match[1]
+	// Some servers (22.8 included) format the diagnostic as
+	// "Unknown setting session_timezone. (UNKNOWN_SETTING)", so the greedy
+	// capture keeps the sentence-ending period. A setting name never ends in
+	// punctuation; without trimming, the drop-and-retry would not recognise
+	// the key it registered and the compatibility downgrade would never run.
+	return strings.TrimRight(match[1], ".")
 }
 
 // exclude marks a system-level connection parameter as unsupported by this
@@ -219,9 +249,20 @@ func (c *Client) exclude(key string) bool {
 		if !strings.EqualFold(p.Key, key) || !p.system {
 			continue
 		}
+		isSessionZone := strings.EqualFold(p.Key, "session_timezone")
 		c.mu.Lock()
+		already := c.excluded[p.Key]
 		c.excluded[p.Key] = true
+		if isSessionZone {
+			c.sessionTZDropped = true
+		}
+		dataTZ := c.dataTZ
 		c.mu.Unlock()
+		if isSessionZone && !already && dataTZ != nil {
+			// One line per connection: exclude runs once per key, so a
+			// resumed task does not repeat the warning for every slice.
+			logging.Default().Warnf("ClickHouse", "服务端不支持 session_timezone 参数（22.8 及更早版本），本次连接已降级：自然日仍按数据时区 %s 划分，无时区 DateTime 列按 epoch 数值导出以保证恢复后数值一致。实例 %s", c.cfg.SessionTimezone, c.endpointID())
+		}
 		return true
 	}
 	return false
@@ -592,6 +633,22 @@ type DateColumn struct {
 	EpochTicksPerSecond int64
 }
 
+// dayZone resolves the timezone whose natural days own an unzoned
+// DateTime column. It is normally the session timezone. After the server
+// rejected the auto-appended session_timezone parameter, the session zone
+// fell back to the server default while 数据时区 still defines the user's
+// day boundaries, so the configured data timezone is used instead: the
+// compatibility downgrade must never move a row into another day.
+func (c *Client) dayZone(ctx context.Context) (*time.Location, error) {
+	c.mu.Lock()
+	dataTZ, dropped := c.dataTZ, c.sessionTZDropped
+	c.mu.Unlock()
+	if dropped && dataTZ != nil {
+		return dataTZ, nil
+	}
+	return c.connectionZone(ctx, false)
+}
+
 // DateColumn resolves the declared type and its day and value timezones.
 // The column type and connection timezone lookups are cached on the client.
 func (c *Client) DateColumn(ctx context.Context, database, table, column string) (*DateColumn, error) {
@@ -609,7 +666,7 @@ func (c *Client) DateColumn(ctx context.Context, database, table, column string)
 	if zone != "" {
 		loc, err = time.LoadLocation(zone)
 	} else {
-		loc, err = c.connectionZone(ctx, false)
+		loc, err = c.dayZone(ctx)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("resolve timezone for %s (%s): %w", column, declared, err)
