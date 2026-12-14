@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
@@ -73,6 +74,144 @@ func TestLegacyTimezoneDoesNotMaskOtherErrors(t *testing.T) {
 		if err == nil || errors.Is(err, errServerTimezoneUnavailable) || !strings.Contains(err.Error(), msg) {
 			t.Fatalf("%q: %v", msg, err)
 		}
+	}
+}
+
+// 22.8 renders the diagnostic as "Unknown setting name. (UNKNOWN_SETTING)":
+// the parser must drop the sentence period, or the drop-and-retry can never
+// match the key the client registered.
+func TestUnknownSettingParser22_8(t *testing.T) {
+	for raw, want := range map[string]string{
+		"Code: 115. DB::Exception: Unknown setting session_timezone. (UNKNOWN_SETTING) (version 22.8.5.29)": "session_timezone",
+		"Code: 115. DB::Exception: Unknown setting session_timezone (UNKNOWN_SETTING)":                            "session_timezone",
+		"Code: 115. DB::Exception: Unknown setting 'session_timezone'. (UNKNOWN_SETTING)":                         "session_timezone",
+		"Code: 47. DB::Exception: Unknown identifier. (UNKNOWN_IDENTIFIER)":                                       "",
+	} {
+		if got := unknownSetting(raw); got != want {
+			t.Fatalf("%q: got %q, want %q", raw, got, want)
+		}
+	}
+}
+
+// When the server rejects the app-level session_timezone parameter (22.8 and
+// earlier), the request is retried without it, but "one day" must stay on the
+// configured data timezone instead of silently following the server default.
+func TestDataTimezoneDowngradeKeepsDaySemantics(t *testing.T) {
+	var mu sync.Mutex
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		mu.Lock()
+		queries = append(queries, q.Encode())
+		mu.Unlock()
+		if q.Get("session_timezone") != "" {
+			w.WriteHeader(404)
+			fmt.Fprint(w, "Code: 115. DB::Exception: Unknown setting session_timezone. (UNKNOWN_SETTING)")
+			return
+		}
+		switch query := q.Get("query"); {
+		case strings.Contains(query, "system.columns"):
+			fmt.Fprint(w, "{\"type\":\"DateTime\"}\n")
+		case strings.Contains(query, "serverTimezone()"):
+			w.WriteHeader(404)
+			fmt.Fprint(w, "Code: 46. DB::Exception: Unknown function serverTimezone (UNKNOWN_FUNCTION)")
+		case strings.Contains(query, "timeZone()"):
+			// The server's own session zone, not the configured data timezone.
+			fmt.Fprintln(w, `{"tz":"UTC"}`)
+		default:
+			t.Errorf("unexpected query: %s", query)
+		}
+	}))
+	defer srv.Close()
+	client, err := NewClient(Config{URL: srv.URL, SessionTimezone: "Asia/Shanghai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dc, err := client.DateColumn(context.Background(), "db", "tbl", "created")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := dc.Zone.String(); got != "Asia/Shanghai" {
+		t.Fatalf("day zone followed the downgraded session instead of the data timezone: %s", got)
+	}
+	if dc.EpochTicksPerSecond != 1 {
+		t.Fatalf("mixed-zone export must serialize DateTime as epoch ticks: %+v", dc)
+	}
+	mu.Lock()
+	first, rest := queries[0], append([]string(nil), queries[1:]...)
+	mu.Unlock()
+	if !strings.Contains(first, "session_timezone=Asia%2FShanghai") {
+		t.Fatalf("data timezone not sent initially: %s", first)
+	}
+	for _, q := range rest {
+		if strings.Contains(q, "session_timezone") {
+			t.Fatalf("rejected parameter still sent: %s", q)
+		}
+	}
+	if !strings.Contains(client.cfg.SessionTimezone, "Asia/Shanghai") {
+		t.Fatal("data timezone lost from the connection config")
+	}
+}
+
+// The data timezone only overrides the day zone after a real downgrade: a
+// server that honours session_timezone keeps deciding the session zone.
+func TestDataTimezoneDoesNotOverrideSupportedSession(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch query := r.URL.Query().Get("query"); {
+		case strings.Contains(query, "system.columns"):
+			fmt.Fprint(w, "{\"type\":\"DateTime\"}\n")
+		case strings.Contains(query, "serverTimezone()"):
+			fmt.Fprintln(w, `{"tz":"Europe/Berlin"}`)
+		case strings.Contains(query, "timeZone()"):
+			fmt.Fprintln(w, `{"tz":"Europe/Berlin"}`)
+		default:
+			t.Errorf("unexpected query: %s", query)
+		}
+	}))
+	defer srv.Close()
+	client, err := NewClient(Config{URL: srv.URL, SessionTimezone: "Asia/Shanghai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dc, err := client.DateColumn(context.Background(), "db", "tbl", "created")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := dc.Zone.String(); got != "Europe/Berlin" {
+		t.Fatalf("session zone should stand when the parameter is accepted: %s", got)
+	}
+}
+
+// A session_timezone the user typed is explicit intent: it is sent alone (never
+// replaced by the data timezone) and a rejection reaches the user verbatim.
+func TestExplicitUserSessionTimezoneIsNotDowngraded(t *testing.T) {
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		queries = append(queries, q.Encode())
+		if q.Get("session_timezone") != "" {
+			w.WriteHeader(404)
+			fmt.Fprint(w, "Code: 115. DB::Exception: Unknown setting session_timezone. (UNKNOWN_SETTING)")
+			return
+		}
+		fmt.Fprintln(w, `{"name":"t1"}`)
+	}))
+	defer srv.Close()
+	client, err := NewClient(Config{URL: srv.URL, SessionTimezone: "Asia/Shanghai", Params: []Param{{Key: "session_timezone", Value: "UTC"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ListTables(context.Background(), "qa"); err == nil || !strings.Contains(err.Error(), "Unknown setting session_timezone") {
+		t.Fatalf("user parameter rejection must reach the caller verbatim: %v", err)
+	}
+	if len(queries) != 1 {
+		t.Fatalf("user parameter must not be retried away: %v", queries)
+	}
+	if !strings.Contains(queries[0], "session_timezone=UTC") || strings.Contains(queries[0], "Asia%2FShanghai") {
+		t.Fatalf("data timezone must not replace the user's explicit parameter: %s", queries[0])
+	}
+	if len(client.activeParams()) != 1 {
+		t.Fatalf("user parameter excluded from the wire: %+v", client.activeParams())
 	}
 }
 
