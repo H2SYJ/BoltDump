@@ -163,6 +163,9 @@ func (s *Service) Resume(ctx context.Context, destination, id string) (model.Bac
 	split := manifest.Split != nil && manifest.Split.Enabled && manifest.DateRange.Enabled()
 	verifyRes, err := s.verifyResumeFiles(ctx, store, &manifest, split, verifyCfg)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			return s.interrupted(ctx, store, manifest, err)
+		}
 		return manifest, err
 	}
 	logging.Default().Infof(module, "续接备份 %s：%d 张表 -> %s", manifest.Database, len(manifest.Tables), manifest.Destination)

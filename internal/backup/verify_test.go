@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -830,5 +831,235 @@ func TestVerifySameBatchFastVsFullComparison(t *testing.T) {
 	}
 	if nasFull.ReadBytes != totalBatchBytes || nasFull.Duration <= nasFast.Duration {
 		t.Fatalf("nas-sim-full expected full read and slower duration than fast: fast=%s full=%s", nasFast.Duration, nasFull.Duration)
+	}
+}
+
+func TestVerifyManualStopPersistsInterruptedAndIsResumable(t *testing.T) {
+	dest := t.TempDir()
+	store, err := storage.NewStore(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backupID := "backup-manual-stop-verify"
+	payload := bytes.Repeat([]byte("a"), 512*1024)
+	b1, d1 := writeVerifyFixtureFile(t, store, backupID, "tables/t1.jsonl", payload)
+	b2, d2 := writeVerifyFixtureFile(t, store, backupID, "tables/t2.jsonl", payload)
+
+	origTables := []model.TableManifest{
+		{Name: "t1", Status: model.TableCompleted, Rows: 100, Bytes: b1, Digest: d1, CreateSQL: "CREATE TABLE default.t1 (id UInt64)", DataFile: "tables/t1.jsonl"},
+		{Name: "t2", Status: model.TableCompleted, Rows: 100, Bytes: b2, Digest: d2, CreateSQL: "CREATE TABLE default.t2 (id UInt64)", DataFile: "tables/t2.jsonl"},
+		{Name: "t3", Status: model.TablePending},
+	}
+	if err := store.SaveManifest(model.BackupManifest{
+		Version: 1, ID: backupID, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		Database: "default", Source: "fake", Origin: "origin-1", Destination: dest, Status: model.BackupFailed,
+		Error:  "previous failure",
+		Tables: slices.Clone(origTables),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	vioCancel := &countingVerifyIO{
+		chunkDelay: 40 * time.Millisecond,
+		onChunkRead: func(totalRead int64) {
+			if totalRead >= 192*1024 {
+				cancel(model.ErrManuallyStopped)
+			}
+		},
+	}
+	src := &trackingSource{}
+	svc := NewService(nil, src, "origin-1", nil)
+	svc.Verify = model.VerifyConfig{FullVerify: true, Concurrency: 1}
+	svc.VerifyIO = vioCancel
+
+	out, err := svc.Resume(ctx, dest, backupID)
+	if err == nil {
+		t.Fatal("expected manual stop error")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "手动停止") {
+		t.Fatalf("expected manual-stop wording in error for UI toast suppression, got %v", err)
+	}
+	var ve *VerifyError
+	if errors.As(err, &ve) {
+		t.Fatalf("manual stop must not return VerifyError: %+v", ve)
+	}
+	if out.Status != model.BackupInterrupted {
+		t.Fatalf("expected returned status interrupted, got %s", out.Status)
+	}
+	if !strings.Contains(out.Error, "任务已手动停止") {
+		t.Fatalf("expected manual-stop error in manifest, got %q", out.Error)
+	}
+
+	reloaded, err := store.LoadManifest(backupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Status != model.BackupInterrupted {
+		t.Fatalf("expected persisted status interrupted, got %s", reloaded.Status)
+	}
+	if !strings.Contains(reloaded.Error, "任务已手动停止") {
+		t.Fatalf("expected persisted manual-stop error, got %q", reloaded.Error)
+	}
+	for i := 0; i < 2; i++ {
+		if !reflect.DeepEqual(reloaded.Tables[i], origTables[i]) {
+			t.Fatalf("completed table %d mutated on manual stop: got %+v want %+v", i, reloaded.Tables[i], origTables[i])
+		}
+	}
+	if len(src.exports) != 0 {
+		t.Fatalf("manual stop during verify must not start exports, got %v", src.exports)
+	}
+
+	// Resuming again without cancel must complete and only export pending t3.
+	srcOK := &trackingSource{}
+	svcOK := NewService(nil, srcOK, "origin-1", nil)
+	svcOK.Verify = model.VerifyConfig{FullVerify: true, Concurrency: 2}
+	resumed, err := svcOK.Resume(context.Background(), dest, backupID)
+	if err != nil {
+		t.Fatalf("subsequent resume failed: %v", err)
+	}
+	if resumed.Status != model.BackupCompleted {
+		t.Fatalf("expected completed, got %s", resumed.Status)
+	}
+	if !slices.Equal(srcOK.exports, []string{"t3"}) {
+		t.Fatalf("expected only pending table t3 exported, got %v", srcOK.exports)
+	}
+}
+
+func TestVerifyRealErrorNotMisclassifiedAsManualStop(t *testing.T) {
+	cases := []struct {
+		name     string
+		tamper   bool
+		statErr  error
+		wantCode VerifyErrorCode
+	}{
+		{
+			name:     "checksum_mismatch",
+			tamper:   true,
+			wantCode: ErrVerifyChecksumMismatch,
+		},
+		{
+			name:     "access_failed",
+			statErr:  errors.New("network share unavailable"),
+			wantCode: ErrVerifyAccessFailed,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := t.TempDir()
+			store, err := storage.NewStore(dest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			backupID := "backup-real-err-" + tc.name
+			b1, d1 := writeVerifyFixtureFile(t, store, backupID, "tables/t1.jsonl", []byte(`{"id":1}`+"\n"))
+			if tc.tamper {
+				writeVerifyFixtureFile(t, store, backupID, "tables/t1.jsonl", []byte(`{"id":9}`+"\n"))
+			}
+			if err := store.SaveManifest(model.BackupManifest{
+				Version: 1, ID: backupID, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+				Database: "default", Source: "fake", Origin: "origin-1", Destination: dest, Status: model.BackupFailed,
+				Error: "previous failure",
+				Tables: []model.TableManifest{
+					{Name: "t1", Status: model.TableCompleted, Rows: 1, Bytes: b1, Digest: d1, CreateSQL: "CREATE TABLE default.t1 (id UInt64)", DataFile: "tables/t1.jsonl"},
+					{Name: "t2", Status: model.TablePending},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			src := &trackingSource{}
+			svc := NewService(nil, src, "origin-1", nil)
+			svc.Verify = model.VerifyConfig{FullVerify: true, Concurrency: 2}
+			if tc.statErr != nil {
+				svc.VerifyIO = &countingVerifyIO{
+					statErrFor: func(string) error { return tc.statErr },
+				}
+			}
+
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			_, err = svc.Resume(ctx, dest, backupID)
+			if err == nil {
+				t.Fatal("expected verify error")
+			}
+			if errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "手动停止") {
+				t.Fatalf("real verify error misclassified as cancel/manual stop: %v", err)
+			}
+			var ve *VerifyError
+			if !errors.As(err, &ve) || ve.Code != tc.wantCode {
+				t.Fatalf("expected VerifyError(%s), got %v", tc.wantCode, err)
+			}
+			reloaded, err := store.LoadManifest(backupID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reloaded.Status != model.BackupFailed {
+				t.Fatalf("real verify error must keep status failed, got %s", reloaded.Status)
+			}
+			if strings.Contains(reloaded.Error, "手动停止") {
+				t.Fatalf("real verify error must not write manual-stop wording: %q", reloaded.Error)
+			}
+			if len(src.exports) != 0 {
+				t.Fatalf("real verify error must not start exports, got %v", src.exports)
+			}
+		})
+	}
+}
+
+func TestVerifyIncompleteSplitTableSummaryReportsPassedAndFailedCounts(t *testing.T) {
+	dest := t.TempDir()
+	store, err := storage.NewStore(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backupID := "backup-partial-summary"
+	d1Bytes, d1Digest := writeVerifyFixtureFile(t, store, backupID, "tables/events/2026-01-01.jsonl", []byte(`{"id":101,"created":"2026-01-01"}`+"\n"))
+	d2Bytes, d2Digest := writeVerifyFixtureFile(t, store, backupID, "tables/events/2026-01-02.jsonl", []byte(`{"id":202,"created":"2026-01-02"}`+"\n"))
+	writeVerifyFixtureFile(t, store, backupID, "tables/events/2026-01-02.jsonl", []byte(`{"id":999,"created":"2026-01-02"}`+"\n"))
+
+	f1, t1 := dayWindow(2026, 1, 1)
+	f2, t2 := dayWindow(2026, 1, 2)
+	f3, t3 := dayWindow(2026, 1, 3)
+	if err := store.SaveManifest(model.BackupManifest{
+		Version: 1, ID: backupID, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		Database: "default", Source: "fake", Origin: "origin-1", Destination: dest,
+		DateRange: &model.DateRange{Column: "created", From: f1, To: t3},
+		Split:     &model.SplitConfig{Enabled: true, Concurrency: 2},
+		Status:    model.BackupFailed,
+		Tables: []model.TableManifest{
+			{
+				Name: "events", Status: model.TableInProgress, Layout: model.DayLayout,
+				CreateSQL: "CREATE TABLE default.events (id UInt64)", DataFile: "tables/events",
+				Slices: []model.SliceManifest{
+					{Index: 0, Day: "2026-01-01", From: f1, To: t1, Status: model.TableCompleted, Rows: 1, Bytes: d1Bytes, Digest: d1Digest, Days: []model.DateFile{{Date: "2026-01-01", File: "tables/events/2026-01-01.jsonl", Rows: 1, Bytes: d1Bytes, Digest: d1Digest}}},
+					{Index: 1, Day: "2026-01-02", From: f2, To: t2, Status: model.TableCompleted, Rows: 1, Bytes: d2Bytes, Digest: d2Digest, Days: []model.DateFile{{Date: "2026-01-02", File: "tables/events/2026-01-02.jsonl", Rows: 1, Bytes: d2Bytes, Digest: d2Digest}}},
+					{Index: 2, Day: "2026-01-03", From: f3, To: t3, Status: model.TablePending},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var doneSummary string
+	svc := NewService(nil, &trackingSource{}, "origin-1", func(p Progress) {
+		if p.Verify != nil && !p.Verify.Active && p.Verify.CompletedSummary != "" {
+			doneSummary = p.Verify.CompletedSummary
+		}
+	})
+	svc.Verify = model.VerifyConfig{FullVerify: true, Concurrency: 2}
+	if _, err := svc.Resume(context.Background(), dest, backupID); err != nil {
+		t.Fatalf("resume failed: %v", err)
+	}
+	if strings.Contains(doneSummary, "全部 2 个文件通过") {
+		t.Fatalf("summary must not claim all files passed when partialFailed > 0: %q", doneSummary)
+	}
+	if !strings.Contains(doneSummary, "1 个文件通过") || !strings.Contains(doneSummary, "1 个异常分片") {
+		t.Fatalf("summary must report passed and pending re-export counts separately, got %q", doneSummary)
 	}
 }

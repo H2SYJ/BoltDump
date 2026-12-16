@@ -482,6 +482,9 @@ func (s *Service) verifyResumeFiles(
 		failedSlices: make(map[[2]int]bool),
 	}
 
+	if ctx.Err() != nil {
+		return nil, contextStopErr(ctx)
+	}
 	if len(items) == 0 {
 		logging.Default().Infof(module, "续接核验完成（任务 %s）：模式=%s，并发=%d，无待核验已完成文件，直接进入后续阶段", manifest.ID, modeText, verifyCfg.Concurrency)
 		s.setLastVerify(&res.stats)
@@ -767,7 +770,7 @@ dispatchLoop:
 	if ctx.Err() != nil {
 		logging.Default().Warnf(module, "续接核验已中止/取消（任务 %s）：模式=%s，已核验=%d/%d 个文件，实际读取=%s，耗时 %s",
 			manifest.ID, modeText, verifiedFiles, len(items), humanBytes(res.stats.ReadBytes), dur.Round(time.Millisecond))
-		return nil, ctx.Err()
+		return nil, contextStopErr(ctx)
 	}
 
 	if abortOutcome != nil {
@@ -787,8 +790,17 @@ dispatchLoop:
 			manifest.ID, pf.item.tableName, pf.item.date, pf.item.relPath, clickhouse.SafeReason(fmt.Sprint(pf.err)))
 	}
 
+	passedFiles := len(items) - len(partialFailed)
 	var completedSummary string
-	if mode == model.VerifyFull {
+	if len(partialFailed) > 0 {
+		if mode == model.VerifyFull {
+			completedSummary = fmt.Sprintf("完整核验 (SHA-256) 完成：%d 个文件通过，%d 个异常分片待按 APP-21 仅重导，实际读取 %s",
+				passedFiles, len(res.failedSlices), humanBytes(res.stats.ReadBytes))
+		} else {
+			completedSummary = fmt.Sprintf("快速核验完成：%d 个文件通过（正常文件内容读取 0 B，跳过 %s），%d 个异常分片待按 APP-21 仅重导",
+				passedFiles, humanBytes(res.stats.SkippedBytes), len(res.failedSlices))
+		}
+	} else if mode == model.VerifyFull {
 		completedSummary = fmt.Sprintf("完整核验 (SHA-256) 全部 %d 个文件通过，实际读取 %s", len(items), humanBytes(res.stats.ReadBytes))
 	} else {
 		completedSummary = fmt.Sprintf("快速核验全部 %d 个文件通过，正常文件内容读取 0 B（跳过 %s）", len(items), humanBytes(res.stats.SkippedBytes))
@@ -942,4 +954,15 @@ func validateDaySlicesLayout(table *model.TableManifest) error {
 		}
 	}
 	return nil
+}
+
+func contextStopErr(ctx context.Context) error {
+	err := ctx.Err()
+	if err == nil {
+		return nil
+	}
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, err) {
+		return fmt.Errorf("%w: %w", cause, err)
+	}
+	return err
 }
