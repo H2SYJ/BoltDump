@@ -967,6 +967,7 @@ func (f *blockingSliceSource) CreateStatement(context.Context, string, string) (
 func (f *blockingSliceSource) ExportTable(ctx context.Context, database, table string, r *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, exportCall{Database: database, Table: table, Range: r})
+	callCount := len(f.calls)
 	f.inflight++
 	inflight := f.inflight
 	blocking := f.blocking
@@ -978,7 +979,7 @@ func (f *blockingSliceSource) ExportTable(ctx context.Context, database, table s
 		f.mu.Unlock()
 		cancel()
 	}
-	if blocking && len(f.calls) > 1 {
+	if blocking && callCount > 1 {
 		// A slow query: it completes only when its context is canceled. The
 		// first call is exempt so one slice commits before the stop lands.
 		select {
