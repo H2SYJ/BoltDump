@@ -317,23 +317,33 @@ func (s *Store) OpenTable(manifest model.BackupManifest, table model.TableManife
 	return s.OpenDataFile(manifest.ID, table.DataFile)
 }
 
+// SafeDataPath resolves a manifest-relative data file inside the backup's
+// directory and rejects any path that would escape it.
+func (s *Store) SafeDataPath(id, rel string) (string, error) {
+	path := filepath.Join(s.BackupDir(id), filepath.FromSlash(rel))
+	root, err := filepath.Abs(s.BackupDir(id))
+	if err != nil {
+		return "", err
+	}
+	full, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if full != root && !strings.HasPrefix(full, root+string(os.PathSeparator)) {
+		return "", errors.New("backup data file escapes backup directory")
+	}
+	return full, nil
+}
+
 // OpenDataFile opens a manifest-relative data file — a whole-table file
 // ("tables/x.jsonl") or a days-layout day file ("tables/x/2026-01-01.slice0000.jsonl").
 // The path is resolved inside the backup's directory and rejected when it
 // would escape it, same contract as OpenTable but for arbitrary entries
 // recorded in the manifest (TableManifest.DateFiles, SliceManifest.Days).
 func (s *Store) OpenDataFile(id, rel string) (io.ReadCloser, error) {
-	path := filepath.Join(s.BackupDir(id), filepath.FromSlash(rel))
-	root, err := filepath.Abs(s.BackupDir(id))
+	full, err := s.SafeDataPath(id, rel)
 	if err != nil {
 		return nil, err
-	}
-	full, err := filepath.Abs(path)
-	if err != nil {
-		return nil, err
-	}
-	if full != root && !strings.HasPrefix(full, root+string(os.PathSeparator)) {
-		return nil, errors.New("backup data file escapes backup directory")
 	}
 	return os.Open(full)
 }

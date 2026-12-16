@@ -60,3 +60,27 @@
 .param-row .input.error{border-color:var(--danger);box-shadow:0 0 0 1px var(--danger-border)}
 .param-empty{padding:14px 16px;font-size:12px;color:var(--text-muted);text-align:center;background:var(--win-surface)}
 .param-error-text{font-size:11.5px;color:var(--danger)}
+/* APP-23 断点续接核验设置与概览核验面板 */
+.field-error-text{font-size:11.5px;color:var(--danger);margin-top:4px;font-weight:500}
+.concurrency-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.concurrency-presets{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap}
+.tabular{font-variant-numeric:tabular-nums}
+.verify-panel{margin:10px 0;padding:12px;border:1px solid var(--win-border);border-radius:8px;background:var(--win-surface-2);display:grid;gap:10px}
+.verify-panel.is-error{border-color:var(--danger-border);background:var(--win-surface)}
+.verify-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.verify-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.verify-metrics-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.verify-metric-box{background:var(--win-surface);border:1px solid var(--win-border);border-radius:7px;padding:9px 11px}
+.verify-metric-label{font-size:11px;color:var(--text-muted);font-weight:500}
+.verify-metric-val{font-size:14px;font-weight:700;color:var(--text-primary);margin-top:3px}
+.verify-metric-sub{font-size:11px;color:var(--text-secondary);margin-top:2px}
+.verify-slots{display:flex;flex-direction:column;gap:6px}
+.verify-slot-item{background:var(--win-surface);border:1px solid var(--win-border);border-radius:6px;padding:6px 9px;font-size:11.5px}
+.verify-slot-head{display:flex;justify-content:space-between;gap:8px}
+.verify-bar{height:4px;background:var(--win-border);border-radius:99px;overflow:hidden;margin-top:4px}
+.verify-bar-fill{height:100%;background:var(--brand);transition:width 150ms ease}
+.verify-error-kv{width:100%;border-collapse:collapse;font-size:12px;background:var(--win-surface);border:1px solid var(--danger-border);border-radius:7px;overflow:hidden}
+.verify-error-kv th{width:120px;background:var(--danger-soft);color:var(--danger);text-align:left;vertical-align:top}
+.verify-error-kv th,.verify-error-kv td{padding:7px 10px;border-bottom:1px solid var(--win-border)}
+.verify-error-kv tr:last-child th,.verify-error-kv tr:last-child td{border-bottom:none}
+@media(max-width:1020px){.verify-metrics-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}

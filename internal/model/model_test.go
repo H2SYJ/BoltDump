@@ -154,3 +154,33 @@ func TestNormalizeLegacy(t *testing.T) {
 		t.Fatalf("disabled range must be untouched: %+v", empty)
 	}
 }
+
+func TestVerifyConfigDefaultsAndValidation(t *testing.T) {
+	def := ResolveVerify(nil)
+	if def.FullVerify || def.Mode() != VerifyFast || def.Concurrency != DefaultVerifyConcurrent {
+		t.Fatalf("unexpected default verify config: %+v", def)
+	}
+	if err := def.Valid(); err != nil {
+		t.Fatalf("default verify config must be valid: %v", err)
+	}
+
+	partial := ResolveVerify(&VerifyConfig{FullVerify: true})
+	if !partial.FullVerify || partial.Mode() != VerifyFull || partial.Concurrency != DefaultVerifyConcurrent {
+		t.Fatalf("unexpected partial verify config: %+v", partial)
+	}
+
+	custom := ResolveVerify(&VerifyConfig{FullVerify: true, Concurrency: 4})
+	if err := custom.Valid(); err != nil {
+		t.Fatalf("custom verify config must be valid: %v", err)
+	}
+
+	for _, bad := range []VerifyConfig{
+		{Concurrency: 0},
+		{Concurrency: -1},
+		{Concurrency: MaxVerifyConcurrent + 1},
+	} {
+		if err := bad.Valid(); err == nil {
+			t.Fatalf("expected error for invalid verify config %+v", bad)
+		}
+	}
+}

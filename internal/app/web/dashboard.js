@@ -1,12 +1,12 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const views = ['overview','backup','history','restore','schedules','logs','settings'];
-const state = {view:'overview', backupStep:1, restoreStep:1, backups:[], restores:[], schedules:[], destination:'', busy:false, selected:null, rule:false};
+const state = {view:'overview', backupStep:1, restoreStep:1, backups:[], restores:[], schedules:[], destination:'', busy:false, selected:null, rule:false, verify:{fullVerify:false,concurrency:2}, verifyProgress:null, verifyError:null};
 const labels = {pending:'待处理',in_progress:'处理中',completed:'已完成',failed:'失败',paused:'已暂停',running:'执行中',preflight:'同名表预检停止',interrupted:'中断待续接'};
 function node(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n;}
 function action(label,run){const b=node('button',label,'btn btn-sm');b.onclick=run;return b;}
 function table(headers,rows){if(!rows.length)return node('p','暂无记录','field-hint');const wrap=node('div',null,'table-wrap'),t=node('table'),head=t.createTHead().insertRow();for(const h of headers)head.append(node('th',h));const body=t.createTBody();for(const values of rows){const row=body.insertRow();for(const value of values){row.insertCell().append(value instanceof Node?value:document.createTextNode(value??'—'));}}wrap.append(t);return wrap;}
-async function api(name,data){const resp=await fetch('/api/'+name,data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const v=await resp.json();if(!resp.ok)throw Error(v.error||resp.statusText);return v;}
+async function api(name,data){const resp=await fetch('/api/'+name,data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const v=await resp.json();if(!resp.ok){const e=Error(v.error||resp.statusText);if(v.verifyError)e.verifyError=v.verifyError;throw e;}return v;}
 function error(msg,kind='error'){const card=$('error');card.hidden=!msg;card.dataset.kind=kind;$('toastTitle').textContent={success:'已完成',warning:'请检查输入',error:'操作失败'}[kind];$('reason').textContent=msg||'';}
 $('dismiss').onclick=()=>error('');
 // 日志视图按「页」读取服务端分级日志：分页用 before 游标向后翻，增量用
@@ -31,14 +31,14 @@ function steps(which,n){const prefix=which==='backup'?'b':'r';state[which+'Step'
 function connection(){return {...security("ch"),profileId:$("preset").value,url:$('chUrl').value.trim(),database:$('db').value.trim(),username:$('user').value.trim(),password:$('password').value};}
 function validation(id,message){void api('validation',id).catch(()=>{});return Object.assign(Error(message),{kind:"warning"});}
 function request(){const req={database:connection().database,destination:$('dest').value.trim(),tables:[...$('tableChoices').querySelectorAll(':checked')].map(n=>n.value)};if(!req.tables.length)throw validation('v0','请选择至少一张表');if($('range').value==='date'){const column=$('column').value.trim(),fromDay=$('from').value,toDay=$('to').value;if(!column||!fromDay||!toDay)throw validation('v1','请填写共用日期字段与起止日期。');const from=new Date(fromDay+'T00:00:00Z'),to=new Date(toDay+'T00:00:00Z');if(!(from<to))throw validation('v1','结束日期须晚于开始日期。');req.dateRange={column,from:from.toISOString(),to:to.toISOString()};req.split={enabled:$('splitEnabled').checked,concurrency:Number($('sliceConcurrency').value)};}return req;}
-async function save(){const c=connection();const nd=$('dest').value.trim();const config=await api('config',{profileId:c.profileId,clickhouse:c,destination:nd,dataTimezone:$('dataTz')?$('dataTz').value.trim():''});if(nd!==curDest){curDest=nd;state.destination=nd;invalidateHistory();}updatePresets(config);fields(config.profiles.find(p=>p.id===config.active));$('profiles').replaceChildren(...config.profiles.map(p=>new Option(p.name,p.id)));$('profiles').value=config.active;$('password').value='';state.destination=$('dest').value.trim();}
+async function save(overrideVerify){const c=connection();const nd=$('dest').value.trim()||state.destination;const config=await api('config',{profileId:c.profileId,clickhouse:c,destination:nd,dataTimezone:$('dataTz')?$('dataTz').value.trim():'',verify:overrideVerify||state.verify});if(nd!==curDest){curDest=nd;state.destination=nd;invalidateHistory();}updatePresets(config);fields(config.profiles.find(p=>p.id===config.active));$('profiles').replaceChildren(...config.profiles.map(p=>new Option(p.name,p.id)));$('profiles').value=config.active;$('password').value='';state.destination=$('dest').value.trim()||config.destination||'';if(config.verify)applyVerifyConfig(config.verify);return config;}
 $('range').onchange=()=>$('rangeFields').hidden=$('range').value!=='date';
 function syncSplitFields(){const off=!$('splitEnabled').checked;$('sliceConcurrency').disabled=off;$('splitHint').textContent=off?'已关闭拆分：整个日期范围将用一条查询导出。':'拆分后按自然天（数据时区）逐日查询导出、可并发，中断续接以「表 × 天」为粒度复核；关闭后回到一次性范围查询。';}
 $('splitEnabled').onchange=syncSplitFields;
 $('next').onclick=async()=>{const step=state.backupStep;$('next').disabled=true;try{if(step===1){const list=await api('tables',connection());if(!list?.length)throw validation('v2','连接成功，但未读取到表；请检查源库名称和读取权限。');const old=new Set([...$('tableChoices').querySelectorAll(':checked')].map(n=>n.value));$('tableChoices').replaceChildren(...list.map(name=>{const label=node('label',null,'choice-card'),box=node('input');box.type='checkbox';box.value=name;box.checked=old.has(name);label.append(box,name);return label;}));}if(step>=2){const req=request();if(step===3){if(!/^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/.test(req.destination))throw validation('v3','请输入 Windows 绝对目录或 UNC 共享路径');$('review').replaceChildren(table(['参数','当前选择'],[['源连接',connection().url],['数据库',req.database],['库表',req.tables.join('、')],['范围',req.dateRange?rangeLabel(req.dateRange)+(req.split?.enabled?` · 按天拆分（并发 ${req.split.concurrency}）`:' · 一次性查询'):'全量'],['目标存储',req.destination]]));}}steps('backup',step+1);}finally{$('next').disabled=false;}};
 $('back').onclick=()=>steps('backup',state.backupStep-1);
 function modal(title,message,run,rule=false,labels={}){$('dialogTitle').textContent=title;$('dialogMessage').textContent=message;$('ruleFields').hidden=!rule;$('confirm').textContent=labels.confirm||'确认';$('cancel').textContent=labels.cancel||'取消';$('dialog').showModal();$('confirm').onclick=async()=>{if(rule&&(!$('ruleName').value.trim()||!$('clock').value)){$('dialogMessage').textContent='请填写规则名称及每日执行时间。';return;}$('dialog').close();await run();};}
-$('stopTask').onclick=()=>{const task=state.task;if(!task)return;const kind=task.kind==='backup'?'备份':'恢复';const match=/^(\d+)\/(\d+)/.exec($('activeTask').textContent);const done=match?Number(match[1]):0;const consequences=task.kind==='backup'?`正在导出或拼装的当前表数据将被丢弃（下次续接时该表从其已完成的时间片之后继续）；进度计数 ${done} 为完成单元数——未拆分时是整表、拆分时是时间片，已完成的单元会保留，之后可在历史页续接。程序与定时调度不受影响。`:'正在写入的当前表将从其临时表断点续接；目标库可能留下 _boltdump_ 临时表，不会自动删除，需要时可手动清理。';modal(`停止${kind}任务？`,`当前任务：${task.source}。${consequences}`,async()=>{await api('tasks/cancel',{});await refresh(true);},false,{confirm:'停止任务',cancel:'继续执行'});};
+$('stopTask').onclick=()=>{const task=state.task;if(!task)return;const kind=task.kind==='backup'?'备份':'恢复';const match=/^(\d+)\/(\d+)/.exec($('activeTask').textContent);const done=match?Number(match[1]):0;const vp=state.verifyProgress;const consequences=vp?`当前处于${vp.mode==='full'?'完整核验':'快速核验'}阶段（已完成 ${vp.verifiedFiles}/${vp.totalFiles} 个文件）。停止后将不再派发新的核验文件，正在读取的长文件按块响应取消；所有已完成文件与清单记录完整保留，不会误报损坏，任务可随时再次续接。`:task.kind==='backup'?`正在导出或拼装的当前表数据将被丢弃（下次续接时该表从其已完成的时间片之后继续）；进度计数 ${done} 为完成单元数——未拆分时是整表、拆分时是时间片，已完成的单元会保留，之后可在历史页续接。程序与定时调度不受影响。`:'正在写入的当前表将从其临时表断点续接；目标库可能留下 _boltdump_ 临时表，不会自动删除，需要时可手动清理。';modal(`停止${kind}任务？`,`当前任务：${task.source}。${consequences}`,async()=>{await api('tasks/cancel',{});await refresh(true);},false,{confirm:'停止任务',cancel:'继续执行'});};
 $('cancel').onclick=()=>$('dialog').close();
 function theme(dark){document.documentElement.dataset.theme=dark?'dark':'light';$('theme').textContent=dark?'切换浅色':'切换深色';}
 // WebView origin uses a new loopback port per launch; persist non-secret preferences via config only if needed.
@@ -75,7 +75,7 @@ function report(t){
   $('report').replaceChildren(node('p','目标：'+t.targetDatabase+' · '+status(t)+(t.error?' · '+t.error:''),conflicts.length?'callout warn':'callout info'),table(['表','备份清单行数','目标实测行数','恢复结果','核验结论'],rows));
   $('skip').hidden=t.status!=='preflight'||!conflicts.length;steps('restore',3);show('restore');
 }
-async function runJob(label,work,after){if(state.pending||state.busy)throw validation('v4','另一任务正在运行');state.pending=label;show('overview');$('activeTask').textContent=label;try{const result=await work();await refresh(true);after(result);}catch(e){if(!/手动停止/.test(e?.message||''))throw e;}finally{state.pending='';await refresh(true);}}
+async function runJob(label,work,after){if(state.pending||state.busy)throw validation('v4','另一任务正在运行');state.pending=label;state.verifyError=null;renderVerifyPanel();show('overview');$('activeTask').textContent=label;try{const result=await work();await refresh(true);after(result);}catch(e){if(e?.verifyError){state.verifyError=e.verifyError;renderVerifyPanel();}if(!/手动停止/.test(e?.message||''))throw e;}finally{state.pending='';await refresh(true);}}
 $('startBackup').onclick=()=>runJob('正在启动备份…',async()=>{const req=request();await save();return api('backups',req);},()=>show('history'));
 function restore(policy){const target=$('target').value.trim();if(!target)throw validation('v5','请输入已存在的 Atomic 目标库');const dates=selectedDates();return runJob('正在预检并恢复…',()=>api('restores',{backupPath:pathOf(state.selected),targetDatabase:target,policy,...(dates?{dates}:{})}),report);}
 $('choose').onclick=()=>steps('restore',1);$('startRestore').onclick=()=>restore('stop');$('retarget').onclick=()=>steps('restore',state.selected?2:1);$('skip').onclick=()=>modal('确认跳过同名表？',`以下表保持原样，不覆盖、不追加：${state.report.tables.filter(r=>state.report.conflicts.includes(r.name)).map(r=>r.name+'（目标 '+(r.targetRows??'未知')+' 行 / 备份 '+(r.backupRows??'未知')+' 行）').join('、')}。其余表继续恢复。`,()=>restore('skip'));
@@ -101,10 +101,79 @@ let snapshot='',histKey='',histDirty=true,curDest='',histBusy=false,histQueued=n
 // resumed while the new directory's history is still loading.
 function invalidateHistory(){state.backups=[];state.restores=[];state.selected=null;state.report=null;histKey='';snapshot='';showRecords();}
 function requestHistory(key,force){histDirty=true;if(histBusy){histQueued={key,force:force||histQueued?.force||false};return;}histQueued=null;histBusy=true;(async()=>{try{for(;;){const h=await api('history');if((h?.destination??'')!==(curDest||'')){if(!histQueued)break;const q=histQueued;histQueued=null;key=q.key;force=q.force;continue;}const dataKey=JSON.stringify([h?.backups||[],h?.restores||[]]);histKey=key;const renderBusy=state.busy!==lastBusy;if(force||renderBusy||dataKey!==snapshot){snapshot=dataKey;state.backups=h?.backups||[];state.restores=h?.restores||[];showRecords();}if(histQueued){const q=histQueued;histQueued=null;key=q.key;force=q.force;}else{histDirty=false;break;}}}catch(e){/* key/dirty stay dirty: the next tick retries without user action */}finally{histBusy=false;}})();}
+function fmtBytes(b){if(!b||b<=0)return '0 B';const u=['B','KB','MB','GB','TB'];let i=0,v=b;while(v>=1024&&i<u.length-1){v/=1024;i++;}return (i===0?String(Math.round(v)):v.toFixed(1))+' '+u[i];}
+function renderVerifyPanel(){
+  const panel=$('verifyPanel');if(!panel)return;
+  const vp=state.verifyProgress,ve=state.verifyError;
+  if(vp){
+    panel.hidden=false;panel.className='verify-panel';
+    const isFull=vp.mode==='full';
+    const head=node('div',null,'verify-card-head');
+    const title=node('strong',vp.active?'断点续接核验中':'断点续接核验已完成');
+    const pill=node('span',`${isFull?'完整核验 (SHA-256)':'快速核验'} · 并发 ${vp.concurrency}`,'pill '+(isFull?'pill-warning':'pill-info'));
+    head.append(title,pill);
+    const grid=node('div',null,'verify-metrics-grid');
+    const box=(lbl,val,sub)=>{const b=node('div',null,'verify-metric-box');b.append(node('div',lbl,'verify-metric-label'),node('div',val,'verify-metric-val mono tabular'),node('div',sub,'verify-metric-sub'));return b;};
+    const progVal=isFull?`${fmtBytes(vp.readBytes)} / ${fmtBytes(vp.totalBytes)}`:`${vp.verifiedFiles} / ${vp.totalFiles} 个文件`;
+    const progSub=isFull?`${vp.verifiedFiles} / ${vp.totalFiles} 个文件${vp.skippedBytes?` · 已跳过未读 ${fmtBytes(vp.skippedBytes)} 不计入`:''}`:'逐文件校验存在性及清单字节数';
+    const warming=!vp.sampleReady;
+    const speedVal=warming?'估算中':(isFull?`${fmtBytes(vp.readSpeedBytesPerSec||0)}/s`:`${(vp.fileRate||0).toFixed(1)} 文件/秒`);
+    const speedSub=warming?'采样窗口预热中，请稍候…':(isFull?'流式 SHA-256 吞吐':'元数据 Stat 核验吞吐');
+    const etaVal=(warming||!vp.etaText)?'估算中':vp.etaText;
+    const etaSub=warming?'待样本稳定后显示':'按当前稳定速率估算';
+    grid.append(
+      box('核验模式',isFull?'完整核验（流式 SHA-256）':'快速核验（存在与字节数）',`并发上限：${vp.concurrency}（来自桌面设置 · 独立于导出分片并发）`),
+      box('核验进度',progVal,progSub),
+      box('当前速度',speedVal,speedSub),
+      box('预计剩余时间 (ETA)',etaVal,etaSub)
+    );
+    const slotsWrap=node('div',null,'verify-slots');
+    for(const sl of (vp.slots||[])){
+      const item=node('div',null,'verify-slot-item');
+      const row=node('div',null,'verify-slot-head');
+      row.append(node('span',`[槽位 ${sl.slot}] ${sl.label}`,'mono'),node('span',isFull?`${sl.percent||0}%`:'大小校验中','mono tabular'));
+      item.append(row);
+      if(isFull){const bar=node('div',null,'verify-bar'),fill=node('div',null,'verify-bar-fill');fill.style.width=`${sl.percent||0}%`;bar.append(fill);item.append(bar);}
+      slotsWrap.append(item);
+    }
+    const queueInfo=node('div',`已通过：${(vp.verifiedTables||[]).join(', ')||'暂无'} · 待续接队列：${(vp.pendingTables||[]).join(', ')||'无'}`,'field-hint mono');
+    panel.replaceChildren(head,grid,slotsWrap,queueInfo);
+    return;
+  }
+  if(ve&&!state.busy){
+    panel.hidden=false;panel.className='verify-panel is-error';
+    const isFull=ve.mode==='full';
+    const head=node('div',null,'verify-card-head');
+    const left=node('div',null,'verify-actions');
+    left.append(node('strong',`核验失败，已中止续接${ve.code?' ('+ve.code+')':''}`),node('span',`${isFull?'完整核验 (SHA-256)':'快速核验'} · 并发 ${ve.concurrency||2} · 已中止`,'pill pill-danger'));
+    const right=node('div',null,'verify-actions');
+    const targetBackup=ve.backupId?state.backups.find(b=>b.id===ve.backupId):null;
+    if(targetBackup)right.append(action('重新校验并续接',()=>resume('backup',targetBackup)));
+    right.append(action('调整核验设置',()=>show('settings')),action('新建备份',()=>show('backup')));
+    head.append(left,right);
+    const tbl=node('table',null,'verify-error-kv');tbl.setAttribute('aria-label','核验失败定位明细');
+    const body=tbl.createTBody();
+    const addKV=(k,vNode)=>{const r=body.insertRow();r.append(node('th',k));const td=r.insertCell();td.append(vNode instanceof Node?vNode:document.createTextNode(vNode||'—'));};
+    addKV('异常表与文件',node('span',`${ve.table||'—'}${ve.date?' · 日期 '+ve.date:''}${ve.file?' · '+ve.file:''}`,'mono'));
+    addKV('失败原因',node('strong',ve.reason||'核验失败'));
+    addKV('保护策略',`严格中止 · ${ve.detail||'已完成表与清单记录已保留，未触发自动重导、覆盖或删除。'}`);
+    const ol=node('ol');ol.style.margin='0';ol.style.paddingLeft='18px';
+    for(const a of (ve.actions||[]))ol.append(node('li',a));
+    addKV('处理建议',ol);
+    const breakdown=node('div',`已通过：${(ve.verifiedTables||[]).join(', ')||'暂无'} · 中止点：${ve.currentTable||ve.table||'—'} · 未开始：${(ve.pendingTables||[]).join(', ')||'暂无'}`,'callout danger mono');
+    panel.replaceChildren(head,tbl,breakdown);
+    return;
+  }
+  panel.hidden=true;panel.replaceChildren();
+}
 function refresh(force=false){poll=poll.catch(()=>{}).then(async()=>{
   const s=await api('status');
   lastBusy=state.busy;
   state.busy=s.busy;state.schedules=s.schedules||[];state.task=s.task||null;
+  state.verifyProgress=s.verifyProgress||null;
+  state.verifyError=s.verifyError||null;
+  if(s.verify)updateSavedVerifyPill(s.verify);
+  renderVerifyPanel();
   $('activeTask').textContent=s.progress||state.pending||'暂无运行中的任务';
   const stop=$('stopTask');if(state.task){stop.hidden=false;stop.textContent='停止'+(state.task.kind==='backup'?'备份':'恢复');}else{stop.hidden=true;}
   $('kpi3').textContent=s.busy?'执行中':'待命';
@@ -118,7 +187,7 @@ function refresh(force=false){poll=poll.catch(()=>{}).then(async()=>{
   if(force||key!==histKey||histDirty||state.busy!==lastBusy)requestHistory(key,force);
   pollLogs(s.logs);
 });return poll;}
-async function init(){const c=await api('config');applyConfig(c);if($('dataTz'))$('dataTz').value=c.dataTimezone||'';$('dest').value=state.destination=c.destination||'';steps('backup',1);steps('restore',1);theme(false);show('overview');try{await refresh(true);}finally{async function tick(){try{await refresh();}catch(e){error(e.message);}finally{setTimeout(tick,2500);}}setTimeout(tick,2500);}}
+async function init(){const c=await api('config');applyConfig(c);applyVerifyConfig(c.verify);if($('dataTz'))$('dataTz').value=c.dataTimezone||'';$('dest').value=state.destination=c.destination||'';steps('backup',1);steps('restore',1);theme(false);show('overview');try{await refresh(true);}finally{async function tick(){try{await refresh();}catch(e){error(e.message);}finally{setTimeout(tick,2500);}}setTimeout(tick,2500);}}
 let editing;
 function security(id){const tls=!$(id+'Security').hidden && $(id+'TLS').checked;return {tls,verify:tls && $(id+'Verify').checked};}
 function syncSecurity(id){$(id+'Security').hidden=!/^clickhouse:\/\//i.test($(id+'Url').value.trim());$(id+'Options').hidden=!$(id+'TLS').checked;$(id+'Hint').textContent=$(id+'Verify').checked?'仅连接证书受信任且与主机名匹配的服务器。':'连接已加密，但未校验服务器身份。冒充的服务器可能获取你的凭据或数据。建议在生产环境开启证书校验。';}
@@ -157,6 +226,60 @@ async function profile(cmd){applyConfig(await api('profile',cmd));if(cmd.action!
 $('profiles').onchange=()=>profile({action:'select',id:$('profiles').value}).catch(async e=>{applyConfig(await api('config'));error(e.message);});$('newProfile').onclick=()=>{fields(null);$('pName').focus();};$('deleteProfile').onclick=()=>modal('删除连接？',$('pName').value,()=>profile({action:'delete',id:editing}));$('saveProfile').onclick=()=>{if(paramErrorCount()){error('参数名不能为空且不可重复，请修正后再保存。');return;}profile({action:'save',id:editing,name:$('pName').value.trim(),remember:$('pRemember').checked,connection:{...security("p"),url:$('pUrl').value.trim(),database:$('pDb').value.trim(),username:$('pUser').value.trim(),password:$('pPassword').value,params:paramsOut()}});};
 // 数据时区与应用级保存：复用 save() 的 /api/config 通道；失败时 api() 抛出，error() 交给下方 catch。
 if($('saveTz'))$('saveTz').onclick=async()=>{try{await save();error('数据时区已保存。','success');}catch(e){error(e.message);}};
+function parseVerifyConcurrency(raw){const s=String(raw??'').trim();if(!s)return {ok:false,msg:'请输入核验并发数'};if(!/^\d+$/.test(s))return {ok:false,msg:'请输入 1～8 之间的整数'};const n=Number(s);if(!Number.isInteger(n)||n<1||n>8)return {ok:false,msg:'核验并发数须在 1～8 之间'};return {ok:true,value:n};}
+function updateSavedVerifyPill(v){const full=!!(v?.fullVerify);const conc=Number(v?.concurrency)||2;state.verify={fullVerify:full,concurrency:conc};const pill=$('verifySavedPill');if(pill){pill.textContent=`已保存：${full?'完整核验 (SHA-256)':'快速核验'} · 并发 ${conc}`;pill.className='pill '+(full?'pill-warning':'pill-info');}}
+function renderVerifyDraft(){
+  const full=$('verifyFull')?.checked;
+  const hint=$('verifyModeHint');
+  if(hint){
+    hint.className='callout '+(full?'info':'warn');
+    hint.replaceChildren();
+    const box=node('div');
+    if(full){
+      box.append(node('strong','完整核验模式提示：'),document.createTextNode('续接时将逐个重读已完成文件并流式计算 SHA-256 比对清单摘要，可检出等长内容篡改，但大文件与网络共享（NAS）耗时较长。'));
+    }else{
+      box.append(node('strong','快速核验边界说明（默认）：'),document.createTextNode('仅校验已完成文件是否存在及字节数是否与清单一致，不读取正常文件内容。'),node('strong','注意：快速核验无法识别字节数相同的内容损坏'),document.createTextNode('（如等长篡改或静默位翻转）；需要内容级校验时请勾选上方「完整核验」。'));
+    }
+    hint.append(box);
+  }
+  const res=parseVerifyConcurrency($('verifyConc')?.value);
+  const errEl=$('verifyConcError'),concHint=$('verifyConcHint'),input=$('verifyConc');
+  if(input)input.setAttribute('aria-invalid',res.ok?'false':'true');
+  if(errEl){errEl.hidden=res.ok;errEl.textContent=res.ok?'':`${res.msg} · 仅支持 1～8 的整数，当前无法保存。`;}
+  if(concHint)concHint.hidden=!res.ok;
+}
+function applyVerifyConfig(v){
+  updateSavedVerifyPill(v);
+  if($('verifyFull'))$('verifyFull').checked=!!state.verify.fullVerify;
+  if($('verifyConc'))$('verifyConc').value=String(state.verify.concurrency);
+  renderVerifyDraft();
+}
+function setVerifySaveFeedback(kind,msg){const el=$('verifySaveStatus');if(!el)return;if(!msg){el.hidden=true;el.replaceChildren();return;}el.hidden=false;el.className='callout '+kind;el.replaceChildren(node('div',msg));}
+if($('verifyFull'))$('verifyFull').onchange=()=>{setVerifySaveFeedback('','');renderVerifyDraft();};
+if($('verifyConc'))$('verifyConc').oninput=()=>{setVerifySaveFeedback('','');renderVerifyDraft();};
+document.querySelectorAll('[data-verify-conc]').forEach(btn=>{btn.onclick=()=>{if($('verifyConc'))$('verifyConc').value=btn.dataset.verifyConc;setVerifySaveFeedback('','');renderVerifyDraft();};});
+async function saveVerifySettings(next){const config=await api('config',{verifyOnly:true,verify:next});if(config.verify)applyVerifyConfig(config.verify);return config;}
+if($('saveVerify'))$('saveVerify').onclick=async()=>{
+  const res=parseVerifyConcurrency($('verifyConc').value);
+  if(!res.ok){renderVerifyDraft();setVerifySaveFeedback('danger',`保存失败：${res.msg} · 仅支持 1～8 的整数，未覆盖已保存配置。`);error(`${res.msg}，仅支持 1～8 的整数。`,'warning');return;}
+  try{
+    const next={fullVerify:$('verifyFull').checked,concurrency:res.value};
+    await saveVerifySettings(next);
+    const label=`已保存：${next.fullVerify?'完整核验（SHA-256）':'快速核验（存在与字节数）'} · 并发 ${next.concurrency}（概览页与历史备份页已同步生效，重启后保留）。`;
+    setVerifySaveFeedback('success',label);
+    error('断点续接核验设置已保存。','success');
+  }catch(e){setVerifySaveFeedback('danger',`保存失败：${e.message}`);error(e.message);}
+};
+if($('resetVerify'))$('resetVerify').onclick=async()=>{
+  if($('verifyFull'))$('verifyFull').checked=false;
+  if($('verifyConc'))$('verifyConc').value='2';
+  renderVerifyDraft();
+  try{
+    await saveVerifySettings({fullVerify:false,concurrency:2});
+    setVerifySaveFeedback('success','已恢复默认：快速核验（存在与字节数） · 并发 2。');
+    error('已恢复默认核验设置。','success');
+  }catch(e){setVerifySaveFeedback('danger',`恢复默认失败：${e.message}`);error(e.message);}
+};
 if($('tzList')){let names=[];try{names=Intl.supportedValuesOf('timeZone')}catch{}
   const base=['UTC','Asia/Shanghai','Asia/Taipei','Asia/Tokyo','Asia/Seoul','Asia/Singapore','Europe/London','Europe/Berlin','America/New_York','America/Los_Angeles','Australia/Sydney'];
   const merged=[...new Set([...names,...base])];$('tzList').replaceChildren(...merged.map(z=>new Option(z,z)));
