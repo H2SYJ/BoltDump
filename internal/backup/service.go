@@ -32,21 +32,26 @@ type Progress struct {
 	Done    int
 	Total   int
 	Message string
+	Verify  *VerifySnapshot
 }
 
 type ProgressFunc func(Progress)
 
 type Service struct {
-	Store    *storage.Store
-	Source   clickhouse.Source
-	origin   string
-	progress ProgressFunc
-	mu       sync.Mutex
-	manifest sync.Mutex
+	Store      *storage.Store
+	Source     clickhouse.Source
+	Verify     model.VerifyConfig
+	VerifyIO   VerifyIO
+	origin     string
+	progress   ProgressFunc
+	mu         sync.Mutex
+	manifest   sync.Mutex
+	verifyMu   sync.Mutex
+	lastVerify *VerifyStats
 }
 
 func NewService(store *storage.Store, source clickhouse.Source, origin string, progress ProgressFunc) *Service {
-	return &Service{Store: store, Source: source, origin: origin, progress: progress}
+	return &Service{Store: store, Source: source, origin: origin, progress: progress, Verify: model.ResolveVerify(nil)}
 }
 
 func newID(prefix string) string {
@@ -122,14 +127,15 @@ func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model
 	if err := store.SaveManifest(manifest); err != nil {
 		return manifest, err
 	}
-	return s.run(ctx, store, manifest)
+	return s.run(ctx, store, manifest, nil)
 }
 
 // Resume intentionally reuses the persisted destination and source metadata.
-// It never marks a partial unit complete: slice-level backups verify each
-// completed slice's digest and re-export only the slices still pending, while
-// a whole-table backup discards its .part file and exports again. Already
-// verified tables are left untouched.
+// It never marks a partial unit complete: completed tables and slices are
+// verified according to Service.Verify (fast mode by default: existence +
+// byte size without reading file payloads; full mode: SHA-256). Any anomaly on
+// an already-completed table aborts before mutating the manifest or re-exporting,
+// while incomplete split tables only re-export failed or pending dates.
 func (s *Service) Resume(ctx context.Context, destination, id string) (model.BackupManifest, error) {
 	store, err := storage.NewStore(destination)
 	if err != nil {
@@ -148,8 +154,20 @@ func (s *Service) Resume(ctx context.Context, destination, id string) (model.Bac
 	if manifest.Status == model.BackupCompleted {
 		return manifest, nil
 	}
+	verifyCfg, err := s.effectiveVerifyConfig()
+	if err != nil {
+		return manifest, err
+	}
 	s.TablesLock()
 	defer s.TablesUnlock()
+	split := manifest.Split != nil && manifest.Split.Enabled && manifest.DateRange.Enabled()
+	verifyRes, err := s.verifyResumeFiles(ctx, store, &manifest, split, verifyCfg)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			return s.interrupted(ctx, store, manifest, err)
+		}
+		return manifest, err
+	}
 	logging.Default().Infof(module, "续接备份 %s：%d 张表 -> %s", manifest.Database, len(manifest.Tables), manifest.Destination)
 	manifest.Status = model.BackupRunning
 	manifest.Error = ""
@@ -157,16 +175,20 @@ func (s *Service) Resume(ctx context.Context, destination, id string) (model.Bac
 	if err := store.SaveManifest(manifest); err != nil {
 		return manifest, err
 	}
-	return s.run(ctx, store, manifest)
+	return s.run(ctx, store, manifest, verifyRes)
 }
 
-func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.BackupManifest) (model.BackupManifest, error) {
+func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.BackupManifest, verifyRes *verifyPhaseResult) (model.BackupManifest, error) {
 	split := manifest.Split != nil && manifest.Split.Enabled && manifest.DateRange.Enabled()
 	runStarted := time.Now()
 	done := 0
 	for index := range manifest.Tables {
 		table := &manifest.Tables[index]
 		if table.Status != model.TableCompleted {
+			continue
+		}
+		if verifyRes != nil {
+			done++
 			continue
 		}
 		if table.Layout == model.DayLayout {
@@ -221,7 +243,12 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 				slice := &table.Slices[i]
 				total++
 				logging.Default().Debugf(module, "按天计划 %s 第 %d/%d 天 %s", table.Name, slice.Index+1, len(table.Slices), slice.Day)
-				if slice.Status == model.TableCompleted && s.sliceDigestOK(store, manifest.ID, table, slice) {
+				if verifyRes != nil {
+					if slice.Status == model.TableCompleted && len(slice.Days) > 0 && !verifyRes.failedSlices[[2]int{index, i}] {
+						done++
+						continue
+					}
+				} else if slice.Status == model.TableCompleted && s.sliceDigestOK(store, manifest.ID, table, slice) {
 					done++
 					continue
 				}

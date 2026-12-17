@@ -78,6 +78,50 @@ func (c SplitConfig) Valid() error {
 	return nil
 }
 
+type VerifyMode string
+
+const (
+	VerifyFast VerifyMode = "fast"
+	VerifyFull VerifyMode = "full"
+
+	DefaultVerifyConcurrent = 2
+	MaxVerifyConcurrent     = 8
+)
+
+// VerifyConfig controls how completed files are verified when resuming a backup.
+// FullVerify defaults to false (fast mode: existence + byte size check without
+// reading file contents). Concurrency caps how many files are verified at once.
+type VerifyConfig struct {
+	FullVerify  bool `json:"fullVerify"`
+	Concurrency int  `json:"concurrency"`
+}
+
+// ResolveVerify fills defaults for missing/legacy verify settings.
+func ResolveVerify(v *VerifyConfig) VerifyConfig {
+	cfg := VerifyConfig{FullVerify: false, Concurrency: DefaultVerifyConcurrent}
+	if v != nil {
+		cfg.FullVerify = v.FullVerify
+		if v.Concurrency != 0 {
+			cfg.Concurrency = v.Concurrency
+		}
+	}
+	return cfg
+}
+
+func (c VerifyConfig) Mode() VerifyMode {
+	if c.FullVerify {
+		return VerifyFull
+	}
+	return VerifyFast
+}
+
+func (c VerifyConfig) Valid() error {
+	if c.Concurrency < 1 || c.Concurrency > MaxVerifyConcurrent {
+		return fmt.Errorf("核验并发数须在 1 到 %d 之间", MaxVerifyConcurrent)
+	}
+	return nil
+}
+
 // DayWindows partitions [from, to) into half-open windows of exactly one
 // calendar day each, where "one day" is a calendar day in the date column's
 // timezone (loc). Each window starts at the first valid instant of its local

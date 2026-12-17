@@ -37,8 +37,9 @@ type Config struct {
 	// DataTimezone 是应用级「数据时区」：空的表示跟随操作系统（启动时
 	// 解析为 IANA 名），否则是 IANA 时区名。它作为 session_timezone 发送
 	// 到每个 ClickHouse 请求，让按天切分与边界字面量共用同一时区。
-	DataTimezone string           `json:"dataTimezone,omitempty"`
-	Schedules   []model.Schedule  `json:"schedules"`
+	DataTimezone string              `json:"dataTimezone,omitempty"`
+	Verify       *model.VerifyConfig `json:"verify,omitempty"`
+	Schedules    []model.Schedule    `json:"schedules"`
 }
 type runningTask struct {
 	kind, source string
@@ -51,10 +52,12 @@ type App struct {
 	log       *logging.Logger
 	cfg       Config
 	path      string
-	mu        sync.RWMutex
-	operation sync.Mutex
-	progress  string
-	sched     *scheduler.Service
+	mu          sync.RWMutex
+	operation   sync.Mutex
+	progress    string
+	verify      *backup.VerifySnapshot
+	verifyError *backup.VerifyError
+	sched       *scheduler.Service
 	server    *http.Server
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -185,7 +188,30 @@ func New() (*App, error) {
 	return a, nil
 }
 func (a *App) config() Config { a.mu.RLock(); defer a.mu.RUnlock(); return a.cfg }
-func (a *App) msg(s string)   { a.mu.Lock(); defer a.mu.Unlock(); a.progress = s }
+func (a *App) msg(s string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.progress = s
+	if s == "" {
+		a.verify = nil
+	}
+}
+func (a *App) setBackupProgress(p backup.Progress) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if p.Verify != nil {
+		a.verify = p.Verify
+		a.progress = fmt.Sprintf("%d/%d · %s %s", p.Verify.VerifiedFiles, p.Verify.TotalFiles, p.Table, p.Message)
+		return
+	}
+	a.verify = nil
+	a.progress = fmt.Sprintf("%d/%d · %s %s", p.Done, p.Total, p.Table, p.Message)
+}
+func (a *App) setVerifyError(ve *backup.VerifyError) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.verifyError = ve
+}
 func (a *App) services() (*backup.Service, *restore.Service, error) {
 	return a.servicesFor(a.config().Active)
 }
@@ -207,7 +233,8 @@ func (a *App) servicesFor(id string) (*backup.Service, *restore.Service, error) 
 	if e != nil {
 		return nil, nil, e
 	}
-	b := backup.NewService(nil, client, client.BackupOrigin(id), func(p backup.Progress) { a.msg(fmt.Sprintf("%d/%d · %s %s", p.Done, p.Total, p.Table, p.Message)) })
+	b := backup.NewService(nil, client, client.BackupOrigin(id), a.setBackupProgress)
+	b.Verify = model.ResolveVerify(a.config().Verify)
 	r := restore.NewService(client, func(p restore.Progress) { a.msg(fmt.Sprintf("%d/%d · %s %s", p.Done, p.Total, p.Table, p.Message)) })
 	return b, r, nil
 }
@@ -257,7 +284,12 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if e != nil {
 		w.WriteHeader(400)
-		out = map[string]string{"error": e.Error()}
+		var ve *backup.VerifyError
+		if errors.As(e, &ve) {
+			out = map[string]any{"error": e.Error(), "verifyError": ve}
+		} else {
+			out = map[string]string{"error": e.Error()}
+		}
 	}
 	json.NewEncoder(w).Encode(out)
 }
@@ -275,9 +307,27 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		case "/api/status":
 			a.mu.RLock()
 			progress := a.progress
+			verifySnap := a.verify
+			verifyErr := a.verifyError
 			schedules := a.sched.List()
 			a.mu.RUnlock()
-			out := map[string]any{"progress": progress, "busy": progress != "", "schedules": schedules, "destination": cfg.Destination, "dataTimezone": cfg.DataTimezone, "resolvedDataTimezone": a.resolvedDataTimezone(), "historyVersion": storage.HistoryVersion(), "logs": a.log.LatestSignature()}
+			out := map[string]any{
+				"progress":             progress,
+				"busy":                 progress != "",
+				"schedules":            schedules,
+				"destination":          cfg.Destination,
+				"dataTimezone":         cfg.DataTimezone,
+				"resolvedDataTimezone": a.resolvedDataTimezone(),
+				"verify":               model.ResolveVerify(cfg.Verify),
+				"historyVersion":       storage.HistoryVersion(),
+				"logs":                 a.log.LatestSignature(),
+			}
+			if verifySnap != nil {
+				out["verifyProgress"] = verifySnap
+			}
+			if verifyErr != nil {
+				out["verifyError"] = verifyErr
+			}
 			if task := a.currentTask(); task != nil {
 				out["task"] = map[string]any{"kind": task.kind, "source": task.source}
 			}
@@ -351,12 +401,28 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 	case "/api/config":
 		var c struct {
 			Config
-			ProfileID *string `json:"profileId"`
+			ProfileID  *string `json:"profileId"`
+			VerifyOnly bool    `json:"verifyOnly"`
 		}
 		if e := decode(&c); e != nil {
 			return nil, e
 		}
-
+		if c.Verify != nil {
+			if err := c.Verify.Valid(); err != nil {
+				return nil, err
+			}
+			v := *c.Verify
+			cfg.Verify = &v
+		}
+		if c.VerifyOnly {
+			if c.Verify == nil {
+				return nil, errors.New("缺少核验配置")
+			}
+			if e := a.save(cfg); e != nil {
+				return nil, e
+			}
+			return cfg.sanitized(true), nil
+		}
 		if !filepath.IsAbs(c.Destination) {
 			return nil, errors.New("请选择绝对目录或 UNC 路径")
 		}
@@ -475,6 +541,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		defer cancel()
 		return client.ListTables(ctx, c.Database)
 	case "/api/backups":
+		a.setVerifyError(nil)
 		a.msg("正在启动备份")
 		defer a.msg("")
 		var req model.BackupRequest
@@ -487,6 +554,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		defer end()
 		return a.backup(ctx, req)
 	case "/api/restores":
+		a.setVerifyError(nil)
 		a.msg("正在执行恢复预检")
 		defer a.msg("")
 		var req model.RestoreRequest
@@ -501,6 +569,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		defer end()
 		return service.Start(ctx, req)
 	case "/api/resume":
+		a.setVerifyError(nil)
 		a.msg("正在核验断点")
 		defer a.msg("")
 		var req struct{ Kind, ID, Path string }
@@ -518,7 +587,14 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		ctx, end := a.beginTask(kind, "手动续接")
 		defer end()
 		if req.Kind == "backup" {
-			return b.Resume(ctx, cfg.Destination, req.ID)
+			res, err := b.Resume(ctx, cfg.Destination, req.ID)
+			if err != nil {
+				var ve *backup.VerifyError
+				if errors.As(err, &ve) {
+					a.setVerifyError(ve)
+				}
+			}
+			return res, err
 		}
 		return t.Resume(ctx, req.Path, req.ID)
 	}

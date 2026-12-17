@@ -44,6 +44,13 @@ func (c Config) sanitized(public bool) Config {
 			c.Profiles[i].Sealed = nil
 		}
 	}
+	if public {
+		resolved := model.ResolveVerify(c.Verify)
+		c.Verify = &resolved
+	} else if c.Verify != nil {
+		v := *c.Verify
+		c.Verify = &v
+	}
 	return c
 }
 func (a *App) initProfiles() error {
