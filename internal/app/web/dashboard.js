@@ -6,8 +6,6 @@ const state = {view:'overview', backupStep:1, restoreStep:1, backups:[], restore
 const labels = {pending:'待处理',in_progress:'处理中',completed:'已完成',failed:'失败',paused:'已暂停',running:'执行中',preflight:'同名表预检停止',interrupted:'中断待续接'};
 function node(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n;}
 function fmtMs(ms){const n=Number(ms)||0;if(n<1000)return n+' ms';if(n<60000)return (n/1000).toFixed(2)+' s';return Math.floor(n/60000)+' 分 '+Math.round((n%60000)/1000)+' 秒';}
-function fmtBytes(n){const v=Number(n)||0;if(v<1024)return v+' B';const u=['KiB','MiB','GiB','TiB'];let x=v,i=-1;do{x/=1024;i++;}while(x>=1024&&i<u.length-1);return x.toFixed(x>=10?1:2)+' '+u[i];}
-function fmtUnitTime(ms){const n=Number(ms)||0;if(n<1000)return n+' ms';return (n/1000).toFixed(2)+' s';}
 function action(label,run){const b=node('button',label,'btn btn-sm');b.onclick=run;return b;}
 function disabledAction(label){const b=node('button',label,'btn btn-sm');b.disabled=true;return b;}
 function taskKind(kind){return kind==='restore'?'恢复':'备份';}

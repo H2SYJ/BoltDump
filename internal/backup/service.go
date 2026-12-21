@@ -84,6 +84,7 @@ type Service struct {
 	staged          bool
 	manifestMu      sync.Mutex
 	manifestWrites  int
+	liveStateMu     sync.Mutex
 }
 
 func NewService(store *storage.Store, source clickhouse.Source, origin string, progress ProgressFunc) *Service {
@@ -338,7 +339,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 					done++
 					continue
 				}
-				if s.staged && slice.Stage == model.StageStaged && s.stagingArtifactOK(manifest.ID, table.Name, slice.Day, slice.StagingPath, slice.StagingBytes, slice.Digest) {
+				if s.staged && slice.Stage == model.StageStaged && s.stagingArtifactOK(slice.StagingPath, slice.StagingBytes, slice.Digest) {
 					// A complete local staging file survives interruption and
 					// restart: keep its metadata so the next attempt only copies
 					// to the destination and never re-queries ClickHouse.
@@ -576,7 +577,7 @@ func (s *Service) exportWhole(ctx context.Context, store *storage.Store, manifes
 		return s.stream(ctx, manifest.Database, table.Name, dateRange, dst)
 	}
 	if staged {
-		stagedReady := table.Stage == model.StageStaged && s.stagingArtifactOK(manifest.ID, table.Name, "", table.StagingPath, table.StagingBytes, table.Digest)
+		stagedReady := table.Stage == model.StageStaged && s.stagingArtifactOK(table.StagingPath, table.StagingBytes, table.Digest)
 		if !stagedReady {
 			if table.StagingPath != "" {
 				if abs, err := s.resolveStagingRel(table.StagingPath); err == nil {
@@ -846,8 +847,8 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 			finalizeUnitMetrics(metrics, "completed", nil)
 			slice.Metrics = metrics
 			sliceIndex := slice.Index
-			doneNow := *done
 			*done++
+			doneNow := *done
 			s.manifest.Unlock()
 			if s.staged && res.stagingAbs != "" {
 				s.cleanupStagingFile(res.stagingAbs)

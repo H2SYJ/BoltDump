@@ -209,7 +209,7 @@ func (p *stagedPipeline) buildUnits() ([]*stagedUnit, int64, int) {
 		metrics := newUnitMetrics(p.table.Name, slice.Day, "", "")
 		metrics.StagingUsed = true
 		unit := &stagedUnit{sliceIndex: i, day: slice.Day, metrics: metrics}
-		if slice.Stage == model.StageStaged && p.svc.stagingArtifactOK(p.manifest.ID, p.table.Name, slice.Day, slice.StagingPath, slice.StagingBytes, slice.Digest) {
+		if slice.Stage == model.StageStaged && p.svc.stagingArtifactOK(slice.StagingPath, slice.StagingBytes, slice.Digest) {
 			unit.outstanding = true
 			metrics.Rows, metrics.Bytes = slice.StagingRows, slice.StagingBytes
 			metrics.Stage = StageCopyToNAS
@@ -549,7 +549,7 @@ func (p *stagedPipeline) currentStaged(unit *stagedUnit) (stagedInfo, error) {
 		p.discardStaging(unit, stagedInfo{rel: rel, bytes: bytes})
 		return stagedInfo{}, errCopyNeedsRequery
 	}
-	if !p.svc.stagingArtifactOK(p.manifest.ID, p.table.Name, slice.Day, rel, bytes, digest) {
+	if !p.svc.stagingArtifactOK(rel, bytes, digest) {
 		p.discardStaging(unit, stagedInfo{rel: rel, abs: abs, bytes: bytes})
 		return stagedInfo{}, errCopyNeedsRequery
 	}
@@ -610,8 +610,8 @@ func (p *stagedPipeline) commitStagedSlice(unit *stagedUnit, info stagedInfo) er
 	metrics.ManifestMs += dur.Milliseconds()
 	finalizeUnitMetrics(metrics, "completed", nil)
 	slice.Metrics = metrics
-	doneNow := *p.done
 	*p.done++
+	doneNow := *p.done
 	sliceIndex := slice.Index
 	sliceCount := len(p.table.Slices)
 	day := slice.Day

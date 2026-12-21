@@ -146,9 +146,6 @@ func (s *Service) stagingRoot() string {
 }
 
 func (s *Service) progressStagingDir() string {
-	if s.staged || s.ForceStaging {
-		return s.stagingRoot()
-	}
 	return s.stagingRoot()
 }
 
@@ -219,7 +216,7 @@ func (s *Service) preflightStaging() (string, error) {
 	return root, nil
 }
 
-func (s *Service) stagingArtifactOK(id, table, day, rel string, wantBytes int64, wantDigest string) bool {
+func (s *Service) stagingArtifactOK(rel string, wantBytes int64, wantDigest string) bool {
 	if rel == "" || wantDigest == "" || wantBytes < 0 {
 		return false
 	}
@@ -308,6 +305,8 @@ func (s *Service) writeLiveState(state liveState) {
 	if s.LocalStateDir == "" {
 		return
 	}
+	s.liveStateMu.Lock()
+	defer s.liveStateMu.Unlock()
 	state.TaskID = s.TaskID
 	state.UpdatedAt = time.Now().UTC()
 	if state.StagingDir == "" {
@@ -322,12 +321,24 @@ func (s *Service) writeLiveState(state liveState) {
 		return
 	}
 	path := filepath.Join(s.LocalStateDir, storage.SafePart(state.BackupID)+".json")
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(s.LocalStateDir, ".boltdump-live-*.tmp")
+	if err != nil {
 		s.taskLog().Debugf(module, "写入本地任务进度失败：%s", clickhouse.SafeReason(err.Error()))
 		return
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	tmp := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		s.taskLog().Debugf(module, "写入本地任务进度失败：%s", clickhouse.SafeReason(err.Error()))
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		s.taskLog().Debugf(module, "写入本地任务进度失败：%s", clickhouse.SafeReason(err.Error()))
+		return
+	}
+	if err := storage.CommitTempFile(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		s.taskLog().Debugf(module, "写入本地任务进度失败：%s", clickhouse.SafeReason(err.Error()))
 	}

@@ -1691,3 +1691,149 @@ func TestStagedPipelineWaitForDoneInternalCancel(t *testing.T) {
 		t.Fatalf("expected preserved root error, got %v", p.stopped())
 	}
 }
+
+func assertCompletedDayProgress(t *testing.T, recorder *progressRecorder, preDone, total int) {
+	t.Helper()
+	recorder.mu.Lock()
+	var gotDone []int
+	for _, ev := range recorder.events {
+		if ev.Unit != nil && ev.Unit.Result == "completed" {
+			if ev.Total != total {
+				recorder.mu.Unlock()
+				t.Fatalf("expected Total=%d, got %d (event=%+v)", total, ev.Total, ev)
+			}
+			gotDone = append(gotDone, ev.Done)
+		}
+	}
+	recorder.mu.Unlock()
+
+	wantCount := total - preDone
+	if len(gotDone) != wantCount {
+		t.Fatalf("expected %d completed day events, got %d (%v)", wantCount, len(gotDone), gotDone)
+	}
+	seen := make(map[int]bool, wantCount)
+	for _, d := range gotDone {
+		if d <= preDone || d > total {
+			t.Fatalf("completed day Done=%d out of expected (%d..%d] (all=%v)", d, preDone, total, gotDone)
+		}
+		seen[d] = true
+	}
+	for want := preDone + 1; want <= total; want++ {
+		if !seen[want] {
+			t.Fatalf("missing completed Done=%d in per-day events %v", want, gotDone)
+		}
+	}
+}
+
+func TestSlicedDayProgressCountsCompletedUnits(t *testing.T) {
+	runCase := func(t *testing.T, staged bool, preDone int, concurrency int) {
+		t.Helper()
+		dest := t.TempDir()
+		stagingDir := t.TempDir()
+		store, err := storage.NewStore(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recorder := &progressRecorder{}
+		source := &recordingSource{}
+		svc := fastStagedService(source, stagingDir, recorder)
+		svc.ForceStaging = staged
+		svc.staged = staged
+
+		manifest := &model.BackupManifest{
+			ID:        "bk-progress-count",
+			Database:  "default",
+			DateRange: dayRange(),
+			Split:     &model.SplitConfig{Enabled: true, Concurrency: concurrency},
+			CreatedAt: time.Now().UTC(),
+			Tables: []model.TableManifest{{
+				Name:      "events",
+				StartedAt: time.Now().UTC(),
+			}},
+		}
+		if err := svc.planDaySlices(context.Background(), *manifest, &manifest.Tables[0]); err != nil {
+			t.Fatalf("planDaySlices failed: %v", err)
+		}
+		for i := range manifest.Tables[0].Slices {
+			if i < preDone {
+				sl := &manifest.Tables[0].Slices[i]
+				sl.Status = model.TableCompleted
+				sl.Rows = 1
+				sl.Bytes = 10
+				sl.Days = []model.DateFile{{Date: sl.Day, File: storage.DayFileRel("events", sl.Day), Rows: 1, Bytes: 10}}
+			}
+		}
+		total := len(manifest.Tables[0].Slices)
+		if err := store.SaveManifest(*manifest); err != nil {
+			t.Fatal(err)
+		}
+
+		done := preDone
+		if err := svc.exportSliced(context.Background(), store, manifest, &manifest.Tables[0], &done, total); err != nil {
+			t.Fatalf("exportSliced failed: %v", err)
+		}
+		if done != total {
+			t.Fatalf("expected final done=%d, got %d", total, done)
+		}
+		assertCompletedDayProgress(t, recorder, preDone, total)
+	}
+
+	t.Run("direct_fresh", func(t *testing.T) { runCase(t, false, 0, 1) })
+	t.Run("direct_resume", func(t *testing.T) { runCase(t, false, 1, 2) })
+	t.Run("staged_fresh", func(t *testing.T) { runCase(t, true, 0, 2) })
+	t.Run("staged_resume", func(t *testing.T) { runCase(t, true, 1, 2) })
+}
+
+func TestWriteLiveStateConcurrentSafe(t *testing.T) {
+	stateDir := t.TempDir()
+	svc := fastStagedService(&recordingSource{}, t.TempDir(), nil)
+	svc.LocalStateDir = stateDir
+	svc.TaskID = "task-live-concurrent"
+
+	const workers = 16
+	const iters = 25
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				svc.writeLiveState(liveState{
+					BackupID: "bk-concurrent",
+					Stage:    StageCopyToNAS,
+					Table:    "events",
+					Day:      "2026-01-01",
+					Message:  "concurrent update",
+					Unit: &model.UnitMetrics{
+						Table: "events",
+						Day:   "2026-01-01",
+						Rows:  int64(w*iters + i),
+					},
+				})
+			}
+		}()
+	}
+	wg.Wait()
+
+	entries, err := os.ReadDir(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Fatalf("unexpected leftover temp file: %s", entry.Name())
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(stateDir, "bk-concurrent.json"))
+	if err != nil {
+		t.Fatalf("read final live state: %v", err)
+	}
+	var got liveState
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("unmarshal final live state: %v\n%s", err, string(data))
+	}
+	if got.BackupID != "bk-concurrent" || got.TaskID != "task-live-concurrent" || got.Stage != StageCopyToNAS {
+		t.Fatalf("unexpected final live state: %+v", got)
+	}
+}
