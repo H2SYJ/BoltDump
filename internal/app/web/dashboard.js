@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 const views = ['overview','backup','history','restore','schedules','logs','settings'];
 let lastActive = '';
-const state = {view:'overview', backupStep:1, restoreStep:1, backups:[], restores:[], schedules:[], destination:'', busy:false, selected:null, rule:false, verify:{fullVerify:false,concurrency:2}, verifyProgress:null, verifyError:null, tasks:[], task:null, stopLock:null};
+const state = {view:'overview', backupStep:1, restoreStep:1, backups:[], restores:[], schedules:[], destination:'', busy:false, selected:null, rule:false, verify:{fullVerify:false,concurrency:2}, verifyProgress:null, verifyError:null, tasks:[], task:null, stopLock:null, update:null};
 const labels = {pending:'待处理',in_progress:'处理中',completed:'已完成',failed:'失败',paused:'已暂停',running:'执行中',preflight:'同名表预检停止',interrupted:'中断待续接'};
 function node(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n;}
 function action(label,run){const b=node('button',label,'btn btn-sm');b.onclick=run;return b;}
@@ -224,8 +224,71 @@ function renderVerifyPanel(){
   }
   panel.hidden=true;panel.replaceChildren();
 }
+function refreshUpdateView(u){
+  if(!$('updateVersion'))return;
+  state.update=u||null;
+  const el=id=>$(id);
+  if(!u){
+    el('updateVersion').textContent='—';el('versionPill').textContent='当前版本 —';
+    el('updateLatest').textContent='—';el('updateStatus').textContent='启动后每天最多静默检查一次；也可手动检查。下载和重启安装都需要你明确确认。';
+    el('updateNotes').hidden=true;el('updateProgressWrap').hidden=true;el('updateError').hidden=true;
+    el('downloadUpdate').hidden=true;el('installUpdate').hidden=true;el('updateReleaseLink').hidden=true;el('updateInstallHint').hidden=true;
+    el('checkUpdate').disabled=false;el('checkUpdate').textContent='检查更新';
+    return;
+  }
+  const dev=!!u.dev;
+  const current=u.currentVersion||'dev';
+  el('updateVersion').textContent=dev?`${current}（开发版）`:current;
+  el('versionPill').textContent=dev?`当前版本 ${current}`:`当前版本 ${current}`;
+  el('versionPill').className='pill '+(u.hasUpdate?'pill-warning':'pill-info');
+  el('updateLatest').textContent=u.latestVersion||'—';
+  const checked=u.lastChecked?new Date(u.lastChecked).toLocaleString():'';
+  el('updateLastChecked').textContent=checked?`上次检查：${checked}`:'尚未检查更新';
+  const phase=u.phase||'idle';
+  const busy=phase==='downloading'||phase==='verifying'||phase==='installing';
+  const ready=phase==='ready'&&!!u.prepared;
+  let statusText=u.message||'';
+  if(u.error)statusText=u.error;
+  if(!statusText){
+    if(phase==='checking')statusText='正在检查更新…';
+    else if(phase==='up-to-date')statusText='当前已是最新版本';
+    else if(u.hasUpdate)statusText='发现新版本 '+u.latestVersion;
+    else statusText='启动后每天最多静默检查一次；也可手动检查。下载和重启安装都需要你明确确认。';
+  }
+  el('updateStatus').textContent=statusText;
+  el('updateError').hidden=!u.error;
+  el('updateError').textContent=u.error||'';
+  const notes=el('updateNotes');
+  if(u.latestVersion&&u.latestNotes){notes.hidden=false;notes.textContent=u.latestNotes;}else{notes.hidden=true;notes.textContent='';}
+  const prog=u.progress;
+  const showProg=busy&&(phase==='downloading'||phase==='verifying')&&!!prog;
+  el('updateProgressWrap').hidden=!showProg;
+  if(showProg){
+    const pct=Number(prog?.percent)||0;
+    el('updateProgress').max=100;el('updateProgress').value=pct;
+    const total=Number(prog?.total)||0,downloaded=Number(prog?.downloaded)||0;
+    el('updateProgressText').textContent=total>0?`${phase==='verifying'?'正在校验 SHA-256':'正在下载'}：${fmtBytes(downloaded)} / ${fmtBytes(total)}（${pct}%）`:`${phase==='verifying'?'正在校验 SHA-256':'正在下载'}：${fmtBytes(downloaded)}`;
+  }
+  const check=el('checkUpdate');check.hidden=false;check.disabled=busy||phase==='checking'||phase==='installing';check.textContent=phase==='checking'?'检查中…':'检查更新';
+  const dl=el('downloadUpdate');dl.hidden=!u.hasUpdate||ready;dl.disabled=busy||phase==='checking';dl.textContent=phase==='downloading'?'正在下载…':phase==='verifying'?'正在校验…':(phase==='error'&&u.hasUpdate?'重新下载更新':'下载更新');
+  const inst=el('installUpdate');inst.hidden=!ready&&phase!=='installing';inst.disabled=phase==='installing';inst.textContent=phase==='installing'?'正在重启并安装…':'确认重启并安装';
+  const link=el('updateReleaseLink');if(u.latestUrl){link.hidden=false;link.href=u.latestUrl;}else{link.hidden=true;link.removeAttribute('href');}
+  el('updateInstallHint').hidden=!(u.hasUpdate||ready||phase==='installing');
+}
+async function refreshUpdateStatus(){try{const st=await api('update/status');refreshUpdateView(st);}catch{}}
+function checkForUpdates(){return (async()=>{try{const st=await api('update/check',{});refreshUpdateView(st);return st;}catch(e){error(e.message);await refreshUpdateStatus();throw e;}})().catch(()=>{});}
+function startUpdateDownload(){return (async()=>{try{const st=await api('update/download',{});refreshUpdateView(st);return st;}catch(e){error(e.message);await refreshUpdateStatus();throw e;}})().catch(()=>{});}
+function installUpdateNow(){return (async()=>{try{const st=await api('update/install',{});refreshUpdateView(st);return st;}catch(e){error(e.message);await refreshUpdateStatus();throw e;}})().catch(()=>{});}
+function confirmInstallUpdate(){
+  const u=state.update||{};
+  modal(`安装更新 ${u.latestVersion||''} 并重启 BoltDump？`,`将替换当前程序文件并重启到新版本。正在运行的备份或恢复任务会阻止安装；当前配置、定时规则、历史备份和日志不受影响，更新期间不要手动移动 boltdump.exe。`,()=>installUpdateNow(),false,{confirm:'确认重启并安装',cancel:'暂不安装'});
+}
+if($('checkUpdate'))$('checkUpdate').onclick=()=>checkForUpdates();
+if($('downloadUpdate'))$('downloadUpdate').onclick=()=>startUpdateDownload();
+if($('installUpdate'))$('installUpdate').onclick=()=>confirmInstallUpdate();
 function refresh(force=false){poll=poll.catch(()=>{}).then(async()=>{
   const s=await api('status');
+  refreshUpdateView(s.update||null);
   lastBusy=state.busy;
   const prevActive=lastActive;
   state.busy=s.busy;state.schedules=s.schedules||[];state.task=s.task||null;

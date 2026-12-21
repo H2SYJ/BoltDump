@@ -34,6 +34,9 @@ type runningTask struct {
 func (a *App) beginTask(v taskView) (context.Context, func(), error) {
 	a.taskMu.Lock()
 	defer a.taskMu.Unlock()
+	if a.replacing {
+		return nil, nil, errors.New("正在安装更新，请稍后再试")
+	}
 	if v.Version == "" {
 		return nil, nil, errors.New("缺少任务版本")
 	}
