@@ -347,6 +347,77 @@ type DateFile struct {
 	Bytes  int64  `json:"bytes"`
 }
 
+// Stage labels recorded on a data unit while a NAS-target backup routes the
+// export through the local staging directory. Empty means the unit has no
+// staging artifact: for a local destination it was written directly, and for a
+// network destination it has not finished staging yet.
+const (
+	StageStaged    = "staged"    // complete local staging file, NAS copy not confirmed
+	StageCommitted = "committed" // NAS file atomically committed and verified
+)
+
+// UnitMetrics is the structured stage breakdown of one backup unit (a table
+// for the single-file layout, or table×day for the days layout). Durations
+// are wall-clock milliseconds of each stage; TotalMs is the unit's wall-clock
+// lifetime from entering the queue to completion/failure. QueryMs covers
+// waiting for the query to produce its first row, ReadMs covers streaming /
+// transferring the rest while excluding local write blocking, and stage sum
+// plus queue/retry waiting is reported separately so overlapping/deferred time
+// is not silently folded into one total. Across units, stages may overlap in
+// parallel (e.g. a later day's query/read runs while another day copies to
+// NAS), so neither stage sum nor cumulative unit TotalMs is task wall-clock.
+// No credentials or SQL text are stored; Error is sanitized before exposure.
+type UnitMetrics struct {
+	Table        string    `json:"table,omitempty"`
+	Day          string    `json:"day,omitempty"`
+	RangeFrom    string    `json:"rangeFrom,omitempty"`
+	RangeTo      string    `json:"rangeTo,omitempty"`
+	Result       string    `json:"result,omitempty"`
+	Stage        string    `json:"stage,omitempty"`
+	StagingUsed  bool      `json:"stagingUsed,omitempty"`
+	QueueWaitMs  int64     `json:"queueWaitMs"`
+	RetryWaitMs  int64     `json:"retryWaitMs"`
+	QueryMs      int64     `json:"queryMs"`
+	ReadMs       int64     `json:"readMs"`
+	LocalWriteMs int64     `json:"localWriteMs"`
+	FlushSyncMs  int64     `json:"flushSyncMs"`
+	CopyMs       int64     `json:"copyMs"`
+	CommitMs     int64     `json:"commitMs"`
+	ManifestMs   int64     `json:"manifestMs"`
+	StageSumMs   int64     `json:"stageSumMs"`
+	TotalMs      int64     `json:"totalMs"`
+	Rows         int64     `json:"rows"`
+	Bytes        int64     `json:"bytes"`
+	Retries      int       `json:"retries"`
+	BytesPerSec  float64   `json:"bytesPerSec,omitempty"`
+	RowsPerSec   float64   `json:"rowsPerSec,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	Hint         string    `json:"hint,omitempty"`
+	StartedAt    time.Time `json:"startedAt,omitempty"`
+	CompletedAt  time.Time `json:"completedAt,omitempty"`
+}
+
+// TaskMetrics is the task-level aggregate shown by the dashboard and task
+// detail card: cumulative stage timings plus the most recently completed units.
+type TaskMetrics struct {
+	QueueWaitMs  int64         `json:"queueWaitMs"`
+	RetryWaitMs  int64         `json:"retryWaitMs"`
+	QueryMs      int64         `json:"queryMs"`
+	ReadMs       int64         `json:"readMs"`
+	LocalWriteMs int64         `json:"localWriteMs"`
+	FlushSyncMs  int64         `json:"flushSyncMs"`
+	CopyMs       int64         `json:"copyMs"`
+	CommitMs     int64         `json:"commitMs"`
+	ManifestMs   int64         `json:"manifestMs"`
+	Retries      int           `json:"retries"`
+	Units        int           `json:"units"`
+	Rows         int64         `json:"rows"`
+	Bytes        int64         `json:"bytes"`
+	TotalMs      int64         `json:"totalMs"`
+	Recent       []UnitMetrics `json:"recent,omitempty"`
+	Hint         string        `json:"hint,omitempty"`
+}
+
 type SliceManifest struct {
 	Digest string      `json:"sha256"`
 	Status TableStatus `json:"status"`
@@ -362,6 +433,20 @@ type SliceManifest struct {
 	// completed window is verified by hashing its file.
 	Day  string     `json:"day,omitempty"`
 	Days []DateFile `json:"days,omitempty"`
+	// Staging / NAS commit bookkeeping. When a network destination is active
+	// the unit first becomes a complete local staging file (Stage=staged,
+	// StagingPath relative to the configured staging root, Digest/Rows/Bytes
+	// of that artifact) and only then is copied to the destination and
+	// atomically committed (Stage=committed on confirmation). A resume uses
+	// these fields to decide whether the ClickHouse query still has to run or
+	// only the copy stage is pending. They stay empty for direct local writes.
+	Stage          string       `json:"stage,omitempty"`
+	StagingPath    string       `json:"stagingPath,omitempty"`
+	StagingBytes   int64        `json:"stagingBytes,omitempty"`
+	StagingRows    int64        `json:"stagingRows,omitempty"`
+	ConfirmedBytes int64        `json:"confirmedBytes,omitempty"`
+	LastStageAt    time.Time    `json:"lastStageAt,omitempty"`
+	Metrics        *UnitMetrics `json:"metrics,omitempty"`
 	// KeyColumn is retained only as a tombstone: manifests planned by
 	// pre-day-granularity versions carry sort-key band fields this version
 	// can no longer reproduce, so a non-empty value marks the slice plan as
@@ -389,6 +474,15 @@ type TableManifest struct {
 	DateFiles   []DateFile `json:"dateFiles,omitempty"`
 	StartedAt   time.Time  `json:"startedAt,omitempty"`
 	CompletedAt time.Time  `json:"completedAt,omitempty"`
+	// Staging / NAS commit bookkeeping for the single-file layout (slice-based
+	// units carry the same fields on SliceManifest).
+	Stage          string       `json:"stage,omitempty"`
+	StagingPath    string       `json:"stagingPath,omitempty"`
+	StagingBytes   int64        `json:"stagingBytes,omitempty"`
+	StagingRows    int64        `json:"stagingRows,omitempty"`
+	ConfirmedBytes int64        `json:"confirmedBytes,omitempty"`
+	LastStageAt    time.Time    `json:"lastStageAt,omitempty"`
+	Metrics        *UnitMetrics `json:"metrics,omitempty"`
 }
 
 // ExportGap records a unit that exhausted all automatic export attempts.
@@ -418,7 +512,10 @@ type BackupManifest struct {
 	Split       *SplitConfig    `json:"split,omitempty"`
 	Status      BackupStatus    `json:"status"`
 	Tables      []TableManifest `json:"tables"`
-	Error       string          `json:"error,omitempty"`
+	// Staged records that this backup targets a network share and routes each
+	// unit through the local staging directory before copying to the target.
+	Staged bool   `json:"staged,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
 func (m BackupManifest) Restorable() bool {

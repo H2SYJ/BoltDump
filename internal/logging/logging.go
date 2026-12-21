@@ -95,6 +95,8 @@ type Event struct {
 	Level   string    `json:"Level"`
 	Module  string    `json:"Module"`
 	Task    string    `json:"Task,omitempty"`
+	Table   string    `json:"Table,omitempty"`
+	Day     string    `json:"Day,omitempty"`
 	Message string    `json:"Message"`
 	ByteOff int64     `json:"byteOff"`
 }
@@ -103,8 +105,10 @@ type Event struct {
 // and /api/logs?task= can isolate one task's export/verify/retry/gap/stop log
 // timeline. An empty task writes the classic four-column line.
 type TaskLogger struct {
-	l    *Logger
-	task string
+	l     *Logger
+	task  string
+	table string
+	day   string
 }
 
 type taskContextKey struct{}
@@ -119,6 +123,18 @@ func normalizeTask(task string) string {
 // returned logger; a nil logger remains a safe no-op.
 func (l *Logger) WithTask(task string) *TaskLogger {
 	return &TaskLogger{l: l, task: normalizeTask(task)}
+}
+
+// Unit scopes further entries to one table (and optional day label), without
+// mutating the receiver, so sibling units can log from separate goroutines.
+func (t *TaskLogger) Unit(table, day string) *TaskLogger {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	cp.table = strings.TrimSpace(table)
+	cp.day = strings.TrimSpace(day)
+	return &cp
 }
 
 // WithTask stores the execution task ID on ctx so services can tag every log
@@ -143,25 +159,25 @@ func (t *TaskLogger) Debugf(module, format string, args ...any) {
 	if t == nil || t.l == nil {
 		return
 	}
-	t.l.logTask(t.task, Debug, module, format, args...)
+	t.l.logScope(t.task, t.table, t.day, Debug, module, format, args...)
 }
 func (t *TaskLogger) Infof(module, format string, args ...any) {
 	if t == nil || t.l == nil {
 		return
 	}
-	t.l.logTask(t.task, Info, module, format, args...)
+	t.l.logScope(t.task, t.table, t.day, Info, module, format, args...)
 }
 func (t *TaskLogger) Warnf(module, format string, args ...any) {
 	if t == nil || t.l == nil {
 		return
 	}
-	t.l.logTask(t.task, Warn, module, format, args...)
+	t.l.logScope(t.task, t.table, t.day, Warn, module, format, args...)
 }
 func (t *TaskLogger) Errorf(module, format string, args ...any) {
 	if t == nil || t.l == nil {
 		return
 	}
-	t.l.logTask(t.task, Error, module, format, args...)
+	t.l.logScope(t.task, t.table, t.day, Error, module, format, args...)
 }
 
 // Page is one backward page of events, newest first. Cursor is the ByteOff
@@ -230,10 +246,10 @@ func (l *Logger) prune(now time.Time) {
 }
 
 func (l *Logger) log(level Level, module, format string, args ...any) {
-	l.logTask("", level, module, format, args...)
+	l.logScope("", "", "", level, module, format, args...)
 }
 
-func (l *Logger) logTask(task string, level Level, module, format string, args ...any) {
+func (l *Logger) logScope(task, table, day string, level Level, module, format string, args ...any) {
 	if l == nil {
 		return
 	}
@@ -245,9 +261,21 @@ func (l *Logger) logTask(task string, level Level, module, format string, args .
 	// and the tail reader's cursor math.
 	msg = strings.ReplaceAll(strings.ReplaceAll(msg, "\r\n", " ⏎ "), "\n", " ⏎ ")
 	task = normalizeTask(task)
+	table = strings.TrimSpace(table)
+	day = strings.TrimSpace(day)
 	line := fmt.Sprintf("%s | %s | %s | %s\n", now.Format("2006-01-02 15:04:05"), level, module, msg)
-	if task != "" {
-		line = fmt.Sprintf("%s | %s | %s | task=#%s | %s\n", now.Format("2006-01-02 15:04:05"), level, module, task, msg)
+	if task != "" || table != "" || day != "" {
+		var scopes []string
+		if task != "" {
+			scopes = append(scopes, "task=#"+task)
+		}
+		if table != "" {
+			scopes = append(scopes, "table="+table)
+		}
+		if day != "" {
+			scopes = append(scopes, "day="+day)
+		}
+		line = fmt.Sprintf("%s | %s | %s | %s | %s\n", now.Format("2006-01-02 15:04:05"), level, module, strings.Join(scopes, " | "), msg)
 	}
 	path := filepath.Join(l.dir, filePrefix+now.Format("20060102")+fileExt)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -342,8 +370,8 @@ var (
 )
 
 // parseLine parses one raw log line; unparseable lines return false. The
-// optional leading "task=#ID | " segment in the message column carries the
-// structured task identifier without breaking legacy four-column lines.
+// optional leading "task=#ID | table=T | day=D | " scope segments carry
+// structured identifiers without breaking legacy four-column lines.
 func parseLine(line string) (Event, bool) {
 	if len(line) > maxLine {
 		line = line[:maxLine]
@@ -357,11 +385,40 @@ func parseLine(line string) (Event, bool) {
 		return Event{}, false
 	}
 	ev := Event{Time: t, Level: m[2], Module: m[3], Message: m[4]}
-	if rest := strings.SplitN(ev.Message, " | ", 2); len(rest) == 2 && strings.HasPrefix(rest[0], "task=") {
-		if task := normalizeTask(strings.TrimPrefix(rest[0], "task=")); task != "" && taskTokenPattern.MatchString(task) {
-			ev.Task = task
-			ev.Message = rest[1]
+	rest := ev.Message
+	for {
+		idx := strings.Index(rest, " | ")
+		var seg string
+		if idx < 0 {
+			seg = rest
+		} else {
+			seg = rest[:idx]
 		}
+		matched := false
+		switch {
+		case strings.HasPrefix(seg, "task="):
+			if task := normalizeTask(strings.TrimPrefix(seg, "task=")); task != "" && taskTokenPattern.MatchString(task) {
+				ev.Task = task
+				matched = true
+			}
+		case strings.HasPrefix(seg, "table="):
+			if table := strings.TrimSpace(strings.TrimPrefix(seg, "table=")); table != "" && taskTokenPattern.MatchString(table) {
+				ev.Table = table
+				matched = true
+			}
+		case strings.HasPrefix(seg, "day="):
+			if day := strings.TrimSpace(strings.TrimPrefix(seg, "day=")); day != "" && taskTokenPattern.MatchString(day) {
+				ev.Day = day
+				matched = true
+			}
+		}
+		if !matched || idx < 0 {
+			break
+		}
+		rest = rest[idx+len(" | "):]
+	}
+	if ev.Task != "" || ev.Table != "" || ev.Day != "" {
+		ev.Message = rest
 	}
 	return ev, true
 }
@@ -454,13 +511,28 @@ func (l *Logger) Tail(limit int, minLevel Level, before int64) Page {
 	return l.TailFiltered(limit, minLevel, before, "")
 }
 
+// Filter narrows a log page to one task, table and/or day label. Empty fields
+// match everything; a filter with all fields empty returns the global timeline.
+type Filter struct {
+	Task  string
+	Table string
+	Day   string
+}
+
 // TailFiltered is Tail with an optional structured task filter. An empty
 // task returns the global timeline unchanged.
 func (l *Logger) TailFiltered(limit int, minLevel Level, before int64, task string) Page {
+	return l.TailFilter(limit, minLevel, before, Filter{Task: task})
+}
+
+// TailFilter is TailFiltered with task/table/day filters combined by AND.
+func (l *Logger) TailFilter(limit int, minLevel Level, before int64, filter Filter) Page {
 	if l == nil {
 		return Page{Events: []Event{}}
 	}
-	task = normalizeTask(task)
+	task := normalizeTask(filter.Task)
+	table := strings.TrimSpace(filter.Table)
+	dayFilter := strings.TrimSpace(filter.Day)
 	if limit <= 0 {
 		limit = 200
 	}
@@ -515,6 +587,12 @@ func (l *Logger) TailFiltered(limit int, minLevel Level, before int64, task stri
 					continue
 				}
 				if task != "" && !strings.EqualFold(ev.Task, task) {
+					continue
+				}
+				if table != "" && !strings.EqualFold(ev.Table, table) {
+					continue
+				}
+				if dayFilter != "" && !strings.EqualFold(ev.Day, dayFilter) {
 					continue
 				}
 				page.Events = append(page.Events, ev)

@@ -340,3 +340,37 @@ func TestNilDefaultSafe(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 }
+
+func TestTailFilterScopesTaskToTableAndDay(t *testing.T) {
+	l, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.WithTask("T-300").Unit("events", "2026-01-01").Infof("备份", "events day1 unit done")
+	l.WithTask("T-300").Unit("events", "2026-01-02").Infof("备份", "events day2 unit done")
+	l.WithTask("T-300").Unit("users", "2026-01-01").Warnf("备份", "users day1 slow copy")
+	l.WithTask("T-301").Unit("events", "2026-01-01").Infof("备份", "other task events")
+	l.WithTask("T-300").Infof("备份", "task only line")
+
+	page := l.TailFilter(100, Debug, 0, Filter{Task: "T-300", Table: "events"})
+	if len(page.Events) != 2 {
+		t.Fatalf("task+table filter expected 2 events, got %d: %+v", len(page.Events), page.Events)
+	}
+	for _, ev := range page.Events {
+		if ev.Task != "T-300" || ev.Table != "events" {
+			t.Fatalf("unexpected event scope: %+v", ev)
+		}
+	}
+	day := l.TailFilter(100, Debug, 0, Filter{Task: "T-300", Table: "events", Day: "2026-01-02"})
+	if len(day.Events) != 1 || day.Events[0].Day != "2026-01-02" || day.Events[0].Message != "events day2 unit done" {
+		t.Fatalf("day filter mismatch: %+v", day.Events)
+	}
+	tableOnly := l.TailFilter(100, Debug, 0, Filter{Table: "users"})
+	if len(tableOnly.Events) != 1 || tableOnly.Events[0].Table != "users" || tableOnly.Events[0].Message != "users day1 slow copy" {
+		t.Fatalf("table filter mismatch: %+v", tableOnly.Events)
+	}
+	// A structured scope prefix must not leak into the visible message.
+	if day.Events[0].Message != "events day2 unit done" {
+		t.Fatalf("message leaked scope prefix: %q", day.Events[0].Message)
+	}
+}

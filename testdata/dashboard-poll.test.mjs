@@ -635,6 +635,69 @@ await test('M8: visible log table clears immediately and never shows old rows wh
   assert.deepEqual(visibleLogMessages(byId), ['bk1-private']);
 });
 
+await test('M9: task card metrics show readMs, parallel duration note, unit rows/bytes/retries, and failure reason', async () => {
+  const srv = makeServer();
+  const {ctx, byId} = await boot(srv);
+  srv.status.busy = true;
+  srv.status.tasks = [{
+    id: 'BK-9',
+    version: 'v-bk-9',
+    kind: 'backup',
+    source: '手动备份',
+    scope: 'events',
+    stage: '复制到 NAS',
+    stagingDir: 'D:\\BoltDumpStaging',
+    progress: '1/2',
+    metrics: {
+      units: 2,
+      totalMs: 1200,
+      queryMs: 250,
+      readMs: 310,
+      localWriteMs: 40,
+      flushSyncMs: 20,
+      copyMs: 500,
+      commitMs: 30,
+      manifestMs: 15,
+      queueWaitMs: 60,
+      retryWaitMs: 90,
+      rows: 456,
+      bytes: 2048,
+      retries: 2,
+      recent: [{
+        table: 'events',
+        day: '2026-01-02',
+        queryMs: 120,
+        readMs: 180,
+        localWriteMs: 20,
+        flushSyncMs: 10,
+        copyMs: 300,
+        commitMs: 15,
+        manifestMs: 8,
+        queueWaitMs: 30,
+        retryWaitMs: 50,
+        totalMs: 650,
+        stageSumMs: 733,
+        rows: 123,
+        bytes: 1024,
+        bytesPerSec: 1575,
+        retries: 2,
+        result: 'failed',
+        error: '[已隐藏] connection reset',
+      }],
+    },
+  }];
+  await ctx.refresh(); await delay(20);
+  const text = textOf(byId('taskList').children[0]);
+  assert.match(text, /多单元可并行重叠，阶段累计与单元总耗时均非任务墙钟/);
+  assert.match(text, /读取传输 310 ms/);
+  assert.match(text, /456 行/);
+  assert.match(text, /最近单元 events 2026-01-02：/);
+  assert.match(text, /读取传输 180 ms/);
+  assert.match(text, /123 行/);
+  assert.match(text, /重试 2 次/);
+  assert.match(text, /失败原因 \[已隐藏\] connection reset/);
+});
+
 let failed = 0;
 for (const [st, name] of results) {
   console.log(`${st === 'PASS' ? '✓' : '✗'} ${name}`);
