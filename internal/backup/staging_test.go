@@ -1579,3 +1579,115 @@ func TestWriteUnitFileSplitsQueryReadLocalWriteMsAndLogsSafeReason(t *testing.T)
 		t.Fatalf("unit log line missing ReadMs or sanitized reason: %q", msg)
 	}
 }
+
+func TestStagedPipelineWaitForDoneRace(t *testing.T) {
+	for iter := 0; iter < 200; iter++ {
+		p := &stagedPipeline{
+			doneCh: make(chan struct{}),
+			notify: make(chan struct{}),
+		}
+		p.pipeCtx, p.cancel = context.WithCancel(context.Background())
+		p.setInitialState(0, 1, 1)
+
+		unit := &stagedUnit{outstanding: true}
+		done := make(chan struct{})
+		if iter%2 == 0 {
+			// Finish before waitForDone enters: doneCh latch must wake immediately.
+			p.finishUnit(unit)
+			go func() {
+				defer close(done)
+				p.waitForDone(context.Background())
+			}()
+		} else {
+			// Race finishUnit against waitForDone entering.
+			go func() {
+				p.finishUnit(unit)
+			}()
+			go func() {
+				defer close(done)
+				p.waitForDone(context.Background())
+			}()
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			p.cancel()
+			t.Fatalf("waitForDone hung at iteration %d (pending=%d)", iter, p.pendingCount())
+		}
+		p.cancel()
+	}
+}
+
+func TestStagedPipelineZeroPendingUnits(t *testing.T) {
+	dest := t.TempDir()
+	stagingDir := t.TempDir()
+	store, err := storage.NewStore(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &recordingSource{}
+	svc := fastStagedService(source, stagingDir, nil)
+	svc.ForceStaging = true
+	manifest := &model.BackupManifest{
+		ID:        "bk-zero-pending",
+		Database:  "default",
+		Split:     &model.SplitConfig{Enabled: true, Concurrency: 2},
+		CreatedAt: time.Now().UTC(),
+	}
+	table := model.TableManifest{
+		Name:      "events",
+		StartedAt: time.Now().UTC(),
+		Slices: []model.SliceManifest{{
+			Day:    "2026-01-01",
+			Status: model.TableCompleted,
+			Rows:   10,
+			Bytes:  100,
+			Days:   []model.DateFile{{Date: "2026-01-01", File: "2026-01-01.jsonl", Rows: 10, Bytes: 100}},
+		}},
+	}
+	manifest.Tables = []model.TableManifest{table}
+	if err := store.SaveManifest(*manifest); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	completedCount := 1
+	go func() {
+		done <- svc.exportStagedSliced(context.Background(), store, manifest, &manifest.Tables[0], nil, &completedCount, 1)
+	}()
+	select {
+	case exportErr := <-done:
+		if exportErr != nil {
+			t.Fatalf("exportStagedSliced with zero pending units failed: %v", exportErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("exportStagedSliced hung with zero pending units")
+	}
+	if manifest.Tables[0].Status != model.TableCompleted || source.callCount() != 0 {
+		t.Fatalf("unexpected zero-pending result: status=%s calls=%d", manifest.Tables[0].Status, source.callCount())
+	}
+}
+
+func TestStagedPipelineWaitForDoneInternalCancel(t *testing.T) {
+	p := &stagedPipeline{
+		doneCh: make(chan struct{}),
+		notify: make(chan struct{}),
+	}
+	p.pipeCtx, p.cancel = context.WithCancel(context.Background())
+	defer p.cancel()
+	p.setInitialState(0, 1, 1)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.waitForDone(context.Background())
+	}()
+	p.setErr(fs.ErrPermission)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("waitForDone hung after internal cancellation")
+	}
+	if !errors.Is(p.stopped(), fs.ErrPermission) {
+		t.Fatalf("expected preserved root error, got %v", p.stopped())
+	}
+}

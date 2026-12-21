@@ -163,25 +163,7 @@ func (s *Service) exportStagedSliced(ctx context.Context, store *storage.Store, 
 		}()
 	}
 
-	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		for {
-			if p.pendingCount() == 0 {
-				return
-			}
-			ch := p.waitCh()
-			select {
-			case <-p.pipeCtx.Done():
-				return
-			case <-ch:
-			}
-		}
-	}()
-	select {
-	case <-watchDone:
-	case <-p.pipeCtx.Done():
-	}
+	p.waitForDone(ctx)
 	if p.pendingCount() == 0 && p.pipeCtx.Err() == nil {
 		close(p.copyQueue)
 		close(p.requeryCh)
@@ -746,10 +728,17 @@ func (p *stagedPipeline) wake() {
 	p.mu.Unlock()
 }
 
-func (p *stagedPipeline) waitCh() <-chan struct{} {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.notify
+// waitForDone blocks until every unit has finished (doneCh is closed by
+// finishUnit when pending reaches zero) or the pipeline is cancelled. It must
+// not sample pending and then wait on the broadcast channel: a unit finishing
+// between those two steps would close doneCh and swap notify, leaving the
+// waiter parked on a freshly created channel that is never closed.
+func (p *stagedPipeline) waitForDone(ctx context.Context) {
+	select {
+	case <-p.doneCh:
+	case <-p.pipeCtx.Done():
+	case <-ctx.Done():
+	}
 }
 
 func (p *stagedPipeline) pendingCount() int {
@@ -763,6 +752,12 @@ func (p *stagedPipeline) setInitialState(stagingBytes int64, outstanding, pendin
 	p.stagingBytes = stagingBytes
 	p.outstanding = outstanding
 	p.pending = pending
+	if pending <= 0 && !p.doneOnce {
+		// Nothing to produce (for example every slice is already completed), so
+		// waitForDone must not block on a channel that nobody will close.
+		p.doneOnce = true
+		close(p.doneCh)
+	}
 	p.mu.Unlock()
 }
 
