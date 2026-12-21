@@ -127,7 +127,7 @@ jobs:
           fi
           latest_args=(--latest)
           if [ "$MARK_LATEST" != "true" ]; then
-            latest_args=()
+            latest_args=(--latest=false)
           fi
           gh release create "$VERSION" dist/boltdump.exe dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
