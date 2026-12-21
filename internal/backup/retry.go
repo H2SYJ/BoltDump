@@ -59,8 +59,23 @@ func (s *Service) stream(ctx context.Context, db, table string, rng *clickhouse.
 // Each attempt owns a fresh .part file. The caller checkpoints the gap or
 // successful result under the same lock used for sibling day completions.
 func retryable(err error) bool {
+	if err == nil {
+		return false
+	}
 	if errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) || errors.Is(err, io.ErrShortWrite) {
 		return false
+	}
+	// A staging artifact that cannot be trusted (missing/wrong size/digest
+	// mismatch) re-runs the query on the next attempt instead of copying bad
+	// data again.
+	if errors.Is(err, errStagingInvalid) {
+		return true
+	}
+	// Destination copy/commit failures (network drop, interrupted transfer)
+	// retry from the local staging file without re-querying ClickHouse.
+	var copyErr *copyFailure
+	if errors.As(err, &copyErr) {
+		return true
 	}
 	var broken *clickhouse.StreamBreak
 	return errors.As(err, &broken)
@@ -79,7 +94,7 @@ func unitLogLabel(table, day, rangeFrom, rangeTo string) string {
 	return table + " 整表"
 }
 
-func (s *Service) retryUnit(ctx context.Context, id, table, day, rangeFrom, rangeTo string, attempt func() error) (*model.ExportGap, error) {
+func (s *Service) retryUnit(ctx context.Context, id, table, day, rangeFrom, rangeTo string, metrics *model.UnitMetrics, attempt func() error) (*model.ExportGap, error) {
 	delays := [...]time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
 	if len(s.RetryDelays) > 0 {
 		delays = [...]time.Duration{0, 0, 0}
@@ -92,6 +107,9 @@ func (s *Service) retryUnit(ctx context.Context, id, table, day, rangeFrom, rang
 	for n := 1; ; n++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if metrics != nil && n > 1 {
+			metrics.Retries++
 		}
 		err := attempt()
 		if err == nil || !retryable(err) || ctx.Err() != nil {
@@ -108,7 +126,11 @@ func (s *Service) retryUnit(ctx context.Context, id, table, day, rangeFrom, rang
 		s.manifest.Lock()
 		s.emit(Progress{ID: id, Table: table, Retry: &retry})
 		s.manifest.Unlock()
+		waitStart := time.Now()
 		err = wait(ctx, delay)
+		if metrics != nil {
+			metrics.RetryWaitMs += time.Since(waitStart).Milliseconds()
+		}
 		s.manifest.Lock()
 		s.emit(Progress{ID: id, Table: table, Retry: &Retry{ExportGap: unit}})
 		s.manifest.Unlock()

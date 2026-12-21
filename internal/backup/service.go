@@ -36,6 +36,12 @@ type Progress struct {
 	Verify  *VerifySnapshot
 	Retry   *Retry // zero Next removes the unit from the waiting list
 	Gap     *model.ExportGap
+	// Stage/StagingDir describe where the unit currently is when a local
+	// staging directory is in use (查询到本地 / 复制到 NAS / 写入本地目标).
+	Stage      string
+	StagingDir string
+	// Unit carries a finished unit's stage metrics for live aggregation.
+	Unit *model.UnitMetrics
 }
 
 type ProgressFunc func(Progress)
@@ -56,6 +62,23 @@ type Service struct {
 	manifest    sync.Mutex
 	verifyMu    sync.Mutex
 	lastVerify  *VerifyStats
+
+	// Staging settings. A network share destination routes each unit through
+	// a local staging file (query -> local .part -> copy -> verify -> commit)
+	// so slow NAS writes never hold ClickHouse streaming, and a copy failure
+	// retries/continues from the staged file without re-querying.
+	StagingDir     string
+	BufferSize     int64
+	LocalStateDir  string
+	ForceStaging   bool
+	MinStagingFree uint64
+	FreeSpace      func(string) (uint64, error)
+	OpenFile       func(string, int, os.FileMode) (ExportFile, error)
+	NetworkCheck   func(string) bool
+	ManifestHook   func(model.BackupManifest) error
+	staged         bool
+	manifestMu     sync.Mutex
+	manifestWrites int
 }
 
 func NewService(store *storage.Store, source clickhouse.Source, origin string, progress ProgressFunc) *Service {
@@ -101,6 +124,13 @@ func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model
 	if err != nil {
 		return model.BackupManifest{}, err
 	}
+	staged := s.isStagedDest(request.Destination)
+	if staged {
+		if _, err := s.preflightStaging(); err != nil {
+			return model.BackupManifest{}, err
+		}
+	}
+	s.staged = staged
 	s.TablesLock()
 	defer s.TablesUnlock()
 	request.ID = s.NewVersion
@@ -127,11 +157,16 @@ func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model
 		return model.BackupManifest{}, err
 	}
 	defer release()
-	s.taskLog().Infof(module, "开始备份 %s：%d 张表 -> %s（任务 %s）", request.Database, len(request.Tables), request.Destination, request.ID)
+	stageNote := "写入本地目标"
+	if staged {
+		stageNote = "经本地中转目录 " + s.stagingRoot() + " 复制到目标"
+	}
+	s.taskLog().Infof(module, "开始备份 %s：%d 张表 -> %s（任务 %s，%s）", request.Database, len(request.Tables), request.Destination, request.ID, stageNote)
+	s.emit(Progress{ID: request.ID, Status: model.BackupRunning, Stage: StagePrepare, StagingDir: s.progressStagingDir(), Message: "准备备份"})
 	manifest := model.BackupManifest{
 		Version: 1, ID: request.ID, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 		Database: request.Database, Source: s.Source.Name(), Origin: s.origin, Destination: request.Destination,
-		DateRange: request.DateRange, Status: model.BackupRunning,
+		DateRange: request.DateRange, Status: model.BackupRunning, Staged: staged,
 		Tables: make([]model.TableManifest, 0, len(request.Tables)),
 	}
 	if request.DateRange.Enabled() {
@@ -149,7 +184,7 @@ func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model
 	if err := store.CreateBackup(manifest.ID); err != nil {
 		return manifest, err
 	}
-	if err := store.SaveManifest(manifest); err != nil {
+	if _, err := s.persistManifest(store, manifest); err != nil {
 		return manifest, err
 	}
 	return s.run(ctx, store, manifest, nil)
@@ -173,6 +208,12 @@ func (s *Service) Resume(ctx context.Context, destination, id string) (model.Bac
 	if err != nil {
 		return manifest, err
 	}
+	if manifest.Staged {
+		if _, err := s.preflightStaging(); err != nil {
+			return manifest, err
+		}
+	}
+	s.staged = manifest.Staged
 	if manifest.Origin == "" {
 		return manifest, errors.New("清单缺少原连接身份，不能续接；请新建备份")
 	}
@@ -207,11 +248,12 @@ func (s *Service) Resume(ctx context.Context, destination, id string) (model.Bac
 		}
 		return manifest, err
 	}
-	s.taskLog().Infof(module, "任务 %s · 续接备份 %s：%d 张表 -> %s", manifest.ID, manifest.Database, len(manifest.Tables), manifest.Destination)
+	s.taskLog().Infof(module, "任务 %s · 续接备份 %s：%d 张表 -> %s%s", manifest.ID, manifest.Database, len(manifest.Tables), manifest.Destination, stagedNote(manifest.Staged))
+	s.emit(Progress{ID: manifest.ID, Status: model.BackupRunning, Stage: StagePrepare, StagingDir: s.progressStagingDir(), Message: "续接备份"})
 	manifest.Status = model.BackupRunning
 	manifest.Error = ""
 	manifest.UpdatedAt = time.Now().UTC()
-	if err := store.SaveManifest(manifest); err != nil {
+	if _, err := s.persistManifest(store, manifest); err != nil {
 		return manifest, err
 	}
 	return s.run(ctx, store, manifest, verifyRes)
@@ -291,9 +333,28 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 					done++
 					continue
 				}
+				if s.staged && slice.Stage == model.StageStaged && s.stagingArtifactOK(manifest.ID, table.Name, slice.Day, slice.StagingPath, slice.StagingBytes, slice.Digest) {
+					// A complete local staging file survives interruption and
+					// restart: keep its metadata so the next attempt only copies
+					// to the destination and never re-queries ClickHouse.
+					slice.Status = model.TablePending
+					slice.Days = nil
+					continue
+				}
+				if slice.StagingPath != "" {
+					if abs, err := s.resolveStagingRel(slice.StagingPath); err == nil {
+						_ = os.Remove(abs)
+					}
+				}
 				slice.Status = model.TablePending
+				slice.Stage = ""
+				slice.StagingPath = ""
+				slice.StagingBytes = 0
+				slice.StagingRows = 0
+				slice.ConfirmedBytes = 0
 				slice.Digest = ""
 				slice.Days = nil
+				slice.Metrics = nil
 				if table.Layout == model.DayLayout && slice.Day != "" {
 					if err := removeDayFile(store, manifest.ID, table.Name, slice.Day); err != nil {
 						return s.failed(store, manifest, table, fmt.Errorf("clean day file for %s day %s: %w", table.Name, slice.Day, err))
@@ -302,7 +363,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			}
 		}
 		manifest.UpdatedAt = time.Now().UTC()
-		if err := store.SaveManifest(manifest); err != nil {
+		if _, err := s.persistManifest(store, manifest); err != nil {
 			return s.interrupted(ctx, store, manifest, fmt.Errorf("persist slice plan: %w", err))
 		}
 	}
@@ -319,9 +380,9 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		table.StartedAt = time.Now().UTC()
 		table.Error = ""
 		manifest.UpdatedAt = time.Now().UTC()
-		if err := store.SaveManifest(manifest); err != nil {
-			return s.interrupted(ctx, store, manifest, fmt.Errorf("persist table state for %s: %w", table.Name, err))
-		}
+		// No per-table state manifest write: the in-memory state drives
+		// progress and a resume re-derives pending work from the last
+		// checkpoint, saving one destination metadata write per table.
 		s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: done, Total: total, Message: "正在读取 ClickHouse"})
 
 		createSQL, err := s.Source.CreateStatement(ctx, manifest.Database, table.Name)
@@ -331,6 +392,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		table.CreateSQL = createSQL
 
 		var exportErr error
+		var wholeMetrics *model.UnitMetrics
 		if split {
 			exportErr = s.exportSliced(ctx, store, &manifest, table, &done, total)
 		} else {
@@ -339,27 +401,49 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 				rangeFrom = manifest.DateRange.From.UTC().Format("2006-01-02")
 				rangeTo = manifest.DateRange.To.UTC().Format("2006-01-02")
 			}
+			wholeMetrics = newUnitMetrics(table.Name, "", rangeFrom, rangeTo)
+			wholeMetrics.StagingUsed = s.staged
 			var gap *model.ExportGap
-			gap, exportErr = s.retryUnit(ctx, manifest.ID, table.Name, "", rangeFrom, rangeTo, func() error { return s.exportWhole(ctx, store, &manifest, table) })
+			gap, exportErr = s.retryUnit(ctx, manifest.ID, table.Name, "", rangeFrom, rangeTo, wholeMetrics, func() error {
+				return s.exportWhole(ctx, store, &manifest, table, wholeMetrics)
+			})
 			if gap != nil {
+				finalizeUnitMetrics(wholeMetrics, "gap", nil)
+				wholeMetrics.Error = gap.Reason
+				table.Metrics = wholeMetrics
 				s.recordGap(&manifest, gap)
 				table.Status, table.Error = model.TableFailed, gap.Reason
-				if err := store.SaveManifest(manifest); err != nil {
+				manifest.UpdatedAt = time.Now().UTC()
+				if _, err := s.persistManifest(store, manifest); err != nil {
 					return manifest, err
 				}
+				s.logUnitMetrics(manifest.ID, table.Name, "", wholeMetrics)
+				s.emitUnitMetrics(manifest.ID, table.Name, wholeMetrics, done, total, "缺口已记录")
 				continue
 			}
 			if exportErr == nil {
 				done++
 				if clearGap(&manifest, table.Name, "") {
 					manifest.UpdatedAt = time.Now().UTC()
-					if err := store.SaveManifest(manifest); err != nil {
+					dur, err := s.persistManifest(store, manifest)
+					if err != nil {
 						return manifest, err
 					}
+					wholeMetrics.ManifestMs += dur.Milliseconds()
+					table.Metrics = wholeMetrics
 				}
+				finalizeUnitMetrics(wholeMetrics, "completed", nil)
+				table.Metrics = wholeMetrics
+				s.logUnitMetrics(manifest.ID, table.Name, "", wholeMetrics)
+				s.emitUnitMetrics(manifest.ID, table.Name, wholeMetrics, done, total, "已校验并保存")
 			}
 		}
 		if exportErr != nil {
+			if wholeMetrics != nil {
+				finalizeUnitMetrics(wholeMetrics, "failed", exportErr)
+				table.Metrics = wholeMetrics
+				s.logUnitMetrics(manifest.ID, table.Name, "", wholeMetrics)
+			}
 			if errors.Is(exportErr, context.Canceled) || errors.Is(exportErr, context.DeadlineExceeded) || ctx.Err() != nil {
 				return s.interrupted(ctx, store, manifest, exportErr)
 			}
@@ -377,7 +461,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		manifest.Status = model.BackupFailed
 		manifest.UpdatedAt = time.Now().UTC()
 		manifest.Error = err.Error()
-		if saveErr := store.SaveManifest(manifest); saveErr != nil {
+		if _, saveErr := s.persistManifest(store, manifest); saveErr != nil {
 			return manifest, saveErr
 		}
 		s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Done: done, Total: total, Message: manifest.Error})
@@ -388,8 +472,11 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 	manifest.Status = model.BackupCompleted
 	manifest.UpdatedAt = time.Now().UTC()
 	manifest.Error = ""
-	if err := store.SaveManifest(manifest); err != nil {
+	if _, err := s.persistManifest(store, manifest); err != nil {
 		return manifest, err
+	}
+	if manifest.Staged {
+		s.cleanupStagingBackupDir(manifest.ID)
 	}
 	s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Done: done, Total: total, Message: "备份完成"})
 	var totalRows, totalBytes int64
@@ -459,17 +546,11 @@ func (s *Service) sliceDigestOK(store *storage.Store, id string, table *model.Ta
 	return false
 }
 
-// exportWhole is the unsplit path: one query streams the whole range into a
-// single .part file which is committed under the table's final name.
-func (s *Service) exportWhole(ctx context.Context, store *storage.Store, manifest *model.BackupManifest, table *model.TableManifest) error {
-	partPath := store.TablePartPath(manifest.ID, table.Name)
-	if err := os.Remove(partPath); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	part, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("open partial table file: %w", err)
-	}
+// exportWhole is the unsplit path: query streams the whole range into either
+// a local staging file (network destination) or a direct local .part file,
+// then commits/copies atomically under the table's final name.
+func (s *Service) exportWhole(ctx context.Context, store *storage.Store, manifest *model.BackupManifest, table *model.TableManifest, metrics *model.UnitMetrics) error {
+	staged := s.staged
 	var dateRange *clickhouse.DateRange
 	if manifest.DateRange.Enabled() {
 		// Even the unsplit path interprets the day bounds in the column's own
@@ -477,45 +558,135 @@ func (s *Service) exportWhole(ctx context.Context, store *storage.Store, manifes
 		// are the same whether the data lands in one file or per-day files.
 		dc, dcErr := s.Source.DateColumn(ctx, manifest.Database, table.Name, manifest.DateRange.Column)
 		if dcErr != nil {
-			_ = part.Close()
-			_ = os.Remove(partPath)
 			return fmt.Errorf("resolve date column for %s: %w", table.Name, dcErr)
 		}
 		dateRange = toClickHouseRange(manifest.DateRange, dc)
 	}
-	h := sha256.New()
-	rows, bytes, exportErr := s.stream(ctx, manifest.Database, table.Name, dateRange, io.MultiWriter(part, h))
-	if exportErr == nil {
-		exportErr = part.Sync()
-	}
-	closeErr := part.Close()
-	if exportErr == nil {
-		exportErr = closeErr
-	}
-	if exportErr != nil {
-		_ = os.Remove(partPath)
-		return fmt.Errorf("export %s: %w", table.Name, exportErr)
-	}
 	finalPath := store.TablePath(manifest.ID, table.Name)
-	if err := os.Rename(partPath, finalPath); err != nil {
-		return fmt.Errorf("commit table %s: %w", table.Name, err)
+	finalRel := filepath.ToSlash(filepath.Join("tables", storage.SafePart(table.Name)+".jsonl"))
+	var digest string
+	var rows, bytes int64
+	streamFn := func(dst io.Writer) (int64, int64, error) {
+		return s.stream(ctx, manifest.Database, table.Name, dateRange, dst)
 	}
-	table.DataFile = filepath.ToSlash(filepath.Join("tables", storage.SafePart(table.Name)+".jsonl"))
-	table.Digest = hex.EncodeToString(h.Sum(nil))
+	if staged {
+		stagedReady := table.Stage == model.StageStaged && s.stagingArtifactOK(manifest.ID, table.Name, "", table.StagingPath, table.StagingBytes, table.Digest)
+		if !stagedReady {
+			if table.StagingPath != "" {
+				if abs, err := s.resolveStagingRel(table.StagingPath); err == nil {
+					_ = os.Remove(abs)
+				}
+			}
+			rel := stagingRelPath(manifest.ID, table.Name, "")
+			abs, err := s.resolveStagingRel(rel)
+			if err != nil {
+				return err
+			}
+			s.emitStage(manifest.ID, table.Name, "", StageQueryToLocal, metrics, "整表导出 "+table.Name+" 写入本地中转")
+			res, err := s.writeUnitFile(ctx, abs, metrics, streamFn)
+			if err != nil {
+				return fmt.Errorf("export %s: %w", table.Name, err)
+			}
+			s.manifest.Lock()
+			table.Stage = model.StageStaged
+			table.StagingPath = rel
+			table.StagingBytes = res.bytes
+			table.StagingRows = res.rows
+			table.ConfirmedBytes = 0
+			table.Digest = res.digest
+			table.LastStageAt = time.Now().UTC()
+			manifest.UpdatedAt = time.Now().UTC()
+			dur, saveErr := s.persistManifest(store, *manifest)
+			s.manifest.Unlock()
+			if metrics != nil {
+				metrics.ManifestMs += dur.Milliseconds()
+			}
+			if saveErr != nil {
+				return fmt.Errorf("persist staged table %s: %w", table.Name, saveErr)
+			}
+		}
+		stagingAbs, err := s.resolveStagingRel(table.StagingPath)
+		if err != nil {
+			return err
+		}
+		s.emitStage(manifest.ID, table.Name, "", StageCopyToNAS, metrics, "整表 "+table.Name+" 复制到目标")
+		partPath := store.TablePartPath(manifest.ID, table.Name)
+		if err := s.copyStagingToTarget(ctx, stagingAbs, partPath, finalPath, table.StagingBytes, table.Digest, metrics, func() {
+			s.emitStage(manifest.ID, table.Name, "", StageCommit, metrics, "整表 "+table.Name+" 提交确认")
+		}); err != nil {
+			if errors.Is(err, errStagingInvalid) {
+				s.discardWholeStaging(manifest, store, table)
+				return fmt.Errorf("staging artifact for %s is invalid: %w", table.Name, err)
+			}
+			return fmt.Errorf("copy %s to destination: %w", table.Name, err)
+		}
+		rows, bytes, digest = table.StagingRows, table.StagingBytes, table.Digest
+	} else {
+		s.emitStage(manifest.ID, table.Name, "", StageWriteLocal, metrics, "整表导出 "+table.Name+" 写入本地目标")
+		partPath := store.TablePartPath(manifest.ID, table.Name)
+		res, err := s.writeUnitFile(ctx, partPath, metrics, streamFn)
+		if err != nil {
+			return fmt.Errorf("export %s: %w", table.Name, err)
+		}
+		s.emitStage(manifest.ID, table.Name, "", StageCommit, metrics, "整表 "+table.Name+" 提交确认")
+		if err := s.commitLocalUnit(partPath, finalPath, res.bytes, metrics); err != nil {
+			return fmt.Errorf("commit table %s: %w", table.Name, err)
+		}
+		rows, bytes, digest = res.rows, res.bytes, res.digest
+	}
+	if metrics != nil {
+		metrics.Rows, metrics.Bytes = rows, bytes
+	}
+	s.manifest.Lock()
+	table.DataFile = finalRel
+	table.Digest = digest
 	table.Rows, table.Bytes = rows, bytes
 	table.Status = model.TableCompleted
 	table.CompletedAt = time.Now().UTC()
+	if staged {
+		table.Stage = model.StageCommitted
+		table.ConfirmedBytes = bytes
+		table.LastStageAt = table.CompletedAt
+	}
 	manifest.UpdatedAt = time.Now().UTC()
+	if metrics != nil {
+		finalizeUnitMetrics(metrics, "completed", nil)
+		table.Metrics = metrics
+	}
+	dur, saveErr := s.persistManifest(store, *manifest)
+	if saveErr != nil {
+		table.Status = model.TableFailed
+		if staged {
+			// Keep the verified staging metadata so resume copies the existing
+			// artifact without re-querying ClickHouse.
+			table.Stage = model.StageStaged
+			table.ConfirmedBytes = 0
+		}
+		s.manifest.Unlock()
+		return fmt.Errorf("persist completed table %s: %w", table.Name, saveErr)
+	}
+	if metrics != nil {
+		metrics.ManifestMs += dur.Milliseconds()
+		finalizeUnitMetrics(metrics, "completed", nil)
+		table.Metrics = metrics
+	}
+	stagingPath := table.StagingPath
+	s.manifest.Unlock()
+	if staged && stagingPath != "" {
+		if abs, err := s.resolveStagingRel(stagingPath); err == nil {
+			s.cleanupStagingFile(abs)
+		}
+	}
 	s.taskLog().Debugf(module, "任务 %s · 整表导出完成 %s：%d 行 / %s，耗时 %s", manifest.ID, table.Name, rows, humanBytes(bytes), table.CompletedAt.Sub(table.StartedAt).Round(time.Millisecond))
-	return store.SaveManifest(*manifest)
+	return nil
 }
 
 // exportSliced runs a table's pending day slices concurrently (bounded by
 // Split.Concurrency), then commits the table. Each day slice already wrote
-// its final YYYY-MM-DD.jsonl file while streaming, so committing the table
-// only records them. A completed day persists its digest in the manifest
-// after every commit, so an interruption loses at most the days still in
-// flight.
+// its final YYYY-MM-DD.jsonl file (directly or via staging) while streaming,
+// so committing the table only records them. Only completion/gap checkpoints
+// write the destination manifest: per-slice start states stay in memory,
+// cutting destination metadata operations without losing per-day recovery.
 func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manifest *model.BackupManifest, table *model.TableManifest, done *int, total int) error {
 	dc, err := s.Source.DateColumn(ctx, manifest.Database, table.Name, manifest.DateRange.Column)
 	if err != nil {
@@ -551,27 +722,32 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 		slice.Status = model.TableInProgress
 		slice.StartedAt = time.Now().UTC()
 		manifest.UpdatedAt = time.Now().UTC()
-		saveErr := store.SaveManifest(*manifest)
 		s.manifest.Unlock()
-		if saveErr != nil {
-			s.manifest.Lock()
-			slice.Status = model.TablePending
-			s.manifest.Unlock()
-			setErr(fmt.Errorf("persist slice %d state: %w", slice.Index, saveErr))
-			break
-		}
 		wg.Add(1)
+		entered := make(chan struct{})
+		var enteredOnce sync.Once
+		markEntered := func() { enteredOnce.Do(func() { close(entered) }) }
 		go func(slice *model.SliceManifest) {
 			defer wg.Done()
+			defer markEntered()
+			metrics := newUnitMetrics(table.Name, slice.Day, "", "")
+			metrics.StagingUsed = s.staged
 			var res *sliceExport
-			gap, err := s.retryUnit(ctx, manifest.ID, table.Name, slice.Day, "", "", func() error {
+			gap, err := s.retryUnit(ctx, manifest.ID, table.Name, slice.Day, "", "", metrics, func() error {
 				// Hold a concurrency slot only for the actual export attempt:
 				// a unit waiting between retries must not stall other days.
+				queueStart := time.Now()
 				select {
 				case sem <- struct{}{}:
+					// Signal the launcher once the first slot is held so
+					// slice attempts start in deterministic plan order even
+					// with a narrow concurrency window.
+					markEntered()
 				case <-ctx.Done():
+					markEntered()
 					return ctx.Err()
 				}
+				metrics.QueueWaitMs += time.Since(queueStart).Milliseconds()
 				defer func() { <-sem }()
 				if err := ctx.Err(); err != nil {
 					return err
@@ -583,7 +759,7 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 					return stopped
 				}
 				var exportErr error
-				res, exportErr = s.exportDay(ctx, store, manifest, table.Name, *slice, dc)
+				res, exportErr = s.exportDay(ctx, store, manifest, table.Name, slice, dc, metrics)
 				if exportErr != nil && !retryable(exportErr) {
 					errMu.Lock()
 					if firstErr == nil {
@@ -593,40 +769,94 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 				}
 				return exportErr
 			})
-			s.manifest.Lock()
-			defer s.manifest.Unlock()
 			if err != nil {
+				s.manifest.Lock()
 				slice.Status = model.TablePending
+				finalizeUnitMetrics(metrics, "failed", err)
+				slice.Metrics = metrics
+				doneNow := *done
+				s.manifest.Unlock()
 				setErr(err)
+				s.logUnitMetrics(manifest.ID, table.Name, slice.Day, metrics)
+				s.emitUnitMetrics(manifest.ID, table.Name, metrics, doneNow, total, "导出失败")
 				return
 			}
 			if gap != nil {
+				s.manifest.Lock()
 				slice.Status = model.TableFailed
+				finalizeUnitMetrics(metrics, "gap", nil)
+				metrics.Error = gap.Reason
+				slice.Metrics = metrics
 				s.recordGap(manifest, gap)
-				if err := store.SaveManifest(*manifest); err != nil {
-					setErr(fmt.Errorf("persist gap %s: %w", slice.Day, err))
+				manifest.UpdatedAt = time.Now().UTC()
+				dur, saveErr := s.persistManifest(store, *manifest)
+				if saveErr != nil {
+					setErr(fmt.Errorf("persist gap %s: %w", slice.Day, saveErr))
+				} else {
+					metrics.ManifestMs += dur.Milliseconds()
+					finalizeUnitMetrics(metrics, "gap", nil)
+					metrics.Error = gap.Reason
+					slice.Metrics = metrics
 				}
+				doneNow := *done
+				s.manifest.Unlock()
+				s.logUnitMetrics(manifest.ID, table.Name, slice.Day, metrics)
+				s.emitUnitMetrics(manifest.ID, table.Name, metrics, doneNow, total, "缺口已记录")
 				return
 			}
+			s.manifest.Lock()
 			slice.Rows, slice.Bytes, slice.Digest = res.rows, res.bytes, res.digest
 			slice.Days = res.days
 			slice.Status = model.TableCompleted
 			slice.CompletedAt = time.Now().UTC()
+			if s.staged {
+				slice.Stage = model.StageCommitted
+				slice.ConfirmedBytes = res.bytes
+				slice.LastStageAt = slice.CompletedAt
+			}
 			clearGap(manifest, table.Name, slice.Day)
 			manifest.UpdatedAt = time.Now().UTC()
-			if err := store.SaveManifest(*manifest); err != nil {
-				// The slice file is committed but its completion state is not,
-				// so resume re-exports this slice rather than trusting it.
+			finalizeUnitMetrics(metrics, "completed", nil)
+			slice.Metrics = metrics
+			dur, saveErr := s.persistManifest(store, *manifest)
+			if saveErr != nil {
+				// The day file is committed but its completion state is not.
+				// For staged targets keep the staging metadata so resume only
+				// retries the copy and completion checkpoint, not the query.
 				slice.Status = model.TablePending
-				setErr(fmt.Errorf("persist slice %d state: %w", slice.Index, err))
+				slice.Days = nil
+				if s.staged {
+					slice.Stage = model.StageStaged
+					slice.ConfirmedBytes = 0
+				} else {
+					slice.Digest = ""
+				}
+				finalizeUnitMetrics(metrics, "failed", saveErr)
+				slice.Metrics = metrics
+				s.manifest.Unlock()
+				setErr(fmt.Errorf("persist slice %d state: %w", slice.Index, saveErr))
+				s.logUnitMetrics(manifest.ID, table.Name, slice.Day, metrics)
 				return
 			}
+			metrics.ManifestMs += dur.Milliseconds()
+			finalizeUnitMetrics(metrics, "completed", nil)
+			slice.Metrics = metrics
+			sliceIndex := slice.Index
+			doneNow := *done
 			*done++
+			s.manifest.Unlock()
+			if s.staged && res.stagingAbs != "" {
+				s.cleanupStagingFile(res.stagingAbs)
+			}
+			s.logUnitMetrics(manifest.ID, table.Name, slice.Day, metrics)
+			s.emitUnitMetrics(manifest.ID, table.Name, metrics, doneNow, total, fmt.Sprintf("第 %d/%d 天（%s）已导出", sliceIndex+1, len(table.Slices), slice.Day))
 			s.taskLog().Debugf(module, "任务 %s · 按天导出完成 %s 第 %d/%d 天 %s：%d 行 / %s，耗时 %s", manifest.ID,
-				table.Name, slice.Index+1, len(table.Slices), slice.Day, res.rows, humanBytes(res.bytes), slice.CompletedAt.Sub(slice.StartedAt).Round(time.Millisecond))
-			s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: *done, Total: total,
-				Message: fmt.Sprintf("第 %d/%d 天（%s）已导出", slice.Index+1, len(table.Slices), slice.Day)})
+				table.Name, sliceIndex+1, len(table.Slices), slice.Day, res.rows, humanBytes(res.bytes), slice.CompletedAt.Sub(slice.StartedAt).Round(time.Millisecond))
 		}(slice)
+		// Wait until this slice either holds a concurrency slot or has given
+		// up before launching the next one: slots are handed out in plan
+		// order, while the next slices still run concurrently up to the limit.
+		<-entered
 	}
 	wg.Wait()
 	if firstErr != nil {
@@ -639,62 +869,163 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 		if slice.Status != model.TableCompleted {
 			table.Status = model.TableFailed
 			table.Error = "存在未完成日期，可手动续接"
-			return store.SaveManifest(*manifest)
+			manifest.UpdatedAt = time.Now().UTC()
+			_, err := s.persistManifest(store, *manifest)
+			return err
 		}
 	}
 	return s.finalizeDayTable(store, manifest, table)
 }
 
 // sliceExport is one day slice's export outcome. days carries the single
-// committed day file entry (kept as a list for restore planning).
+// committed day file entry (kept as a list for restore planning). stagingAbs
+// names the local staging file to delete only after the completion checkpoint
+// has persisted.
 type sliceExport struct {
-	rows   int64
-	bytes  int64
-	digest string
-	days   []model.DateFile
+	rows       int64
+	bytes      int64
+	digest     string
+	days       []model.DateFile
+	stagingAbs string
 }
 
-// exportDay streams one day window through the source into a single
-// .part file which is committed under the day name (YYYY-MM-DD.jsonl).
-// Every row of that day lives in this one file — the resumption unit is
-// the whole day, so a re-export deletes it first and rewrites it whole.
-func (s *Service) exportDay(ctx context.Context, store *storage.Store, manifest *model.BackupManifest, table string, slice model.SliceManifest, dc *clickhouse.DateColumn) (*sliceExport, error) {
+// discardStagingSlice clears slice staging metadata and removes the local
+// artifact so a retry re-runs the day query instead of copying invalid data.
+func (s *Service) discardStagingSlice(manifest *model.BackupManifest, slice *model.SliceManifest) {
+	s.manifest.Lock()
+	rel := slice.StagingPath
+	slice.Stage = ""
+	slice.StagingPath = ""
+	slice.StagingBytes = 0
+	slice.StagingRows = 0
+	slice.ConfirmedBytes = 0
+	slice.Digest = ""
+	slice.Days = nil
+	slice.Rows, slice.Bytes = 0, 0
+	manifest.UpdatedAt = time.Now().UTC()
+	s.manifest.Unlock()
+	if rel != "" {
+		if abs, err := s.resolveStagingRel(rel); err == nil {
+			s.cleanupStagingFile(abs)
+		}
+	}
+}
+
+func (s *Service) discardWholeStaging(manifest *model.BackupManifest, store *storage.Store, table *model.TableManifest) {
+	s.manifest.Lock()
+	rel := table.StagingPath
+	table.Stage = ""
+	table.StagingPath = ""
+	table.StagingBytes = 0
+	table.StagingRows = 0
+	table.ConfirmedBytes = 0
+	table.Digest = ""
+	manifest.UpdatedAt = time.Now().UTC()
+	s.manifest.Unlock()
+	if rel != "" {
+		if abs, err := s.resolveStagingRel(rel); err == nil {
+			s.cleanupStagingFile(abs)
+		}
+	}
+}
+
+// exportDay exports one day window: for a network destination it writes a
+// complete local staging file and checkpoints that metadata, then copies the
+// staging file to the destination, verifies digest/bytes and atomically
+// commits it. A retry or resume with a valid staging file skips the query
+// entirely and only performs the copy/commit stages. For local destinations
+// it streams directly into the destination .part and commits atomically.
+func (s *Service) exportDay(ctx context.Context, store *storage.Store, manifest *model.BackupManifest, table string, slice *model.SliceManifest, dc *clickhouse.DateColumn, metrics *model.UnitMetrics) (*sliceExport, error) {
 	rng := &clickhouse.DateRange{Column: manifest.DateRange.Column, From: slice.From, To: slice.To}
 	// The day bounds are already instants; Date/Date32 still need the day
 	// zone to turn them into calendar labels.
 	rng.Zone = dc.Zone
 	rng.EpochDateColumn = dc.EpochTicksPerSecond != 0
+	streamFn := func(dst io.Writer) (int64, int64, error) {
+		return s.stream(ctx, manifest.Database, table, rng, dst)
+	}
 	partPath := store.DayFilePartPath(manifest.ID, table, slice.Day)
-	if err := os.MkdirAll(filepath.Dir(partPath), 0o755); err != nil {
-		return nil, fmt.Errorf("create day directory: %w", err)
-	}
-	if err := os.Remove(partPath); err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	part, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("open partial day file: %w", err)
-	}
-	h := sha256.New()
-	rows, bytes, exportErr := s.stream(ctx, manifest.Database, table, rng, io.MultiWriter(part, h))
-	if exportErr == nil {
-		exportErr = part.Sync()
-	}
-	closeErr := part.Close()
-	if exportErr == nil {
-		exportErr = closeErr
-	}
-	if exportErr != nil {
-		_ = os.Remove(partPath)
-		return nil, fmt.Errorf("export %s day %s: %w", table, slice.Day, exportErr)
-	}
 	finalPath := store.DayFilePath(manifest.ID, table, slice.Day)
-	if err := os.Rename(partPath, finalPath); err != nil {
+	if s.staged {
+		stagedReady := slice.Stage == model.StageStaged && s.stagingArtifactOK(manifest.ID, table, slice.Day, slice.StagingPath, slice.StagingBytes, slice.Digest)
+		if !stagedReady {
+			if slice.StagingPath != "" {
+				if abs, err := s.resolveStagingRel(slice.StagingPath); err == nil {
+					_ = os.Remove(abs)
+				}
+			}
+			rel := stagingRelPath(manifest.ID, table, slice.Day)
+			abs, err := s.resolveStagingRel(rel)
+			if err != nil {
+				return nil, err
+			}
+			s.emitStage(manifest.ID, table, slice.Day, StageQueryToLocal, metrics, fmt.Sprintf("按天导出 %s %s 写入本地中转", table, slice.Day))
+			res, err := s.writeUnitFile(ctx, abs, metrics, streamFn)
+			if err != nil {
+				return nil, fmt.Errorf("export %s day %s: %w", table, slice.Day, err)
+			}
+			s.manifest.Lock()
+			slice.Status = model.TablePending
+			slice.Stage = model.StageStaged
+			slice.StagingPath = rel
+			slice.StagingBytes = res.bytes
+			slice.StagingRows = res.rows
+			slice.ConfirmedBytes = 0
+			slice.Digest = res.digest
+			slice.LastStageAt = time.Now().UTC()
+			manifest.UpdatedAt = time.Now().UTC()
+			dur, saveErr := s.persistManifest(store, *manifest)
+			s.manifest.Unlock()
+			if metrics != nil {
+				metrics.ManifestMs += dur.Milliseconds()
+			}
+			if saveErr != nil {
+				return nil, fmt.Errorf("persist staged slice %s day %s: %w", table, slice.Day, saveErr)
+			}
+			slice.Rows, slice.Bytes = res.rows, res.bytes
+		}
+		stagingAbs, err := s.resolveStagingRel(slice.StagingPath)
+		if err != nil {
+			return nil, err
+		}
+		s.emitStage(manifest.ID, table, slice.Day, StageCopyToNAS, metrics, fmt.Sprintf("按天 %s %s 复制到目标", table, slice.Day))
+		if err := s.copyStagingToTarget(ctx, stagingAbs, partPath, finalPath, slice.StagingBytes, slice.Digest, metrics, func() {
+			s.emitStage(manifest.ID, table, slice.Day, StageCommit, metrics, fmt.Sprintf("按天 %s %s 提交确认", table, slice.Day))
+		}); err != nil {
+			if errors.Is(err, errStagingInvalid) {
+				s.discardStagingSlice(manifest, slice)
+				return nil, fmt.Errorf("staging artifact for %s day %s is invalid: %w", table, slice.Day, err)
+			}
+			return nil, fmt.Errorf("copy %s day %s to destination: %w", table, slice.Day, err)
+		}
+		rows, bytes, digest := slice.StagingRows, slice.StagingBytes, slice.Digest
+		if metrics != nil {
+			metrics.Rows, metrics.Bytes = rows, bytes
+		}
+		s.manifest.Lock()
+		slice.Stage = model.StageCommitted
+		slice.ConfirmedBytes = bytes
+		slice.LastStageAt = time.Now().UTC()
+		manifest.UpdatedAt = time.Now().UTC()
+		s.manifest.Unlock()
+		return &sliceExport{rows: rows, bytes: bytes, digest: digest, stagingAbs: stagingAbs, days: []model.DateFile{{
+			Date: slice.Day, File: storage.DayFileRel(table, slice.Day), Digest: digest, Rows: rows, Bytes: bytes,
+		}}}, nil
+	}
+	s.emitStage(manifest.ID, table, slice.Day, StageWriteLocal, metrics, fmt.Sprintf("按天导出 %s %s 写入本地目标", table, slice.Day))
+	res, err := s.writeUnitFile(ctx, partPath, metrics, streamFn)
+	if err != nil {
+		return nil, fmt.Errorf("export %s day %s: %w", table, slice.Day, err)
+	}
+	s.emitStage(manifest.ID, table, slice.Day, StageCommit, metrics, fmt.Sprintf("按天 %s %s 提交确认", table, slice.Day))
+	if err := s.commitLocalUnit(partPath, finalPath, res.bytes, metrics); err != nil {
 		return nil, fmt.Errorf("commit %s day %s: %w", table, slice.Day, err)
 	}
-	digest := hex.EncodeToString(h.Sum(nil))
-	return &sliceExport{rows: rows, bytes: bytes, digest: digest, days: []model.DateFile{
-		{Date: slice.Day, File: storage.DayFileRel(table, slice.Day), Digest: digest, Rows: rows, Bytes: bytes},
+	if metrics != nil {
+		metrics.Rows, metrics.Bytes = res.rows, res.bytes
+	}
+	return &sliceExport{rows: res.rows, bytes: res.bytes, digest: res.digest, days: []model.DateFile{
+		{Date: slice.Day, File: storage.DayFileRel(table, slice.Day), Digest: res.digest, Rows: res.rows, Bytes: res.bytes},
 	}}, nil
 }
 
@@ -732,7 +1063,7 @@ func (s *Service) finalizeDayTable(store *storage.Store, manifest *model.BackupM
 	manifest.UpdatedAt = time.Now().UTC()
 	s.taskLog().Debugf(module, "任务 %s · 按天导出完成 %s：%d 个日期文件 / %d 行 / %s，耗时 %s", manifest.ID,
 		table.Name, len(files), rows, humanBytes(bytes), table.CompletedAt.Sub(table.StartedAt).Round(time.Millisecond))
-	if err := store.SaveManifest(*manifest); err != nil {
+	if _, err := s.persistManifest(store, *manifest); err != nil {
 		return fmt.Errorf("persist completed table %s: %w", table.Name, err)
 	}
 	return nil
@@ -783,7 +1114,7 @@ func (s *Service) interrupted(ctx context.Context, store *storage.Store, manifes
 		manifest.Error = "任务中断，可续接：" + err.Error()
 	}
 	manifest.UpdatedAt = time.Now().UTC()
-	_ = store.SaveManifest(manifest)
+	_, _ = s.persistManifest(store, manifest)
 	s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Message: manifest.Error})
 	s.taskLog().Warnf(module, "备份中断（任务 %s）：%s", manifest.ID, clickhouse.SafeReason(manifest.Error))
 	return manifest, err
@@ -795,7 +1126,7 @@ func (s *Service) failed(store *storage.Store, manifest model.BackupManifest, ta
 	manifest.Status = model.BackupFailed
 	manifest.Error = err.Error()
 	manifest.UpdatedAt = time.Now().UTC()
-	_ = store.SaveManifest(manifest)
+	_, _ = s.persistManifest(store, manifest)
 	s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Message: err.Error()})
 	s.taskLog().Errorf(module, "备份失败（任务 %s）表 %s：%s", manifest.ID, table.Name, clickhouse.SafeReason(err.Error()))
 	return manifest, err

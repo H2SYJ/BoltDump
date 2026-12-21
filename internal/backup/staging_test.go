@@ -1,0 +1,721 @@
+package backup
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/H2SYJ/BoltDump/internal/clickhouse"
+	"github.com/H2SYJ/BoltDump/internal/model"
+	"github.com/H2SYJ/BoltDump/internal/storage"
+)
+
+func fastStagedService(source clickhouse.Source, stagingDir string, recorder *progressRecorder) *Service {
+	var progress ProgressFunc
+	if recorder != nil {
+		progress = recorder.record
+	}
+	svc := NewService(nil, source, "test-origin", progress)
+	svc.StagingDir = stagingDir
+	svc.RetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	svc.wait = func(ctx context.Context, _ time.Duration) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+			return nil
+		}
+	}
+	return svc
+}
+
+type progressRecorder struct {
+	mu     sync.Mutex
+	events []Progress
+}
+
+func (p *progressRecorder) record(pr Progress) {
+	p.mu.Lock()
+	p.events = append(p.events, pr)
+	p.mu.Unlock()
+}
+
+func (p *progressRecorder) stages() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []string
+	for _, ev := range p.events {
+		if ev.Stage != "" && (len(out) == 0 || out[len(out)-1] != ev.Stage) {
+			out = append(out, ev.Stage)
+		}
+	}
+	return out
+}
+
+func (p *progressRecorder) hasStage(stage, table, day string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, ev := range p.events {
+		if ev.Stage == stage && ev.Table == table && (day == "" || strings.Contains(ev.Message, day)) {
+			return true
+		}
+	}
+	return false
+}
+
+type partialFailFile struct {
+	*os.File
+	failed bool
+}
+
+func (f *partialFailFile) Write(p []byte) (int, error) {
+	if !f.failed {
+		f.failed = true
+		n := len(p) / 2
+		if n > 0 {
+			_, _ = f.File.Write(p[:n])
+		}
+		return n, errors.New("connection reset by peer")
+	}
+	return f.File.Write(p)
+}
+
+// installDestFailures makes the first n opens of a destination .part file
+// return a writer that fails once mid-write, simulating an interrupted NAS
+// copy. Staging/local files are untouched.
+func installDestFailures(svc *Service, dest string, failures *int32) {
+	root := filepath.Clean(dest)
+	svc.OpenFile = func(path string, flag int, perm os.FileMode) (ExportFile, error) {
+		f, err := os.OpenFile(path, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		clean := filepath.Clean(path)
+		if strings.HasPrefix(clean, root) && strings.HasSuffix(clean, ".part") && strings.Contains(clean, string(os.PathSeparator)+"tables"+string(os.PathSeparator)) {
+			if atomic.AddInt32(failures, -1) >= 0 {
+				return &partialFailFile{File: f}, nil
+			}
+			atomic.AddInt32(failures, 1)
+		}
+		return f, nil
+	}
+}
+
+func fileDigest(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func walkFiles(t *testing.T, root string) []string {
+	t.Helper()
+	if _, err := os.Stat(root); os.IsNotExist(err) {
+		return nil
+	}
+	var files []string
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+func TestStagedDayBackupMatchesDirectOutputAndCleansStaging(t *testing.T) {
+	req := func(dest string) model.BackupRequest {
+		return model.BackupRequest{
+			Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+			Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
+		}
+	}
+	directSvc := NewService(nil, &recordingSource{}, "test-origin", nil)
+	directDest := t.TempDir()
+	directManifest, err := directSvc.Start(context.Background(), req(directDest))
+	if err != nil || directManifest.Status != model.BackupCompleted {
+		t.Fatalf("direct backup failed: %v %+v", err, directManifest)
+	}
+
+	stagingDir := t.TempDir()
+	source := &recordingSource{}
+	rec := &progressRecorder{}
+	stagedSvc := fastStagedService(source, stagingDir, rec)
+	stagedSvc.ForceStaging = true
+	stagedDest := t.TempDir()
+	stagedManifest, err := stagedSvc.Start(context.Background(), req(stagedDest))
+	if err != nil || stagedManifest.Status != model.BackupCompleted {
+		t.Fatalf("staged backup failed: %v %+v", err, stagedManifest)
+	}
+	if !stagedManifest.Staged {
+		t.Fatal("network target manifest must record staged=true")
+	}
+	if len(source.calls) != 3 {
+		t.Fatalf("expected 3 queries (one per day), got %d", len(source.calls))
+	}
+	if got := len(walkFiles(t, stagingDir)); got != 0 {
+		t.Fatalf("staging directory must be cleaned after verified copy, still has %d files: %v", got, walkFiles(t, stagingDir))
+	}
+	directTable := directManifest.Tables[0]
+	stagedTable := stagedManifest.Tables[0]
+	if len(stagedTable.Slices) != len(directTable.Slices) || len(stagedTable.DateFiles) != len(directTable.DateFiles) {
+		t.Fatalf("slice/date file count differs: direct=%+v staged=%+v", directTable, stagedTable)
+	}
+	directStore, _ := storage.NewStore(directDest)
+	stagedStore, _ := storage.NewStore(stagedDest)
+	for i := range directTable.DateFiles {
+		d := directTable.DateFiles[i]
+		s := stagedTable.DateFiles[i]
+		if d.Date != s.Date || d.Digest != s.Digest || d.Rows != s.Rows || d.Bytes != s.Bytes {
+			t.Fatalf("day %d metadata differs: direct=%+v staged=%+v", i, d, s)
+		}
+		directData, _ := os.ReadFile(directStore.DayFilePath(directManifest.ID, "events", d.Date))
+		stagedData, _ := os.ReadFile(stagedStore.DayFilePath(stagedManifest.ID, "events", s.Date))
+		if string(directData) != string(stagedData) {
+			t.Fatalf("day %s bytes differ: direct=%q staged=%q", d.Date, directData, stagedData)
+		}
+		slice := stagedTable.Slices[i]
+		if slice.Stage != model.StageCommitted {
+			t.Fatalf("slice %s must end committed, got %q", slice.Day, slice.Stage)
+		}
+		if slice.ConfirmedBytes != slice.Bytes || slice.StagingBytes != slice.Bytes || slice.StagingPath == "" {
+			t.Fatalf("slice %s missing staging/confirmed metadata: %+v", slice.Day, slice)
+		}
+		if slice.Metrics == nil || slice.Metrics.Result != "completed" || !slice.Metrics.StagingUsed {
+			t.Fatalf("slice %s missing completed staging metrics: %+v", slice.Day, slice.Metrics)
+		}
+	}
+	// Stage progression must show query->local, copy, commit for a staged run.
+	stages := rec.stages()
+	joined := strings.Join(stages, ">")
+	for _, want := range []string{StageQueryToLocal, StageCopyToNAS, StageCommit} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("progress stages %v missing %q", stages, want)
+		}
+	}
+}
+
+func TestCopyFailureRetriesFromStagingWithoutRequery(t *testing.T) {
+	var failures int32 = 1
+	stagingDir := t.TempDir()
+	dest := t.TempDir()
+	source := &recordingSource{}
+	rec := &progressRecorder{}
+	svc := fastStagedService(source, stagingDir, rec)
+	svc.ForceStaging = true
+	installDestFailures(svc, dest, &failures)
+	manifest, err := svc.Start(context.Background(), model.BackupRequest{Database: "default", Tables: []string{"events"}, Destination: dest})
+	if err != nil || manifest.Status != model.BackupCompleted {
+		t.Fatalf("staged backup should recover from interrupted copy: %v %+v", err, manifest)
+	}
+	if len(source.calls) != 1 {
+		t.Fatalf("copy failure must not re-query ClickHouse, got %d calls", len(source.calls))
+	}
+	table := manifest.Tables[0]
+	if table.Metrics == nil || table.Metrics.Retries < 1 {
+		t.Fatalf("expected retry metric after copy failure, got %+v", table.Metrics)
+	}
+	store, _ := storage.NewStore(dest)
+	finalPath := store.TablePath(manifest.ID, "events")
+	if got, want := fileDigest(t, finalPath), table.Digest; got != want {
+		t.Fatalf("committed digest mismatch: got %s want %s", got, want)
+	}
+	if _, err := os.Stat(finalPath + ".part"); !os.IsNotExist(err) {
+		t.Fatalf("failed copy temp file must be removed: %v", err)
+	}
+	if got := walkFiles(t, stagingDir); len(got) != 0 {
+		t.Fatalf("staging must be cleaned after verified copy: %v", got)
+	}
+	if table.Stage != model.StageCommitted || table.ConfirmedBytes != table.Bytes || table.StagingBytes != table.Bytes {
+		t.Fatalf("manifest must record confirmed bytes/digest after copy: %+v", table)
+	}
+	if !rec.hasStage(StageCopyToNAS, "events", "") {
+		t.Fatalf("progress did not report copy stage: %+v", rec.events)
+	}
+}
+
+func TestCopyFailureRetainsStagingForRestartResumeWithoutRequery(t *testing.T) {
+	var failures int32 = 1000
+	stagingDir := t.TempDir()
+	dest := t.TempDir()
+	source := &recordingSource{}
+	svc := fastStagedService(source, stagingDir, nil)
+	svc.ForceStaging = true
+	installDestFailures(svc, dest, &failures)
+	failed, err := svc.Start(context.Background(), model.BackupRequest{Database: "default", Tables: []string{"events"}, Destination: dest})
+	if err == nil {
+		t.Fatal("expected gap error when every copy attempt fails")
+	}
+	if failed.Status != model.BackupFailed || len(failed.Gaps) == 0 || failed.Tables[0].Status != model.TableFailed {
+		t.Fatalf("expected failed manifest with gap: %+v", failed)
+	}
+	if len(source.calls) != 1 {
+		t.Fatalf("query must run only once before copy retries are exhausted, got %d", len(source.calls))
+	}
+	table := failed.Tables[0]
+	if table.Stage != model.StageStaged || table.StagingPath == "" || table.StagingBytes == 0 || table.Digest == "" {
+		t.Fatalf("failed manifest must keep staging metadata: %+v", table)
+	}
+	store, _ := storage.NewStore(dest)
+	finalPath := store.TablePath(failed.ID, "events")
+	if _, err := os.Stat(finalPath); !os.IsNotExist(err) {
+		t.Fatalf("final destination file must not exist after copy failure: %v", err)
+	}
+	if _, err := os.Stat(finalPath + ".part"); !os.IsNotExist(err) {
+		t.Fatalf("destination .part must be removed after copy failure: %v", err)
+	}
+	stagingAbs := filepath.Join(stagingDir, filepath.FromSlash(table.StagingPath))
+	info, err := os.Stat(stagingAbs)
+	if err != nil || info.Size() != table.StagingBytes {
+		t.Fatalf("complete local staging file must be retained: %v %+v", err, info)
+	}
+	if got := fileDigest(t, stagingAbs); got != table.Digest {
+		t.Fatalf("retained staging digest mismatch: got %s want %s", got, table.Digest)
+	}
+
+	// Simulate a fresh process/restart resuming from the same directories.
+	source2 := &recordingSource{}
+	svc2 := fastStagedService(source2, stagingDir, nil)
+	svc2.ForceStaging = true
+	resumed, err := svc2.Resume(context.Background(), dest, failed.ID)
+	if err != nil || resumed.Status != model.BackupCompleted {
+		t.Fatalf("resume from retained staging failed: %v %+v", err, resumed)
+	}
+	if len(source2.calls) != 0 {
+		t.Fatalf("resume must only copy retained staging and never re-query, got %d calls", len(source2.calls))
+	}
+	if got, want := fileDigest(t, finalPath), table.Digest; got != want {
+		t.Fatalf("resumed destination digest mismatch: got %s want %s", got, want)
+	}
+	if got := walkFiles(t, stagingDir); len(got) != 0 {
+		t.Fatalf("staging must be cleaned after resumed copy, got %v", got)
+	}
+	if len(resumed.Gaps) != 0 || resumed.Tables[0].Stage != model.StageCommitted || resumed.Tables[0].ConfirmedBytes != table.StagingBytes {
+		t.Fatalf("resumed manifest not marked confirmed: %+v", resumed.Tables[0])
+	}
+}
+
+func TestIncompleteOrCorruptStagingRequeriesClickHouse(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		damage func(t *testing.T, stagingAbs string)
+	}{
+		{"truncated", func(t *testing.T, stagingAbs string) {
+			if err := os.Truncate(stagingAbs, 5); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"digest-mismatch", func(t *testing.T, stagingAbs string) {
+			data, err := os.ReadFile(stagingAbs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range data {
+				data[i] = 'x'
+				if data[i] == '\n' {
+					data[i] = '\n'
+				}
+			}
+			if err := os.WriteFile(stagingAbs, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var failures int32 = 1000
+			stagingDir := t.TempDir()
+			dest := t.TempDir()
+			source := &recordingSource{}
+			svc := fastStagedService(source, stagingDir, nil)
+			svc.ForceStaging = true
+			installDestFailures(svc, dest, &failures)
+			failed, err := svc.Start(context.Background(), model.BackupRequest{Database: "default", Tables: []string{"events"}, Destination: dest})
+			if err == nil || failed.Tables[0].Stage != model.StageStaged {
+				t.Fatalf("setup failed: %v %+v", err, failed)
+			}
+			table := failed.Tables[0]
+			stagingAbs := filepath.Join(stagingDir, filepath.FromSlash(table.StagingPath))
+			tc.damage(t, stagingAbs)
+
+			source2 := &recordingSource{}
+			svc2 := fastStagedService(source2, stagingDir, nil)
+			svc2.ForceStaging = true
+			resumed, err := svc2.Resume(context.Background(), dest, failed.ID)
+			if err != nil || resumed.Status != model.BackupCompleted {
+				t.Fatalf("resume after damaged staging failed: %v %+v", err, resumed)
+			}
+			if len(source2.calls) != 1 {
+				t.Fatalf("incomplete/corrupt staging must re-run exactly one day/table query, got %d calls", len(source2.calls))
+			}
+			store, _ := storage.NewStore(dest)
+			if got, want := fileDigest(t, store.TablePath(resumed.ID, "events")), resumed.Tables[0].Digest; got != want {
+				t.Fatalf("re-exported digest mismatch: got %s want %s", got, want)
+			}
+			if got := walkFiles(t, stagingDir); len(got) != 0 {
+				t.Fatalf("staging must be cleaned after recovery, got %v", got)
+			}
+		})
+	}
+}
+
+type blockingCopyFile struct {
+	*os.File
+	ctx     context.Context
+	once    sync.Once
+	started chan struct{}
+}
+
+func (f *blockingCopyFile) Write(p []byte) (int, error) {
+	f.once.Do(func() { close(f.started) })
+	<-f.ctx.Done()
+	return 0, f.ctx.Err()
+}
+
+func TestCancelDuringCopyRetainsResumableStagingAndRemovesPartialTarget(t *testing.T) {
+	stagingDir := t.TempDir()
+	dest := t.TempDir()
+	source := &recordingSource{}
+	svc := fastStagedService(source, stagingDir, nil)
+	svc.ForceStaging = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{})
+	var once sync.Once
+	root := filepath.Clean(dest)
+	svc.OpenFile = func(path string, flag int, perm os.FileMode) (ExportFile, error) {
+		f, err := os.OpenFile(path, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		clean := filepath.Clean(path)
+		if strings.HasPrefix(clean, root) && strings.HasSuffix(clean, ".part") && strings.Contains(clean, string(os.PathSeparator)+"tables"+string(os.PathSeparator)) {
+			bf := &blockingCopyFile{File: f, ctx: ctx, started: started}
+			once.Do(func() {})
+			return bf, nil
+		}
+		return f, nil
+	}
+	done := make(chan struct{})
+	var manifest model.BackupManifest
+	var startErr error
+	go func() {
+		defer close(done)
+		manifest, startErr = svc.Start(ctx, model.BackupRequest{Database: "default", Tables: []string{"events"}, Destination: dest})
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("copy stage never started")
+	}
+	cancel()
+	<-done
+	if startErr == nil || !errors.Is(startErr, context.Canceled) {
+		t.Fatalf("expected cancel error, got %v", startErr)
+	}
+	if manifest.Status != model.BackupInterrupted {
+		t.Fatalf("expected interrupted manifest, got %+v", manifest.Status)
+	}
+	if len(source.calls) != 1 {
+		t.Fatalf("expected one query, got %d", len(source.calls))
+	}
+	table := manifest.Tables[0]
+	if table.Stage != model.StageStaged || table.StagingPath == "" || table.StagingBytes == 0 || table.Digest == "" {
+		t.Fatalf("cancelled copy must retain staging metadata: %+v", table)
+	}
+	stagingAbs := filepath.Join(stagingDir, filepath.FromSlash(table.StagingPath))
+	if info, err := os.Stat(stagingAbs); err != nil || info.Size() != table.StagingBytes {
+		t.Fatalf("staging file must be retained after cancel: %v %+v", err, info)
+	}
+	store, _ := storage.NewStore(dest)
+	finalPath := store.TablePath(manifest.ID, "events")
+	if _, err := os.Stat(finalPath + ".part"); !os.IsNotExist(err) {
+		t.Fatalf("partial destination file must be removed on cancel: %v", err)
+	}
+	if _, err := os.Stat(finalPath); !os.IsNotExist(err) {
+		t.Fatalf("final destination file must not exist after cancel: %v", err)
+	}
+
+	// Resume on a fresh service copies the retained staging without querying.
+	source2 := &recordingSource{}
+	svc2 := fastStagedService(source2, stagingDir, nil)
+	svc2.ForceStaging = true
+	resumed, err := svc2.Resume(context.Background(), dest, manifest.ID)
+	if err != nil || resumed.Status != model.BackupCompleted {
+		t.Fatalf("resume after cancel failed: %v %+v", err, resumed)
+	}
+	if len(source2.calls) != 0 {
+		t.Fatalf("resume after cancel must not re-query, got %d calls", len(source2.calls))
+	}
+	if got := fileDigest(t, finalPath); got != table.Digest {
+		t.Fatalf("resumed file digest mismatch: got %s want %s", got, table.Digest)
+	}
+	if got := walkFiles(t, stagingDir); len(got) != 0 {
+		t.Fatalf("staging must be cleaned after resumed copy, got %v", got)
+	}
+}
+
+func TestStagingPreflightFreeSpaceAndNetworkRejectedBeforeQuery(t *testing.T) {
+	dest := t.TempDir()
+	source := &recordingSource{}
+	svc := fastStagedService(source, t.TempDir(), nil)
+	svc.ForceStaging = true
+	svc.FreeSpace = func(string) (uint64, error) { return 1 << 20, nil }
+	_, err := svc.Start(context.Background(), model.BackupRequest{Database: "default", Tables: []string{"events"}, Destination: dest})
+	if err == nil || !strings.Contains(err.Error(), "可用空间不足") {
+		t.Fatalf("expected free-space preflight error, got %v", err)
+	}
+	if len(source.calls) != 0 {
+		t.Fatalf("free-space failure must happen before any ClickHouse query, got %d calls", len(source.calls))
+	}
+	if _, statErr := os.Stat(filepath.Join(dest, "backups")); !os.IsNotExist(statErr) {
+		t.Fatalf("preflight failure must happen before creating a backup manifest: %v", statErr)
+	}
+
+	svc2 := fastStagedService(&recordingSource{}, `\\server\share\staging`, nil)
+	svc2.ForceStaging = true
+	_, err = svc2.Start(context.Background(), model.BackupRequest{Database: "default", Tables: []string{"events"}, Destination: dest})
+	if err == nil || !strings.Contains(err.Error(), "网络共享") {
+		t.Fatalf("expected network staging path rejection, got %v", err)
+	}
+
+	// With enough free space the same staged path starts and finishes.
+	source3 := &recordingSource{}
+	svc3 := fastStagedService(source3, t.TempDir(), nil)
+	svc3.ForceStaging = true
+	svc3.FreeSpace = func(string) (uint64, error) { return 1 << 30, nil }
+	manifest, err := svc3.Start(context.Background(), model.BackupRequest{Database: "default", Tables: []string{"events"}, Destination: t.TempDir()})
+	if err != nil || manifest.Status != model.BackupCompleted || !manifest.Staged {
+		t.Fatalf("staged backup with enough free space failed: %v %+v", err, manifest)
+	}
+}
+
+func deepCopyManifest(t *testing.T, m model.BackupManifest) model.BackupManifest {
+	t.Helper()
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out model.BackupManifest
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestManifestWriteReductionAndCompletionCheckpoints(t *testing.T) {
+	source := &recordingSource{}
+	svc := NewService(nil, source, "test-origin", nil)
+	dest := t.TempDir()
+	var mu sync.Mutex
+	var snapshots []model.BackupManifest
+	svc.ManifestHook = func(m model.BackupManifest) error {
+		mu.Lock()
+		snapshots = append(snapshots, deepCopyManifest(t, m))
+		mu.Unlock()
+		return nil
+	}
+	manifest, err := svc.Start(context.Background(), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+		Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
+	})
+	if err != nil || manifest.Status != model.BackupCompleted {
+		t.Fatalf("backup failed: %v %+v", err, manifest)
+	}
+	writes := svc.ManifestWrites()
+	// Legacy baseline for 3 days × concurrency 1 was 11 manifest writes
+	// (start, plan, table-in-progress, slice-in-progress+completion per day,
+	// table finalize, final). New path drops per-table/per-slice start writes.
+	const legacyWrites = 11
+	if writes >= legacyWrites {
+		t.Fatalf("manifest writes not reduced: got %d, legacy %d", writes, legacyWrites)
+	}
+	if writes > 7 {
+		t.Fatalf("expected at most 7 manifest writes for 3 local days, got %d", writes)
+	}
+	// Every day must have a completion checkpoint where the manifest records
+	// that slice as completed (not only the final manifest at the end).
+	mu.Lock()
+	defer mu.Unlock()
+	for i, slice := range manifest.Tables[0].Slices {
+		found := false
+		for _, snap := range snapshots {
+			if len(snap.Tables) == 0 || len(snap.Tables[0].Slices) <= i {
+				continue
+			}
+			cp := snap.Tables[0].Slices[i]
+			if cp.Status == model.TableCompleted && cp.Digest == slice.Digest && cp.Rows == slice.Rows {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("slice %d has no persisted completion checkpoint", i)
+		}
+	}
+}
+
+func TestManifestWriteFailureDoesNotMarkUnitComplete(t *testing.T) {
+	source := &recordingSource{}
+	svc := NewService(nil, source, "test-origin", nil)
+	dest := t.TempDir()
+	var mu sync.Mutex
+	failedOnce := false
+	failedDay := ""
+	svc.ManifestHook = func(m model.BackupManifest) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if failedOnce {
+			return nil
+		}
+		for _, table := range m.Tables {
+			for _, slice := range table.Slices {
+				if slice.Status == model.TableCompleted {
+					failedOnce = true
+					failedDay = slice.Day
+					return errors.New("simulated manifest write failure")
+				}
+			}
+		}
+		return nil
+	}
+	manifest, err := svc.Start(context.Background(), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+		Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
+	})
+	if err == nil {
+		t.Fatal("expected manifest write failure")
+	}
+	store, _ := storage.NewStore(dest)
+	loaded, loadErr := store.LoadManifest(manifest.ID)
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	if failedDay == "" {
+		t.Fatal("hook never observed a slice completion checkpoint")
+	}
+	failedSliceFound := false
+	for _, slice := range loaded.Tables[0].Slices {
+		if slice.Day == failedDay {
+			failedSliceFound = true
+			if slice.Status == model.TableCompleted || slice.Digest != "" {
+				t.Fatalf("manifest write failed yet slice %s marked completed on disk: %+v", failedDay, slice)
+			}
+		}
+	}
+	if !failedSliceFound {
+		t.Fatalf("failed day %s missing from persisted manifest", failedDay)
+	}
+	if loaded.Restorable() || loaded.Status == model.BackupCompleted {
+		t.Fatalf("failed manifest must not be restorable/completed: %+v", loaded)
+	}
+	callsBefore := len(source.calls)
+	resumed, err := svc.Resume(context.Background(), dest, manifest.ID)
+	if err != nil || resumed.Status != model.BackupCompleted {
+		t.Fatalf("resume after manifest write failure failed: %v %+v", err, resumed)
+	}
+	if len(source.calls) <= callsBefore {
+		t.Fatalf("resume must re-export the slice whose completion was not persisted")
+	}
+	for _, slice := range resumed.Tables[0].Slices {
+		if slice.Status != model.TableCompleted {
+			t.Fatalf("resumed manifest still has incomplete slice: %+v", slice)
+		}
+	}
+}
+
+func TestStagedManifestCheckpointsRecordStagingMetadata(t *testing.T) {
+	source := &recordingSource{}
+	svc := fastStagedService(source, t.TempDir(), nil)
+	svc.ForceStaging = true
+	dest := t.TempDir()
+	var mu sync.Mutex
+	var snapshots []model.BackupManifest
+	svc.ManifestHook = func(m model.BackupManifest) error {
+		mu.Lock()
+		snapshots = append(snapshots, deepCopyManifest(t, m))
+		mu.Unlock()
+		return nil
+	}
+	rng := &model.DateRange{Column: "created", From: utcTime(2026, 1, 1), To: utcTime(2026, 1, 3)}
+	manifest, err := svc.Start(context.Background(), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: rng,
+		Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
+	})
+	if err != nil || manifest.Status != model.BackupCompleted {
+		t.Fatalf("staged backup failed: %v %+v", err, manifest)
+	}
+	if writes := svc.ManifestWrites(); writes > 8 {
+		t.Fatalf("expected <= 8 manifest writes for 2 staged days (start, plan, staged+completion per day, finalize, final), got %d", writes)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	foundStaged, foundCommitted := false, false
+	for _, snap := range snapshots {
+		for _, slice := range snap.Tables[0].Slices {
+			if slice.Stage == model.StageStaged && slice.StagingPath != "" && slice.StagingBytes > 0 && slice.Digest != "" && slice.ConfirmedBytes == 0 && slice.Status != model.TableCompleted {
+				foundStaged = true
+			}
+			if slice.Stage == model.StageCommitted && slice.ConfirmedBytes == slice.Bytes && slice.Digest != "" && slice.Status == model.TableCompleted {
+				foundCommitted = true
+			}
+		}
+	}
+	if !foundStaged {
+		t.Fatal("manifest never recorded a staged checkpoint with path/bytes/digest before completion")
+	}
+	if !foundCommitted {
+		t.Fatal("manifest never recorded confirmed bytes/digest after commit")
+	}
+}
+
+func TestLocalLiveStateAndUnitMetricsWithoutManifestWrites(t *testing.T) {
+	svc := NewService(nil, &recordingSource{}, "test-origin", nil)
+	svc.LocalStateDir = t.TempDir()
+	dest := t.TempDir()
+	manifest, err := svc.Start(context.Background(), model.BackupRequest{Database: "default", Tables: []string{"events"}, Destination: dest})
+	if err != nil || manifest.Status != model.BackupCompleted {
+		t.Fatalf("backup failed: %v %+v", err, manifest)
+	}
+	if writes := svc.ManifestWrites(); writes > 3 {
+		t.Fatalf("live progress must not add destination manifest writes, got %d", writes)
+	}
+	files := walkFiles(t, svc.LocalStateDir)
+	if len(files) == 0 {
+		t.Fatal("expected local live state file")
+	}
+	data, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var live liveState
+	if err := json.Unmarshal(data, &live); err != nil {
+		t.Fatal(err)
+	}
+	if live.BackupID != manifest.ID || live.Stage == "" || live.StagingDir == "" {
+		t.Fatalf("incomplete local live state: %+v", live)
+	}
+	if live.Unit == nil || live.Unit.Result != "completed" || live.Unit.TotalMs < 0 || live.Unit.StageSumMs < 0 {
+		t.Fatalf("live state missing final unit metrics: %+v", live.Unit)
+	}
+	if manifest.Tables[0].Metrics == nil || manifest.Tables[0].Metrics.Result != "completed" {
+		t.Fatalf("manifest missing table unit metrics: %+v", manifest.Tables[0].Metrics)
+	}
+}

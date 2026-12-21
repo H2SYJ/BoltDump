@@ -2,9 +2,12 @@
 const $ = id => document.getElementById(id);
 const views = ['overview','backup','history','restore','schedules','logs','settings'];
 let lastActive = '';
-const state = {view:'overview', backupStep:1, restoreStep:1, backups:[], restores:[], schedules:[], destination:'', busy:false, selected:null, rule:false, verify:{fullVerify:false,concurrency:2}, verifyProgress:null, verifyError:null, tasks:[], task:null, stopLock:null, update:null};
+const state = {view:'overview', backupStep:1, restoreStep:1, backups:[], restores:[], schedules:[], destination:'', busy:false, selected:null, rule:false, verify:{fullVerify:false,concurrency:2}, verifyProgress:null, verifyError:null, tasks:[], task:null, stopLock:null, update:null, staging:null};
 const labels = {pending:'待处理',in_progress:'处理中',completed:'已完成',failed:'失败',paused:'已暂停',running:'执行中',preflight:'同名表预检停止',interrupted:'中断待续接'};
 function node(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n;}
+function fmtMs(ms){const n=Number(ms)||0;if(n<1000)return n+' ms';if(n<60000)return (n/1000).toFixed(2)+' s';return Math.floor(n/60000)+' 分 '+Math.round((n%60000)/1000)+' 秒';}
+function fmtBytes(n){const v=Number(n)||0;if(v<1024)return v+' B';const u=['KiB','MiB','GiB','TiB'];let x=v,i=-1;do{x/=1024;i++;}while(x>=1024&&i<u.length-1);return x.toFixed(x>=10?1:2)+' '+u[i];}
+function fmtUnitTime(ms){const n=Number(ms)||0;if(n<1000)return n+' ms';return (n/1000).toFixed(2)+' s';}
 function action(label,run){const b=node('button',label,'btn btn-sm');b.onclick=run;return b;}
 function disabledAction(label){const b=node('button',label,'btn btn-sm');b.disabled=true;return b;}
 function taskKind(kind){return kind==='restore'?'恢复':'备份';}
@@ -22,6 +25,10 @@ function renderTaskCard(t,now){
  const head=node('div',null,'toast-head');
  head.append(node('strong',`${taskKind(t.kind)} · #${t.id||'当前任务'} · ${t.source||''}`),node('span',retrying?'重试等待中':(gaps.length?'已有缺口 · 继续导出':'执行中'),'pill '+(retrying?'pill-warning':(gaps.length?'pill-danger':'pill-info'))));
  card.append(head,node('div',`${t.scope?t.scope+' · ':''}${t.progress||'准备中'}`,'field-hint mono'));
+ if(t.stage||t.stagingDir)card.append(node('div',`当前阶段：${t.stage||'准备中'} · 本地中转目录：${t.stagingDir||'—'}`,(t.stage==='复制到 NAS'||t.stage==='查询到本地'||t.stage==='提交确认'||t.stage==='写入本地目标')?'callout info mono':'field-hint mono'));
+ if(t.metrics){const m=t.metrics;card.append(node('div',`性能（${m.units||0} 个单元，阶段累计与总耗时分开统计）：总耗时（单元累计）${fmtMs(m.totalMs)} · 查询 ${fmtMs(m.queryMs)} · 本地写入 ${fmtMs(m.localWriteMs)} · 刷新同步 ${fmtMs(m.flushSyncMs)} · 复制 ${fmtMs(m.copyMs)} · 提交 ${fmtMs(m.commitMs)} · 清单 ${fmtMs(m.manifestMs)} · 排队 ${fmtMs(m.queueWaitMs)} · 重试等待 ${fmtMs(m.retryWaitMs)} · 重试 ${m.retries||0} 次`,'field-hint mono'));
+  for(const u of (m.recent||[]).slice(-2)){card.append(node('div',`最近单元 ${u.table||'表'}${u.day?' '+u.day:''}：查询 ${fmtMs(u.queryMs)} / 本地 ${fmtMs(u.localWriteMs)} / 刷新同步 ${fmtMs(u.flushSyncMs)} / 复制 ${fmtMs(u.copyMs)} / 提交 ${fmtMs(u.commitMs)} / 清单 ${fmtMs(u.manifestMs)} · 总 ${fmtMs(u.totalMs)}${u.bytesPerSec?` · ${fmtBytes(u.bytesPerSec)}/s`:''} · ${u.result||''}`,'field-hint mono'));}
+  if(m.hint)card.append(node('div',m.hint,'callout warn'));}
  if(t.verify){const full=t.verify.mode==='full';card.append(node('div',`${full?'完整核验 (SHA-256)':'快速核验'} · 并发 ${t.verify.concurrency||2} · 已核验 ${t.verify.verifiedFiles||0}/${t.verify.totalFiles||0} 个文件`,'field-hint mono'));}
  for(const r of (t.retries||[]))if(r&&r.next)card.append(node('div',retryLine(r,now),'callout warn mono'));
  if(gaps.length)card.append(node('div',`已有缺口 · 其余日期或表继续导出，结束后汇总，不标记成功：${gaps.map(gapLine).join('；')}`,'callout warn'));
@@ -39,11 +46,12 @@ $('dismiss').onclick=()=>error('');
 // 最新事件的 byteOff 向前补新行——任何一次刷新都不会整读日志文件。
 // 每次请求带递增序号与查询键；切换任务/级别/清除筛选后旧响应即使晚到，
 // 也会在写入前被丢弃，不会用旧任务日志覆盖当前视图。
-const logState={rows:[],more:false,busy:false,level:'info',task:'',seq:0,loading:false,error:''};
-function logQuery(extra=''){const task=logState.task?'&task='+encodeURIComponent(logState.task):'';return `logs?level=${logState.level}&limit=200${extra}${task}`;}
+const logState={rows:[],more:false,busy:false,level:'info',task:'',table:'',day:'',seq:0,loading:false,error:''};
+function logQuery(extra=''){const task=logState.task?'&task='+encodeURIComponent(logState.task):'';const table=logState.table?'&table='+encodeURIComponent(logState.table):'';const day=logState.day?'&day='+encodeURIComponent(logState.day):'';return `logs?level=${logState.level}&limit=200${extra}${task}${table}${day}`;}
 function updateLogTask(){const box=$('logTaskFilter');if(!box)return;box.hidden=!logState.task;if(logState.task&&$('logTaskLabel'))$('logTaskLabel').textContent='仅显示任务 #'+logState.task;}
-function renderLogs(){$('logMore').hidden=!logState.more;if(logState.error){$('logRows').replaceChildren(node('p','日志加载失败：'+logState.error,'field-hint'));return;}if(logState.loading){$('logRows').replaceChildren(node('p','正在加载日志…','field-hint'));return;}$('logRows').replaceChildren(table(['时间','级别','模块','消息'],logState.rows.map(r=>[new Date(r.Time).toLocaleString(),r.Level,r.Module,r.Message])));}
-function logRequestKey(){return `${logState.level}|${logState.task}`;}
+function logMessage(r){const prefix=r.Table?`[${r.Table}${r.Day?' '+r.Day:''}] `:(r.Day?`[${r.Day}] `:'');return prefix+(r.Message||'');}
+function renderLogs(){$('logMore').hidden=!logState.more;if(logState.error){$('logRows').replaceChildren(node('p','日志加载失败：'+logState.error,'field-hint'));return;}if(logState.loading){$('logRows').replaceChildren(node('p','正在加载日志…','field-hint'));return;}$('logRows').replaceChildren(table(['时间','级别','模块','消息'],logState.rows.map(r=>[new Date(r.Time).toLocaleString(),r.Level,r.Module,logMessage(r)])));}
+function logRequestKey(){return `${logState.level}|${logState.task}|${logState.table}|${logState.day}`;}
 function beginLogRequest(){const req={seq:++logState.seq,key:logRequestKey()};logState.busy=true;return req;}
 function logRequestCurrent(req){return req.seq===logState.seq&&req.key===logRequestKey();}
 function finishLogRequest(req){if(req.seq===logState.seq)logState.busy=false;}
@@ -56,12 +64,14 @@ async function tailLogs(){if(logState.busy)return;if(!logState.rows.length)retur
 logState.rows=events;logState.more=!!page?.more;renderLogs();return;}if(fresh.length){logState.rows=fresh.concat(logState.rows);renderLogs();}logState.more=logState.more||!!page?.more;}finally{finishLogRequest(req);}}
 function pollLogs(sig){const key=JSON.stringify(sig||{});if(pollLogs.last===key)return;pollLogs.last=key;if(state.view==='logs')void tailLogs();}
 $('logLevel').onchange=()=>{logState.level=$('logLevel').value;logState.seq++;void loadLogs();};
+if($('logTable'))$('logTable').onchange=()=>{logState.table=$('logTable').value.trim();logState.seq++;void loadLogs();};
+if($('logDay'))$('logDay').onchange=()=>{logState.day=$('logDay').value.trim();logState.seq++;void loadLogs();};
 $('logRefresh').onclick=()=>loadLogs();
 $('logMore').onclick=()=>loadOlderLogs();
-$('logTaskClear').onclick=()=>{logState.task='';logState.seq++;logState.rows=[];logState.more=false;logState.busy=false;updateLogTask();void loadLogs();};
-function showTaskLogs(t){if(!t?.id)return;logState.task=t.id;logState.seq++;logState.rows=[];logState.more=false;logState.busy=false;updateLogTask();show('logs',true);}
+$('logTaskClear').onclick=()=>{logState.task='';logState.table='';logState.day='';if($('logTable'))$('logTable').value='';if($('logDay'))$('logDay').value='';logState.seq++;logState.rows=[];logState.more=false;logState.busy=false;updateLogTask();void loadLogs();};
+function showTaskLogs(t){if(!t?.id)return;logState.task=t.id;logState.table='';logState.day='';if($('logTable'))$('logTable').value='';if($('logDay'))$('logDay').value='';logState.seq++;logState.rows=[];logState.more=false;logState.busy=false;updateLogTask();show('logs',true);}
 window.addEventListener('unhandledrejection',e=>{error(e.reason?.message||String(e.reason),e.reason?.kind);});
-function show(view,keepLogTask=false){error('');if(view==='logs'){if(!keepLogTask&&logState.task){logState.task='';logState.rows=[];logState.more=false;}updateLogTask();void loadLogs();}views.forEach(id=>$(id).hidden=id!==view);document.querySelectorAll('[data-nav]').forEach(n=>n.classList.toggle('active',n.dataset.nav===view));if((view==='history'||view==='restore')&&state.view!==view)void refresh(true);state.view=view;}
+function show(view,keepLogTask=false){error('');if(view==='logs'){if(!keepLogTask){if(logState.task||logState.table||logState.day){logState.task='';logState.table='';logState.day='';if($('logTable'))$('logTable').value='';if($('logDay'))$('logDay').value='';logState.rows=[];logState.more=false;}}updateLogTask();void loadLogs();}views.forEach(id=>$(id).hidden=id!==view);document.querySelectorAll('[data-nav]').forEach(n=>n.classList.toggle('active',n.dataset.nav===view));if((view==='history'||view==='restore')&&state.view!==view)void refresh(true);state.view=view;}
 document.querySelectorAll('[data-nav],[data-go]').forEach(n=>n.onclick=()=>show(n.dataset.nav||n.dataset.go));
 function steps(which,n){const prefix=which==='backup'?'b':'r';state[which+'Step']=n;Array.from($(which+'Steps').children).forEach((el,i)=>{el.classList.toggle('current',i+1===n);el.classList.toggle('done',i+1<n);$(prefix+(i+1)).hidden=i+1!==n;});if(which==='backup'){$('back').hidden=n===1;$('next').hidden=n===5;$('next').textContent=n===1?'测试连接并选择库表':'下一步';}error('');}
 function connection(){return {...security("ch"),profileId:$("preset").value,url:$('chUrl').value.trim(),database:$('db').value.trim(),username:$('user').value.trim(),password:$('password').value};}
@@ -298,6 +308,7 @@ function refresh(force=false){poll=poll.catch(()=>{}).then(async()=>{
   state.verifyProgress=s.verifyProgress||null;
   state.verifyError=s.verifyError||null;
   if(s.verify)updateSavedVerifyPill(s.verify);
+  if(s.staging){state.staging=s.staging;renderStagingStatus(s.staging);}
   renderVerifyPanel();
   $('activeTask').textContent=state.tasks.length>1?`${state.tasks.length} 个任务并行中 · 最近：${s.progress||''}`:(s.progress||state.pending||'暂无运行中的任务');
   const stop=$('stopTask');if(state.task){stop.hidden=false;stop.textContent='停止'+(state.task.kind==='backup'?'备份':'恢复');}else{stop.hidden=true;}
@@ -318,7 +329,35 @@ function refresh(force=false){poll=poll.catch(()=>{}).then(async()=>{
   if(force||key!==histKey||histDirty||state.busy!==lastBusy||lastActive!==prevActive)requestHistory(key,force||lastActive!==prevActive);
   pollLogs(s.logs);
 });return poll;}
-async function init(){const c=await api('config');applyConfig(c);applyVerifyConfig(c.verify);if($('dataTz'))$('dataTz').value=c.dataTimezone||'';$('dest').value=state.destination=c.destination||'';steps('backup',1);steps('restore',1);theme(false);show('overview');try{await refresh(true);}finally{async function tick(){try{await refresh();}catch(e){error(e.message);}finally{setTimeout(tick,2500);}}setTimeout(tick,2500);}}
+const stagingState={saved:'',dirty:false};
+function updateStagingPill(){const pill=$('stagingSavedPill');if(!pill)return;pill.textContent='已保存：'+(stagingState.saved||'—');}
+function setStagingFeedback(kind,msg){const el=$('stagingSaveStatus');if(!el)return;if(!msg){el.hidden=true;el.replaceChildren();return;}el.hidden=false;el.className='callout '+kind;el.replaceChildren(node('div',msg));}
+function renderStagingStatus(st){
+  if(!st)return;
+  if(($('stagingDir')?.value||'').trim()==='' && !stagingState.dirty) $('stagingDir').value=stagingState.saved||st.dir||'';
+  const box=$('stagingStatusBox');if(box){
+    if(st.error){box.className='callout danger';box.textContent='本地中转目录不可用：'+st.error;}
+    else if(st.freeBytes!==undefined){box.className='callout '+(st.ok?'info':'warn');box.textContent=`当前生效：${st.dir} · 可用空间 ${fmtBytes(st.freeBytes)} · 最低要求 ${fmtBytes(st.minFreeBytes)}${st.ok?' · 空间充足':' · 可用空间不足，任务启动前会失败'}`;}
+    else{box.className='callout info';box.textContent='当前生效：'+(st.dir||'—');}
+  }
+  const err=$('stagingError');if(err){err.hidden=true;err.textContent='';}
+}
+if($('stagingDir'))$('stagingDir').oninput=()=>{stagingState.dirty=true;setStagingFeedback('','');if($('stagingError')){$('stagingError').hidden=true;$('stagingError').textContent='';}};
+if($('saveStaging'))$('saveStaging').onclick=async()=>{
+  const val=($('stagingDir')?.value||'').trim();
+  if(!val){if($('stagingError')){$('stagingError').hidden=false;$('stagingError').textContent='请填写本地中转目录（本机磁盘绝对路径）。';}error('请填写本地中转目录。','warning');return;}
+  $('saveStaging').disabled=true;
+  try{
+    const config=await api('config',{stagingOnly:true,stagingDir:val});
+    stagingState.saved=config.stagingDir||val;stagingState.dirty=false;
+    if($('stagingDir'))$('stagingDir').value=stagingState.saved;
+    updateStagingPill();setStagingFeedback('success','已保存本地中转目录：'+stagingState.saved+'（新任务生效，重启后保留）。');
+    error('本地中转目录已保存。','success');
+    await refresh(true);
+  }catch(e){setStagingFeedback('danger','保存失败：'+e.message);if($('stagingError')){$('stagingError').hidden=false;$('stagingError').textContent=e.message;}error(e.message);}
+  finally{$('saveStaging').disabled=false;}
+};
+async function init(){const c=await api('config');applyConfig(c);applyVerifyConfig(c.verify);if($('dataTz'))$('dataTz').value=c.dataTimezone||'';$('dest').value=state.destination=c.destination||'';if($('stagingDir')){stagingState.saved=c.stagingDir||'';$('stagingDir').value=stagingState.saved;updateStagingPill();}steps('backup',1);steps('restore',1);theme(false);show('overview');try{await refresh(true);}finally{async function tick(){try{await refresh();}catch(e){error(e.message);}finally{setTimeout(tick,2500);}}setTimeout(tick,2500);}}
 let editing;
 function security(id){const tls=!$(id+'Security').hidden && $(id+'TLS').checked;return {tls,verify:tls && $(id+'Verify').checked};}
 function syncSecurity(id){$(id+'Security').hidden=!/^clickhouse:\/\//i.test($(id+'Url').value.trim());$(id+'Options').hidden=!$(id+'TLS').checked;$(id+'Hint').textContent=$(id+'Verify').checked?'仅连接证书受信任且与主机名匹配的服务器。':'连接已加密，但未校验服务器身份。冒充的服务器可能获取你的凭据或数据。建议在生产环境开启证书校验。';}

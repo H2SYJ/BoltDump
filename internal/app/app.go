@@ -35,6 +35,10 @@ type Config struct {
 	Active      string            `json:"active"`
 	ClickHouse  clickhouse.Config `json:"clickhouse"`
 	Destination string            `json:"destination"`
+	// StagingDir is the configurable local staging directory used before
+	// copying a backup to a network destination. Empty resolves to the
+	// default directory next to config.json.
+	StagingDir string `json:"stagingDir,omitempty"`
 	// DataTimezone 是应用级「数据时区」：空的表示跟随操作系统（启动时
 	// 解析为 IANA 名），否则是 IANA 时区名。它作为 session_timezone 发送
 	// 到每个 ClickHouse 请求，让按天切分与边界字面量共用同一时区。
@@ -78,6 +82,9 @@ func New() (*App, error) {
 		}
 	} else if !os.IsNotExist(e) {
 		return nil, e
+	}
+	if strings.TrimSpace(a.cfg.StagingDir) == "" {
+		a.cfg.StagingDir = a.defaultStagingDir()
 	}
 	if e = a.initProfiles(); e != nil {
 		return nil, e
@@ -156,6 +163,8 @@ func (a *App) servicesFor(c Config, id string) (*backup.Service, *restore.Servic
 	}
 	b := backup.NewService(nil, client, client.BackupOrigin(id), a.setBackupProgress)
 	b.Verify = model.ResolveVerify(c.Verify)
+	b.StagingDir = a.stagingDirFor(c)
+	b.LocalStateDir = filepath.Join(filepath.Dir(a.path), "tasks")
 	r := restore.NewService(client, a.setRestoreProgress)
 	b.Guard, r.Guard = &a.guard, &a.guard
 	return b, r, nil
@@ -228,7 +237,11 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 			if task == "" {
 				task = q.Get("taskID")
 			}
-			return a.log.TailFiltered(limit, logging.ParseLevel(q.Get("level")), before, task), nil
+			return a.log.TailFilter(limit, logging.ParseLevel(q.Get("level")), before, logging.Filter{
+				Task:  task,
+				Table: q.Get("table"),
+				Day:   q.Get("day"),
+			}), nil
 		case "/api/status":
 			a.mu.RLock()
 			verifyErr := a.verifyError
@@ -253,6 +266,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 				"update":               a.updates.snapshot(),
 				"schedules":            schedules,
 				"destination":          cfg.Destination,
+				"staging":              a.stagingStatus(cfg),
 				"dataTimezone":         cfg.DataTimezone,
 				"resolvedDataTimezone": a.resolvedDataTimezone(),
 				"verify":               model.ResolveVerify(cfg.Verify),
@@ -348,11 +362,30 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 	case "/api/config":
 		var c struct {
 			Config
-			ProfileID  *string `json:"profileId"`
-			VerifyOnly bool    `json:"verifyOnly"`
+			ProfileID   *string `json:"profileId"`
+			VerifyOnly  bool    `json:"verifyOnly"`
+			StagingOnly bool    `json:"stagingOnly"`
 		}
 		if e := decode(&c); e != nil {
 			return nil, e
+		}
+		if c.StagingOnly {
+			dir, err := validateLocalStagingDir(c.StagingDir)
+			if err != nil {
+				return nil, err
+			}
+			cfg.StagingDir = dir
+			if e := a.save(cfg); e != nil {
+				return nil, e
+			}
+			return cfg.sanitized(true), nil
+		}
+		if strings.TrimSpace(c.StagingDir) != "" {
+			dir, err := validateLocalStagingDir(c.StagingDir)
+			if err != nil {
+				return nil, err
+			}
+			cfg.StagingDir = dir
 		}
 		if c.Verify != nil {
 			if err := c.Verify.Valid(); err != nil {
@@ -527,7 +560,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		if req.Kind == "backup" {
 			kind = "backup"
 		}
-		ctx, end, e := a.beginTask(taskView{Kind: kind, Source: "手动续接", Version: req.ID, Progress: "正在核验断点"})
+		ctx, end, e := a.beginTask(taskView{Kind: kind, Source: "手动续接", Version: req.ID, Progress: "正在核验断点", StagingDir: a.stagingDirFor(cfg)})
 		if e != nil {
 			return nil, e
 		}
