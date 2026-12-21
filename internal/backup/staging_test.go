@@ -1728,45 +1728,7 @@ func assertCompletedDayProgress(t *testing.T, recorder *progressRecorder, preDon
 func TestSlicedDayProgressCountsCompletedUnits(t *testing.T) {
 	runCase := func(t *testing.T, staged bool, preDone int, concurrency int) {
 		t.Helper()
-		dest := t.TempDir()
-		stagingDir := t.TempDir()
-		store, err := storage.NewStore(dest)
-		if err != nil {
-			t.Fatal(err)
-		}
-		recorder := &progressRecorder{}
-		source := &recordingSource{}
-		svc := fastStagedService(source, stagingDir, recorder)
-		svc.ForceStaging = staged
-		svc.staged = staged
-
-		manifest := &model.BackupManifest{
-			ID:        "bk-progress-count",
-			Database:  "default",
-			DateRange: dayRange(),
-			Split:     &model.SplitConfig{Enabled: true, Concurrency: concurrency},
-			CreatedAt: time.Now().UTC(),
-			Tables: []model.TableManifest{{
-				Name:      "events",
-				StartedAt: time.Now().UTC(),
-			}},
-		}
-		if err := svc.planDaySlices(context.Background(), *manifest, &manifest.Tables[0]); err != nil {
-			t.Fatalf("planDaySlices failed: %v", err)
-		}
-		for i := range manifest.Tables[0].Slices {
-			if i < preDone {
-				sl := &manifest.Tables[0].Slices[i]
-				sl.Status = model.TableCompleted
-				sl.Rows = 1
-				sl.Bytes = 10
-				sl.Days = []model.DateFile{{Date: sl.Day, File: storage.DayFileRel("events", sl.Day), Rows: 1, Bytes: 10}}
-			}
-		}
-		total := len(manifest.Tables[0].Slices)
-		if err := store.SaveManifest(*manifest); err != nil {
-			t.Fatal(err)
-		}
+		svc, store, manifest, recorder, total := setupSlicedProgressFixture(t, &recordingSource{}, staged, preDone, concurrency)
 
 		done := preDone
 		if err := svc.exportSliced(context.Background(), store, manifest, &manifest.Tables[0], &done, total); err != nil {
@@ -1794,9 +1756,8 @@ func TestWriteLiveStateConcurrentSafe(t *testing.T) {
 	const iters = 25
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
-		w := w
 		wg.Add(1)
-		go func() {
+		go func(w int) {
 			defer wg.Done()
 			for i := 0; i < iters; i++ {
 				svc.writeLiveState(liveState{
@@ -1812,10 +1773,15 @@ func TestWriteLiveStateConcurrentSafe(t *testing.T) {
 					},
 				})
 			}
-		}()
+		}(w)
 	}
 	wg.Wait()
 
+	assertValidLiveStateFile(t, stateDir, "bk-concurrent", "task-live-concurrent", StageCopyToNAS)
+}
+
+func assertValidLiveStateFile(t *testing.T, stateDir, backupID, taskID, wantStage string) {
+	t.Helper()
 	entries, err := os.ReadDir(stateDir)
 	if err != nil {
 		t.Fatal(err)
@@ -1825,7 +1791,7 @@ func TestWriteLiveStateConcurrentSafe(t *testing.T) {
 			t.Fatalf("unexpected leftover temp file: %s", entry.Name())
 		}
 	}
-	data, err := os.ReadFile(filepath.Join(stateDir, "bk-concurrent.json"))
+	data, err := os.ReadFile(filepath.Join(stateDir, storage.SafePart(backupID)+".json"))
 	if err != nil {
 		t.Fatalf("read final live state: %v", err)
 	}
@@ -1833,7 +1799,167 @@ func TestWriteLiveStateConcurrentSafe(t *testing.T) {
 	if err := json.Unmarshal(data, &got); err != nil {
 		t.Fatalf("unmarshal final live state: %v\n%s", err, string(data))
 	}
-	if got.BackupID != "bk-concurrent" || got.TaskID != "task-live-concurrent" || got.Stage != StageCopyToNAS {
+	if got.BackupID != backupID || got.TaskID != taskID || got.Stage != wantStage {
 		t.Fatalf("unexpected final live state: %+v", got)
 	}
+}
+
+func assertNonCompletedEventsKeepDone(t *testing.T, recorder *progressRecorder, wantResult string, wantDone, total int) {
+	t.Helper()
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	matched := 0
+	for _, ev := range recorder.events {
+		if ev.Unit == nil {
+			continue
+		}
+		if ev.Unit.Result == "completed" {
+			t.Fatalf("unexpected completed unit event in %s run: %+v", wantResult, ev)
+		}
+		if ev.Unit.Result == wantResult {
+			matched++
+			if ev.Done != wantDone || ev.Total != total {
+				t.Fatalf("%s event changed Done/Total: got %d/%d want %d/%d (event=%+v)", wantResult, ev.Done, ev.Total, wantDone, total, ev)
+			}
+		}
+	}
+	if matched == 0 {
+		t.Fatalf("expected at least one %q unit event, got none (events=%+v)", wantResult, recorder.events)
+	}
+}
+
+func setupSlicedProgressFixture(t *testing.T, source clickhouse.Source, staged bool, preDone, concurrency int) (*Service, *storage.Store, *model.BackupManifest, *progressRecorder, int) {
+	t.Helper()
+	dest := t.TempDir()
+	stagingDir := t.TempDir()
+	store, err := storage.NewStore(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &progressRecorder{}
+	svc := fastStagedService(source, stagingDir, recorder)
+	svc.ForceStaging = staged
+	svc.staged = staged
+	svc.CopyWorkers = 1
+
+	manifest := &model.BackupManifest{
+		ID:        "bk-progress-count",
+		Database:  "default",
+		DateRange: dayRange(),
+		Split:     &model.SplitConfig{Enabled: true, Concurrency: concurrency},
+		CreatedAt: time.Now().UTC(),
+		Tables: []model.TableManifest{{
+			Name:      "events",
+			StartedAt: time.Now().UTC(),
+		}},
+	}
+	if err := svc.planDaySlices(context.Background(), *manifest, &manifest.Tables[0]); err != nil {
+		t.Fatalf("planDaySlices failed: %v", err)
+	}
+	for i := range manifest.Tables[0].Slices {
+		if i < preDone {
+			sl := &manifest.Tables[0].Slices[i]
+			sl.Status = model.TableCompleted
+			sl.Rows = 1
+			sl.Bytes = 10
+			sl.Days = []model.DateFile{{Date: sl.Day, File: storage.DayFileRel("events", sl.Day), Rows: 1, Bytes: 10}}
+		}
+	}
+	total := len(manifest.Tables[0].Slices)
+	if err := store.SaveManifest(*manifest); err != nil {
+		t.Fatal(err)
+	}
+	return svc, store, manifest, recorder, total
+}
+
+func TestSlicedDayProgressNonCompletedEventsDoNotIncrementDone(t *testing.T) {
+	t.Run("staged_gap", func(t *testing.T) {
+		const preDone = 1
+		svc, store, manifest, recorder, total := setupSlicedProgressFixture(t, &recordingSource{}, true, preDone, 1)
+		var failures int32 = 1000
+		installDestFailures(svc, store.Root, &failures)
+
+		done := preDone
+		if err := svc.exportSliced(context.Background(), store, manifest, &manifest.Tables[0], &done, total); err != nil {
+			t.Fatalf("expected gap-recorded return without fatal error, got: %v", err)
+		}
+		if done != preDone {
+			t.Fatalf("gap must not increment done: got %d want %d", done, preDone)
+		}
+		if len(manifest.Gaps) != total-preDone {
+			t.Fatalf("expected %d gaps, got %+v", total-preDone, manifest.Gaps)
+		}
+		assertNonCompletedEventsKeepDone(t, recorder, "gap", preDone, total)
+	})
+
+	t.Run("direct_failed", func(t *testing.T) {
+		const preDone = 1
+		svc, store, manifest, recorder, total := setupSlicedProgressFixture(t, &recordingSource{failNext: fs.ErrPermission}, false, preDone, 1)
+
+		done := preDone
+		err := svc.exportSliced(context.Background(), store, manifest, &manifest.Tables[0], &done, total)
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("expected fs.ErrPermission, got %v", err)
+		}
+		if done != preDone {
+			t.Fatalf("direct failure must not increment done: got %d want %d", done, preDone)
+		}
+		assertNonCompletedEventsKeepDone(t, recorder, "failed", preDone, total)
+	})
+
+	t.Run("staged_failed", func(t *testing.T) {
+		const preDone = 1
+		svc, store, manifest, recorder, total := setupSlicedProgressFixture(t, &recordingSource{failNext: fs.ErrPermission}, true, preDone, 1)
+
+		done := preDone
+		err := svc.exportSliced(context.Background(), store, manifest, &manifest.Tables[0], &done, total)
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("expected fs.ErrPermission, got %v", err)
+		}
+		if done != preDone {
+			t.Fatalf("staged failure must not increment done: got %d want %d", done, preDone)
+		}
+		assertNonCompletedEventsKeepDone(t, recorder, "failed", preDone, total)
+	})
+}
+
+func TestEmitStageAndUnitMetricsConcurrentSafe(t *testing.T) {
+	stateDir := t.TempDir()
+	recorder := &progressRecorder{}
+	svc := fastStagedService(&recordingSource{}, t.TempDir(), recorder)
+	svc.LocalStateDir = stateDir
+	svc.TaskID = "task-emit-concurrent"
+
+	const workers = 16
+	const iters = 25
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				metrics := &model.UnitMetrics{
+					Table:  "events",
+					Day:    "2026-01-01",
+					Stage:  StageCopyToNAS,
+					Rows:   int64(w*iters + i),
+					Result: "completed",
+				}
+				if (w+i)%2 == 0 {
+					svc.emitStage("bk-emit-concurrent", "events", "2026-01-01", StageCopyToNAS, metrics, "并发阶段上报")
+				} else {
+					svc.emitUnitMetrics("bk-emit-concurrent", "events", metrics, i+1, iters, "并发单元上报")
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	recorder.mu.Lock()
+	eventCount := len(recorder.events)
+	recorder.mu.Unlock()
+	if eventCount != workers*iters {
+		t.Fatalf("expected %d progress events, got %d", workers*iters, eventCount)
+	}
+	assertValidLiveStateFile(t, stateDir, "bk-emit-concurrent", "task-emit-concurrent", StageCopyToNAS)
 }
