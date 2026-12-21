@@ -448,6 +448,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 				finalizeUnitMetrics(wholeMetrics, "failed", exportErr)
 				table.Metrics = wholeMetrics
 				s.logUnitMetrics(manifest.ID, table.Name, "", wholeMetrics)
+				s.emitUnitMetrics(manifest.ID, table.Name, wholeMetrics, done, total, "导出失败")
 			}
 			if errors.Is(exportErr, context.Canceled) || errors.Is(exportErr, context.DeadlineExceeded) || ctx.Err() != nil {
 				return s.interrupted(ctx, store, manifest, exportErr)

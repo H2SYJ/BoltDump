@@ -20,15 +20,24 @@ function taskRetrying(t){return (t.retries||[]).some(r=>r&&r.next);}
 function unitPlace(r){if(r.day)return `日期 ${r.day}`;if(r.rangeFrom&&r.rangeTo)return `整表 · ${r.rangeFrom} 至 ${r.rangeTo}（不含）`;return '整表';}
 function retryLine(r,now){const ms=Date.parse(r.next||'');const left=isFinite(ms)?Math.max(0,Math.ceil((ms-now)/1000)):0;const when=isFinite(ms)?new Date(ms).toLocaleTimeString():'—';const attempt=Math.min(3,Math.max(1,Number(r.attempts)||1));return `${r.table||'表'} · ${unitPlace(r)} · ${r.reason||'导出读取中断'} · 已尝试 ${r.attempts||0} 次 · 下次重试 ${when}${left?`（剩余 ${left} 秒）`:''} · 第 ${attempt}/3 次重试`;}
 function gapLine(g){return `${g.table||'表'} · ${unitPlace(g)} · ${g.reason||'导出读取中断'} · 已尝试 ${g.attempts||0} 次`;}
+function renderUnitMetricLine(u){
+ const speed=u.bytesPerSec?` · ${fmtBytes(u.bytesPerSec)}/s`:'';
+ const reason=u.error?` · 失败原因 ${u.error}`:'';
+ return node('div',`最近单元 ${u.table||'表'}${u.day?' '+u.day:''}：查询 ${fmtMs(u.queryMs)} / 读取传输 ${fmtMs(u.readMs)} / 本地 ${fmtMs(u.localWriteMs)} / 刷新同步 ${fmtMs(u.flushSyncMs)} / 复制 ${fmtMs(u.copyMs)} / 提交 ${fmtMs(u.commitMs)} / 清单 ${fmtMs(u.manifestMs)} / 排队 ${fmtMs(u.queueWaitMs)} / 重试等待 ${fmtMs(u.retryWaitMs)} · 总 ${fmtMs(u.totalMs)}（阶段累计 ${fmtMs(u.stageSumMs)}）· ${u.rows||0} 行 / ${fmtBytes(u.bytes)}${speed} · 重试 ${u.retries||0} 次 · ${u.result||''}${reason}`,'field-hint mono');
+}
+function renderTaskMetrics(card,m){
+ if(!m)return;
+ card.append(node('div',`性能（${m.units||0} 个单元，多单元可并行重叠，阶段累计与单元总耗时均非任务墙钟）：单元总耗时累计 ${fmtMs(m.totalMs)} · 查询 ${fmtMs(m.queryMs)} · 读取传输 ${fmtMs(m.readMs)} · 本地写入 ${fmtMs(m.localWriteMs)} · 刷新同步 ${fmtMs(m.flushSyncMs)} · 复制 ${fmtMs(m.copyMs)} · 提交 ${fmtMs(m.commitMs)} · 清单 ${fmtMs(m.manifestMs)} · 排队 ${fmtMs(m.queueWaitMs)} · 重试等待 ${fmtMs(m.retryWaitMs)} · ${m.rows||0} 行 / ${fmtBytes(m.bytes)} · 重试 ${m.retries||0} 次`,'field-hint mono'));
+ for(const u of (m.recent||[]).slice(-2))card.append(renderUnitMetricLine(u));
+ if(m.hint)card.append(node('div',m.hint,'callout warn'));
+}
 function renderTaskCard(t,now){
  const retrying=taskRetrying(t),gaps=t.gaps||[],card=node('div',null,'callout '+(retrying?'warn':(gaps.length?'danger':'info')));
  const head=node('div',null,'toast-head');
  head.append(node('strong',`${taskKind(t.kind)} · #${t.id||'当前任务'} · ${t.source||''}`),node('span',retrying?'重试等待中':(gaps.length?'已有缺口 · 继续导出':'执行中'),'pill '+(retrying?'pill-warning':(gaps.length?'pill-danger':'pill-info'))));
  card.append(head,node('div',`${t.scope?t.scope+' · ':''}${t.progress||'准备中'}`,'field-hint mono'));
  if(t.stage||t.stagingDir)card.append(node('div',`当前阶段：${t.stage||'准备中'} · 本地中转目录：${t.stagingDir||'—'}`,(t.stage==='复制到 NAS'||t.stage==='查询到本地'||t.stage==='提交确认'||t.stage==='写入本地目标')?'callout info mono':'field-hint mono'));
- if(t.metrics){const m=t.metrics;card.append(node('div',`性能（${m.units||0} 个单元，阶段累计与总耗时分开统计）：总耗时（单元累计）${fmtMs(m.totalMs)} · 查询 ${fmtMs(m.queryMs)} · 本地写入 ${fmtMs(m.localWriteMs)} · 刷新同步 ${fmtMs(m.flushSyncMs)} · 复制 ${fmtMs(m.copyMs)} · 提交 ${fmtMs(m.commitMs)} · 清单 ${fmtMs(m.manifestMs)} · 排队 ${fmtMs(m.queueWaitMs)} · 重试等待 ${fmtMs(m.retryWaitMs)} · 重试 ${m.retries||0} 次`,'field-hint mono'));
-  for(const u of (m.recent||[]).slice(-2)){card.append(node('div',`最近单元 ${u.table||'表'}${u.day?' '+u.day:''}：查询 ${fmtMs(u.queryMs)} / 本地 ${fmtMs(u.localWriteMs)} / 刷新同步 ${fmtMs(u.flushSyncMs)} / 复制 ${fmtMs(u.copyMs)} / 提交 ${fmtMs(u.commitMs)} / 清单 ${fmtMs(u.manifestMs)} · 总 ${fmtMs(u.totalMs)}${u.bytesPerSec?` · ${fmtBytes(u.bytesPerSec)}/s`:''} · ${u.result||''}`,'field-hint mono'));}
-  if(m.hint)card.append(node('div',m.hint,'callout warn'));}
+ renderTaskMetrics(card,t.metrics);
  if(t.verify){const full=t.verify.mode==='full';card.append(node('div',`${full?'完整核验 (SHA-256)':'快速核验'} · 并发 ${t.verify.concurrency||2} · 已核验 ${t.verify.verifiedFiles||0}/${t.verify.totalFiles||0} 个文件`,'field-hint mono'));}
  for(const r of (t.retries||[]))if(r&&r.next)card.append(node('div',retryLine(r,now),'callout warn mono'));
  if(gaps.length)card.append(node('div',`已有缺口 · 其余日期或表继续导出，结束后汇总，不标记成功：${gaps.map(gapLine).join('；')}`,'callout warn'));

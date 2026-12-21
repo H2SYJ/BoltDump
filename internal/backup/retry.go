@@ -62,19 +62,24 @@ func retryable(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) || errors.Is(err, io.ErrShortWrite) {
+	if errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		return false
+	}
+	// Destination copy/commit failures (network drop, interrupted transfer,
+	// destination short write) retry from the local staging file without
+	// re-querying ClickHouse.
+	var copyErr *copyFailure
+	if errors.As(err, &copyErr) {
+		return true
+	}
+	// Local filesystem short writes must never arm a retry loop.
+	if errors.Is(err, io.ErrShortWrite) {
 		return false
 	}
 	// A staging artifact that cannot be trusted (missing/wrong size/digest
 	// mismatch) re-runs the query on the next attempt instead of copying bad
 	// data again.
 	if errors.Is(err, errStagingInvalid) {
-		return true
-	}
-	// Destination copy/commit failures (network drop, interrupted transfer)
-	// retry from the local staging file without re-querying ClickHouse.
-	var copyErr *copyFailure
-	if errors.As(err, &copyErr) {
 		return true
 	}
 	var broken *clickhouse.StreamBreak

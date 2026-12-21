@@ -159,7 +159,7 @@ func (s *Service) exportStagedSliced(ctx context.Context, store *storage.Store, 
 		p.workersWG.Add(1)
 		go func() {
 			defer p.workersWG.Done()
-			p.produce(ctx, unit)
+			p.produce(unit)
 		}()
 	}
 
@@ -239,14 +239,15 @@ func (p *stagedPipeline) buildUnits() ([]*stagedUnit, int64, int) {
 	return units, preBytes, preOutstanding
 }
 
-func (p *stagedPipeline) produce(ctx context.Context, unit *stagedUnit) {
+func (p *stagedPipeline) produce(unit *stagedUnit) {
+	ctx := p.pipeCtx
 	slice := &p.table.Slices[unit.sliceIndex]
 	if unit.outstanding {
 		if err := p.enqueueUnit(ctx, unit); err != nil {
-			p.finishFailure(unit, err)
-			if p.pipeCtx.Err() == nil && ctx.Err() == nil {
+			if p.pipeCtx.Err() == nil {
 				p.setErr(err)
 			}
+			p.finishFailure(unit, err)
 		}
 		return
 	}
@@ -266,10 +267,10 @@ func (p *stagedPipeline) produce(ctx context.Context, unit *stagedUnit) {
 		return
 	}
 	if err != nil {
-		p.finishFailure(unit, err)
-		if p.pipeCtx.Err() == nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+		if p.pipeCtx.Err() == nil && !errors.Is(err, context.Canceled) {
 			p.setErr(err)
 		}
+		p.finishFailure(unit, err)
 	}
 }
 
@@ -279,6 +280,8 @@ func (p *stagedPipeline) acquireQuery(ctx context.Context, metrics *model.UnitMe
 	case p.querySem <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-p.pipeCtx.Done():
+		return nil, p.pipeCtx.Err()
 	}
 	if err := p.waitAdmission(ctx); err != nil {
 		<-p.querySem
@@ -290,10 +293,37 @@ func (p *stagedPipeline) acquireQuery(ctx context.Context, metrics *model.UnitMe
 	return func() { <-p.querySem }, nil
 }
 
+func (p *stagedPipeline) checkAdmission(limit int64, minFree uint64) (bool, <-chan struct{}, error) {
+	p.mu.Lock()
+	ch := p.notify
+	staged := p.stagingBytes
+	active := p.activeCopies
+	outstanding := p.outstanding
+	p.mu.Unlock()
+	queueFull := len(p.copyQueue) >= cap(p.copyQueue)
+	capBlocked := staged >= limit
+	free, err := p.svc.freeSpace(p.svc.stagingRoot())
+	if err != nil {
+		return false, nil, fmt.Errorf("检查本地中转目录可用空间：%w", err)
+	}
+	spaceBlocked := free < minFree
+	if !queueFull && !capBlocked && !spaceBlocked {
+		return true, nil, nil
+	}
+	idle := len(p.copyQueue) == 0 && active == 0 && outstanding == 0
+	if idle && spaceBlocked && !queueFull && !capBlocked {
+		return false, nil, fmt.Errorf("本地中转目录预留空间不足：%s 当前可用 %s，至少需要 %s", p.svc.stagingRoot(), humanBytes(int64(free)), humanBytes(int64(minFree)))
+	}
+	if idle && capBlocked {
+		return false, nil, fmt.Errorf("本地中转目录占用达到容量上限（%s）：已有 %s 中转文件等待续接或清理", humanBytes(limit), humanBytes(staged))
+	}
+	return false, ch, nil
+}
+
 // waitAdmission applies bounded backpressure before a new query starts: pause
 // while the copy queue is full, staged bytes reach the capacity cap, or the
 // reserved local free space is below the minimum. Waits are cancelled by the
-// task context and wake whenever a copy dequeues/frees queue or disk capacity.
+// task or pipeline context and wake whenever a copy frees queue or disk capacity.
 func (p *stagedPipeline) waitAdmission(ctx context.Context) error {
 	limit := p.svc.stagingLimit()
 	minFree := p.svc.minStagingFree()
@@ -301,31 +331,21 @@ func (p *stagedPipeline) waitAdmission(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		p.mu.Lock()
-		ch := p.notify
-		staged := p.stagingBytes
-		active := p.activeCopies
-		outstanding := p.outstanding
-		p.mu.Unlock()
-		queueFull := len(p.copyQueue) >= cap(p.copyQueue)
-		capBlocked := staged >= limit
-		free, err := p.svc.freeSpace(p.svc.stagingRoot())
+		if err := p.pipeCtx.Err(); err != nil {
+			return err
+		}
+		ready, ch, err := p.checkAdmission(limit, minFree)
 		if err != nil {
-			return fmt.Errorf("检查本地中转目录可用空间：%w", err)
+			return err
 		}
-		spaceBlocked := free < minFree
-		if !queueFull && !capBlocked && !spaceBlocked {
+		if ready {
 			return nil
-		}
-		if spaceBlocked && !queueFull && !capBlocked && len(p.copyQueue) == 0 && active == 0 && outstanding == 0 {
-			return fmt.Errorf("本地中转目录预留空间不足：%s 当前可用 %s，至少需要 %s", p.svc.stagingRoot(), humanBytes(int64(free)), humanBytes(int64(minFree)))
-		}
-		if capBlocked && len(p.copyQueue) == 0 && active == 0 && outstanding == 0 {
-			return fmt.Errorf("本地中转目录占用达到容量上限（%s）：已有 %s 中转文件等待续接或清理", humanBytes(limit), humanBytes(staged))
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-p.pipeCtx.Done():
+			return p.pipeCtx.Err()
 		case <-ch:
 		}
 	}
@@ -339,6 +359,8 @@ func (p *stagedPipeline) enqueueUnit(ctx context.Context, unit *stagedUnit) erro
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-p.pipeCtx.Done():
+		return p.pipeCtx.Err()
 	}
 }
 
@@ -458,18 +480,18 @@ func (p *stagedPipeline) processCopy(unit *stagedUnit) {
 	if err != nil {
 		if errors.Is(err, errCopyNeedsRequery) {
 			if unit.recycles >= maxStagingRecycles {
-				p.finishFailure(unit, err)
 				p.setErr(fmt.Errorf("staged artifact for %s day %s is still invalid after %d re-queries: %w", p.table.Name, slice.Day, maxStagingRecycles, err))
+				p.finishFailure(unit, err)
 				return
 			}
 			unit.recycles++
 			p.handBackForRequery(unit)
 			return
 		}
-		p.finishFailure(unit, err)
 		if p.pipeCtx.Err() == nil && !errors.Is(err, context.Canceled) {
 			p.setErr(err)
 		}
+		p.finishFailure(unit, err)
 		return
 	}
 	if gap != nil {
@@ -511,10 +533,10 @@ func (p *stagedPipeline) processRequery(unit *stagedUnit) {
 		return
 	}
 	if err != nil {
-		p.finishFailure(unit, err)
 		if p.pipeCtx.Err() == nil && !errors.Is(err, context.Canceled) {
 			p.setErr(err)
 		}
+		p.finishFailure(unit, err)
 	}
 }
 

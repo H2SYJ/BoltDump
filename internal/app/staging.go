@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/H2SYJ/BoltDump/internal/backup"
+	"github.com/H2SYJ/BoltDump/internal/clickhouse"
 	"github.com/H2SYJ/BoltDump/internal/model"
 	"github.com/H2SYJ/BoltDump/internal/storage"
 )
@@ -89,6 +90,7 @@ func addUnitMetrics(tm *model.TaskMetrics, u *model.UnitMetrics) {
 	tm.QueueWaitMs += u.QueueWaitMs
 	tm.RetryWaitMs += u.RetryWaitMs
 	tm.QueryMs += u.QueryMs
+	tm.ReadMs += u.ReadMs
 	tm.LocalWriteMs += u.LocalWriteMs
 	tm.FlushSyncMs += u.FlushSyncMs
 	tm.CopyMs += u.CopyMs
@@ -103,6 +105,7 @@ func addUnitMetrics(tm *model.TaskMetrics, u *model.UnitMetrics) {
 		tm.Hint = u.Hint
 	}
 	snapshot := *u
+	snapshot.Error = clickhouse.SafeReason(snapshot.Error)
 	tm.Recent = append(tm.Recent, snapshot)
 	if len(tm.Recent) > 8 {
 		tm.Recent = tm.Recent[len(tm.Recent)-8:]

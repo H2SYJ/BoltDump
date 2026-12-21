@@ -86,8 +86,10 @@ func finalizeUnitMetrics(m *model.UnitMetrics, result string, err error) {
 	m.Result = result
 	if err != nil {
 		m.Error = clickhouse.SafeReason(err.Error())
+	} else if result == "completed" {
+		m.Error = ""
 	}
-	m.StageSumMs = m.QueueWaitMs + m.RetryWaitMs + m.QueryMs + m.LocalWriteMs + m.FlushSyncMs + m.CopyMs + m.CommitMs + m.ManifestMs
+	m.StageSumMs = m.QueueWaitMs + m.RetryWaitMs + m.QueryMs + m.ReadMs + m.LocalWriteMs + m.FlushSyncMs + m.CopyMs + m.CommitMs + m.ManifestMs
 	if m.TotalMs > 0 {
 		m.BytesPerSec = float64(m.Bytes) * 1000 / float64(m.TotalMs)
 		m.RowsPerSec = float64(m.Rows) * 1000 / float64(m.TotalMs)
@@ -103,6 +105,9 @@ func SlowCopyHint(m model.UnitMetrics) string {
 		return ""
 	}
 	base := m.QueryMs
+	if m.ReadMs > base {
+		base = m.ReadMs
+	}
 	if m.LocalWriteMs > base {
 		base = m.LocalWriteMs
 	}
@@ -112,8 +117,8 @@ func SlowCopyHint(m model.UnitMetrics) string {
 	if m.CopyMs < 3*base {
 		return ""
 	}
-	return fmt.Sprintf("本单元复制阶段 %d ms，明显高于查询 %d ms / 本地写入 %d ms（%d 行 / %s）；该提示仅基于本次样本，不能单独判定为慢速根因，请结合后续单元及网络/NAS 状态判断。",
-		m.CopyMs, m.QueryMs, m.LocalWriteMs, m.Rows, humanBytes(m.Bytes))
+	return fmt.Sprintf("本单元复制阶段 %d ms，明显高于查询 %d ms / 读取传输 %d ms / 本地写入 %d ms（%d 行 / %s）；该提示仅基于本次样本，不能单独判定为慢速根因，请结合后续单元及网络/NAS 状态判断。",
+		m.CopyMs, m.QueryMs, m.ReadMs, m.LocalWriteMs, m.Rows, humanBytes(m.Bytes))
 }
 
 func stagedNote(staged bool) string {
@@ -349,11 +354,34 @@ type writeResult struct {
 	digest string
 }
 
+func recordExportTimings(metrics *model.UnitMetrics, start time.Time, exportElapsed time.Duration, sink *bufferSink) {
+	if metrics == nil || sink == nil {
+		return
+	}
+	blocked := sink.BlockDuration()
+	first := sink.FirstWrite()
+	queryElapsed := exportElapsed
+	if !first.IsZero() {
+		queryElapsed = first.Sub(start)
+	}
+	if queryElapsed < 0 {
+		queryElapsed = 0
+	}
+	readElapsed := exportElapsed - blocked - queryElapsed
+	if readElapsed < 0 {
+		readElapsed = 0
+	}
+	metrics.QueryMs += queryElapsed.Milliseconds()
+	metrics.ReadMs += readElapsed.Milliseconds()
+	metrics.LocalWriteMs += blocked.Milliseconds()
+}
+
 // writeUnitFile streams one export unit into a local .part file through the
 // buffer sink: Write does hashing and buffered writes, Flush reports short
 // writes, Sync persists, and any error removes the partial file. Query time
-// excludes time blocked in file writes, which is reported as local write
-// time; the final flush/sync is reported separately.
+// covers waiting for the first row, Read time covers streaming/transferring
+// the rest and excludes time blocked in file writes (local write time); the
+// final flush/sync is reported separately.
 func (s *Service) writeUnitFile(ctx context.Context, partPath string, metrics *model.UnitMetrics, stream streamFunc) (writeResult, error) {
 	if err := os.MkdirAll(filepath.Dir(partPath), 0o755); err != nil {
 		return writeResult{}, fmt.Errorf("create output directory: %w", err)
@@ -369,16 +397,7 @@ func (s *Service) writeUnitFile(ctx context.Context, partPath string, metrics *m
 	sink := newBufferSink(ctx, f, h, ResolveBufferSize(s.BufferSize))
 	start := time.Now()
 	rows, bytes, exportErr := stream(sink)
-	exportElapsed := time.Since(start)
-	blocked := sink.BlockDuration()
-	if metrics != nil {
-		q := exportElapsed - blocked
-		if q < 0 {
-			q = 0
-		}
-		metrics.QueryMs += q.Milliseconds()
-		metrics.LocalWriteMs += blocked.Milliseconds()
-	}
+	recordExportTimings(metrics, start, time.Since(start), sink)
 	flushStart := time.Now()
 	var flushErr error
 	if exportErr == nil {
@@ -561,8 +580,12 @@ func (s *Service) logUnitMetrics(id, table, day string, m *model.UnitMetrics) {
 	if day != "" {
 		label += " " + day
 	}
-	unitLog.Infof(module, "任务 %s · %s · 单元耗时：总 %d ms（阶段累计 %d ms）· 查询 %d ms / 本地写入 %d ms / 刷新同步 %d ms / NAS复制 %d ms / NAS提交 %d ms / 清单 %d ms / 排队 %d ms / 重试等待 %d ms（重试 %d 次）· %d 行 / %s · 吞吐 %s/s · staging=%v · 结果 %s",
-		id, label, m.TotalMs, m.StageSumMs, m.QueryMs, m.LocalWriteMs, m.FlushSyncMs, m.CopyMs, m.CommitMs, m.ManifestMs, m.QueueWaitMs, m.RetryWaitMs, m.Retries, m.Rows, humanBytes(m.Bytes), humanBytes(int64(m.BytesPerSec)), m.StagingUsed, m.Result)
+	reason := clickhouse.SafeReason(m.Error)
+	if reason != "" {
+		reason = " · 失败原因 " + reason
+	}
+	unitLog.Infof(module, "任务 %s · %s · 单元耗时：总 %d ms（阶段累计 %d ms，并发单元阶段可重叠）· 查询 %d ms / 读取传输 %d ms / 本地写入 %d ms / 刷新同步 %d ms / NAS复制 %d ms / NAS提交 %d ms / 清单 %d ms / 排队 %d ms / 重试等待 %d ms（重试 %d 次）· %d 行 / %s · 吞吐 %s/s · staging=%v · 结果 %s%s",
+		id, label, m.TotalMs, m.StageSumMs, m.QueryMs, m.ReadMs, m.LocalWriteMs, m.FlushSyncMs, m.CopyMs, m.CommitMs, m.ManifestMs, m.QueueWaitMs, m.RetryWaitMs, m.Retries, m.Rows, humanBytes(m.Bytes), humanBytes(int64(m.BytesPerSec)), m.StagingUsed, m.Result, reason)
 	if m.Hint != "" {
 		unitLog.Warnf(module, "任务 %s · %s · %s", id, label, m.Hint)
 	}

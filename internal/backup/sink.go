@@ -47,13 +47,14 @@ type ExportFile interface {
 // blocking time (fills spilled to the underlying file) is tracked so the
 // query/read time can be separated from local file write time.
 type bufferSink struct {
-	ctx       context.Context
-	dst       io.Writer
-	hash      hash.Hash
-	buf       []byte
-	n         int
-	written   int64
-	blockTime time.Duration
+	ctx        context.Context
+	dst        io.Writer
+	hash       hash.Hash
+	buf        []byte
+	n          int
+	written    int64
+	blockTime  time.Duration
+	firstWrite time.Time
 }
 
 func newBufferSink(ctx context.Context, dst io.Writer, h hash.Hash, size int) *bufferSink {
@@ -64,6 +65,9 @@ func newBufferSink(ctx context.Context, dst io.Writer, h hash.Hash, size int) *b
 }
 
 func (s *bufferSink) Write(p []byte) (int, error) {
+	if len(p) > 0 && s.firstWrite.IsZero() {
+		s.firstWrite = time.Now()
+	}
 	if s.ctx != nil {
 		if err := s.ctx.Err(); err != nil {
 			return 0, err
@@ -134,3 +138,4 @@ func (s *bufferSink) Flush() error {
 
 func (s *bufferSink) Written() int64               { return s.written }
 func (s *bufferSink) BlockDuration() time.Duration { return s.blockTime }
+func (s *bufferSink) FirstWrite() time.Time        { return s.firstWrite }

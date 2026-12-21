@@ -359,9 +359,14 @@ const (
 // UnitMetrics is the structured stage breakdown of one backup unit (a table
 // for the single-file layout, or table×day for the days layout). Durations
 // are wall-clock milliseconds of each stage; TotalMs is the unit's wall-clock
-// lifetime from entering the queue to completion/failure. Stage sum plus
-// queue/retry waiting is reported separately so overlapping/deferred time is
-// not silently folded into one total. No credentials or SQL text are stored.
+// lifetime from entering the queue to completion/failure. QueryMs covers
+// waiting for the query to produce its first row, ReadMs covers streaming /
+// transferring the rest while excluding local write blocking, and stage sum
+// plus queue/retry waiting is reported separately so overlapping/deferred time
+// is not silently folded into one total. Across units, stages may overlap in
+// parallel (e.g. a later day's query/read runs while another day copies to
+// NAS), so neither stage sum nor cumulative unit TotalMs is task wall-clock.
+// No credentials or SQL text are stored; Error is sanitized before exposure.
 type UnitMetrics struct {
 	Table        string    `json:"table,omitempty"`
 	Day          string    `json:"day,omitempty"`
@@ -373,6 +378,7 @@ type UnitMetrics struct {
 	QueueWaitMs  int64     `json:"queueWaitMs"`
 	RetryWaitMs  int64     `json:"retryWaitMs"`
 	QueryMs      int64     `json:"queryMs"`
+	ReadMs       int64     `json:"readMs"`
 	LocalWriteMs int64     `json:"localWriteMs"`
 	FlushSyncMs  int64     `json:"flushSyncMs"`
 	CopyMs       int64     `json:"copyMs"`
@@ -397,6 +403,7 @@ type TaskMetrics struct {
 	QueueWaitMs  int64         `json:"queueWaitMs"`
 	RetryWaitMs  int64         `json:"retryWaitMs"`
 	QueryMs      int64         `json:"queryMs"`
+	ReadMs       int64         `json:"readMs"`
 	LocalWriteMs int64         `json:"localWriteMs"`
 	FlushSyncMs  int64         `json:"flushSyncMs"`
 	CopyMs       int64         `json:"copyMs"`

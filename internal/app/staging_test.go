@@ -159,11 +159,15 @@ func TestSetBackupProgressFoldsUnitMetricsAndCopiesSnapshots(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		u := &model.UnitMetrics{
 			Day: "2026-01-" + twoDigit(i+1), Table: "events", Rows: int64(i + 1), Bytes: int64(i+1) * 100,
-			QueryMs: 10, LocalWriteMs: 2, FlushSyncMs: 3, CopyMs: 40, CommitMs: 5, ManifestMs: 1,
-			QueueWaitMs: 7, RetryWaitMs: 8, Retries: i % 2, TotalMs: 60, StageSumMs: 76, Result: "completed", StagingUsed: true,
+			QueryMs: 10, ReadMs: 4, LocalWriteMs: 2, FlushSyncMs: 3, CopyMs: 40, CommitMs: 5, ManifestMs: 1,
+			QueueWaitMs: 7, RetryWaitMs: 8, Retries: i % 2, TotalMs: 60, StageSumMs: 80, Result: "completed", StagingUsed: true,
 		}
 		if i == 4 {
 			u.Hint = "慢复制提示：仅基于本次样本"
+		}
+		if i == 9 {
+			u.Result = "failed"
+			u.Error = "connect https://alice:secret@ch.internal:8443/ timeout"
 		}
 		a.setBackupProgress(backup.Progress{ID: v.Version, Table: "events", Done: i + 1, Total: 10, Message: "done", Unit: u})
 	}
@@ -172,7 +176,7 @@ func TestSetBackupProgressFoldsUnitMetricsAndCopiesSnapshots(t *testing.T) {
 	if m == nil || m.Units != 10 || len(m.Recent) != 8 {
 		t.Fatalf("metrics folding mismatch: %+v", m)
 	}
-	if m.Rows != 55 || m.Bytes != 5500 || m.QueryMs != 100 || m.CopyMs != 400 || m.TotalMs != 600 {
+	if m.Rows != 55 || m.Bytes != 5500 || m.QueryMs != 100 || m.ReadMs != 40 || m.CopyMs != 400 || m.TotalMs != 600 {
 		t.Fatalf("metrics sums mismatch: %+v", m)
 	}
 	if m.Retries != 5 || m.QueueWaitMs != 70 || m.RetryWaitMs != 80 {
@@ -180,6 +184,9 @@ func TestSetBackupProgressFoldsUnitMetricsAndCopiesSnapshots(t *testing.T) {
 	}
 	if m.Hint != "慢复制提示：仅基于本次样本" {
 		t.Fatalf("hint not propagated: %q", m.Hint)
+	}
+	if lastErr := m.Recent[7].Error; strings.Contains(lastErr, "secret") || !strings.Contains(lastErr, "[已隐藏]") {
+		t.Fatalf("recent unit error must be sanitized: %q", lastErr)
 	}
 	if m.Recent[0].Day != "2026-01-03" || m.Recent[7].Day != "2026-01-10" {
 		t.Fatalf("recent window must keep the last 8 units: %+v", m.Recent)

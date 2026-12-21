@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/H2SYJ/BoltDump/internal/clickhouse"
+	"github.com/H2SYJ/BoltDump/internal/logging"
 	"github.com/H2SYJ/BoltDump/internal/model"
 	"github.com/H2SYJ/BoltDump/internal/storage"
 )
@@ -70,6 +73,18 @@ func (p *progressRecorder) hasStage(stage, table, day string) bool {
 		}
 	}
 	return false
+}
+
+func (p *progressRecorder) stageCount(stage, table string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, ev := range p.events {
+		if ev.Stage == stage && ev.Table == table {
+			n++
+		}
+	}
+	return n
 }
 
 type partialFailFile struct {
@@ -811,10 +826,11 @@ func TestStagedPipelineQueriesNextDayWhileCopyBlocked(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("first copy never started")
 	}
-	// While day 1 is still blocked in NAS copy, day 2 must complete its
-	// query + local staging without waiting for the copy to finish.
+	// While day 1 is still blocked in NAS copy, a second day must complete its
+	// query + local staging without waiting for the copy to finish (producer
+	// goroutine scheduling order across days is nondeterministic).
 	deadline := time.Now().Add(5 * time.Second)
-	for !(source.callCount() >= 2 && rec.hasStage(StageQueryToLocal, "events", "2026-01-02")) {
+	for !(source.callCount() >= 2 && rec.stageCount(StageQueryToLocal, "events") >= 2) {
 		select {
 		case <-done:
 			t.Fatalf("backup ended early: %v calls=%d events=%+v", startErr, source.callCount(), rec.events)
@@ -854,7 +870,7 @@ func TestStagedPipelineQueriesNextDayWhileCopyBlocked(t *testing.T) {
 			t.Fatalf("slice %s missing committed pipeline metadata: %+v", slice.Day, slice)
 		}
 		m := slice.Metrics
-		sum := m.QueueWaitMs + m.RetryWaitMs + m.QueryMs + m.LocalWriteMs + m.FlushSyncMs + m.CopyMs + m.CommitMs + m.ManifestMs
+		sum := m.QueueWaitMs + m.RetryWaitMs + m.QueryMs + m.ReadMs + m.LocalWriteMs + m.FlushSyncMs + m.CopyMs + m.CommitMs + m.ManifestMs
 		if m.StageSumMs != sum {
 			t.Fatalf("slice %s stage sum mismatch: %d != %d (%+v)", slice.Day, m.StageSumMs, sum, m)
 		}
@@ -1176,5 +1192,390 @@ func TestStagedPipelineCopyFailureKeepsStagingAndResumeCopiesWithoutRequery(t *t
 	}
 	if got := walkFiles(t, stagingDir); len(got) != 0 {
 		t.Fatalf("staging must be cleaned after resumed copy, got %v", got)
+	}
+}
+
+type blockingPermissionCopyFile struct {
+	*os.File
+	once    *sync.Once
+	started chan struct{}
+	release <-chan struct{}
+}
+
+func (f *blockingPermissionCopyFile) Write(p []byte) (int, error) {
+	f.once.Do(func() { close(f.started) })
+	<-f.release
+	return 0, fs.ErrPermission
+}
+
+// TestStagedPipelineInternalCancelUnblocksWaitingQueries reproduces the
+// internal-cancellation deadlock where setErr cancels p.pipeCtx while sibling
+// producers are blocked in waitAdmission (backpressure) and acquireQuery
+// (semaphore), verifying prompt exit, preserved root error, and resumability.
+func TestStagedPipelineInternalCancelUnblocksWaitingQueries(t *testing.T) {
+	dest := t.TempDir()
+	stagingDir := t.TempDir()
+	source := &recordingSource{}
+	svc := fastStagedService(source, stagingDir, nil)
+	svc.ForceStaging = true
+	svc.StagingMaxBytes = 1
+	svc.CopyWorkers = 1
+
+	var freeChecks atomic.Int32
+	admissionWaiting := make(chan struct{})
+	var admissionOnce sync.Once
+	svc.FreeSpace = func(string) (uint64, error) {
+		// Call 1 = preflight, Call 2 = day 1 admission, Call 3 = day 2 admission
+		// after day 1 has staged (stagingBytes >= StagingMaxBytes=1).
+		if freeChecks.Add(1) >= 3 {
+			admissionOnce.Do(func() { close(admissionWaiting) })
+		}
+		return 1 << 30, nil
+	}
+
+	copyStarted := make(chan struct{})
+	copyRelease := make(chan struct{})
+	var once sync.Once
+	root := filepath.Clean(dest)
+	svc.OpenFile = func(path string, flag int, perm os.FileMode) (ExportFile, error) {
+		f, err := os.OpenFile(path, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		clean := filepath.Clean(path)
+		if strings.HasPrefix(clean, root) && strings.HasSuffix(clean, ".part") && strings.Contains(clean, string(os.PathSeparator)+"tables"+string(os.PathSeparator)) {
+			return &blockingPermissionCopyFile{File: f, once: &once, started: copyStarted, release: copyRelease}, nil
+		}
+		return f, nil
+	}
+
+	done := make(chan struct{})
+	var manifest model.BackupManifest
+	var startErr error
+	go func() {
+		defer close(done)
+		manifest, startErr = svc.Start(context.Background(), model.BackupRequest{
+			Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+			Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
+		})
+	}()
+
+	select {
+	case <-copyStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("day 1 destination copy never started")
+	}
+	select {
+	case <-admissionWaiting:
+	case <-time.After(3 * time.Second):
+		t.Fatal("day 2 query never entered waitAdmission backpressure")
+	}
+	// Give day 3 a brief moment to block on querySem as well before triggering setErr.
+	time.Sleep(20 * time.Millisecond)
+	close(copyRelease)
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("staged pipeline deadlocked after internal setErr cancellation")
+	}
+	if startErr == nil || !errors.Is(startErr, fs.ErrPermission) {
+		t.Fatalf("expected root permission error preserved, got %v", startErr)
+	}
+	if errors.Is(startErr, context.Canceled) {
+		t.Fatalf("internal cancellation must not mask root error with context.Canceled: %v", startErr)
+	}
+	if manifest.Status != model.BackupFailed {
+		t.Fatalf("expected failed manifest, got %+v", manifest)
+	}
+	if got := source.callCount(); got != 1 {
+		t.Fatalf("only day 1 should have queried before backpressure + internal cancel, got %d", got)
+	}
+
+	// Day 1's complete staging checkpoint survives for resume without re-querying.
+	var stagedSlice model.SliceManifest
+	for _, s := range manifest.Tables[0].Slices {
+		if s.Stage == model.StageStaged {
+			stagedSlice = s
+			break
+		}
+	}
+	if stagedSlice.Day == "" || stagedSlice.StagingPath == "" || stagedSlice.StagingBytes == 0 || stagedSlice.Digest == "" {
+		t.Fatalf("expected at least one complete staged slice retained for resume: %+v", manifest.Tables[0].Slices)
+	}
+	abs := filepath.Join(stagingDir, filepath.FromSlash(stagedSlice.StagingPath))
+	if info, err := os.Stat(abs); err != nil || info.Size() != stagedSlice.StagingBytes {
+		t.Fatalf("retained staging file missing/corrupt: %v %+v", err, info)
+	}
+
+	source2 := &recordingSource{}
+	svc2 := fastStagedService(source2, stagingDir, nil)
+	svc2.ForceStaging = true
+	resumed, err := svc2.Resume(context.Background(), dest, manifest.ID)
+	if err != nil || resumed.Status != model.BackupCompleted {
+		t.Fatalf("resume after internal cancel failed: %v %+v", err, resumed)
+	}
+	if got := source2.callCount(); got != 2 {
+		t.Fatalf("resume must re-use staged day 1 and only query remaining 2 days, got %d", got)
+	}
+}
+
+type destShortWriteFile struct {
+	*os.File
+}
+
+func (f *destShortWriteFile) Write(p []byte) (int, error) {
+	if len(p) <= 1 {
+		return 0, nil
+	}
+	return len(p) / 2, nil
+}
+
+func installDestShortWrites(svc *Service, dest string, failures *int32) {
+	root := filepath.Clean(dest)
+	svc.OpenFile = func(path string, flag int, perm os.FileMode) (ExportFile, error) {
+		f, err := os.OpenFile(path, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		clean := filepath.Clean(path)
+		if strings.HasPrefix(clean, root) && strings.HasSuffix(clean, ".part") && strings.Contains(clean, string(os.PathSeparator)+"tables"+string(os.PathSeparator)) {
+			if atomic.AddInt32(failures, -1) >= 0 {
+				return &destShortWriteFile{File: f}, nil
+			}
+			atomic.AddInt32(failures, 1)
+		}
+		return f, nil
+	}
+}
+
+func TestStagedDestinationShortWriteRetriesCopyOnly(t *testing.T) {
+	if !retryable(&copyFailure{err: io.ErrShortWrite}) {
+		t.Fatal("destination copyFailure wrapping io.ErrShortWrite must be retryable")
+	}
+	if retryable(io.ErrShortWrite) {
+		t.Fatal("bare local io.ErrShortWrite must remain non-retryable")
+	}
+
+	dest := t.TempDir()
+	stagingDir := t.TempDir()
+	var failures int32 = 1
+	source := &recordingSource{}
+	svc := fastStagedService(source, stagingDir, nil)
+	svc.ForceStaging = true
+	installDestShortWrites(svc, dest, &failures)
+
+	manifest, err := svc.Start(context.Background(), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+		Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
+	})
+	if err != nil || manifest.Status != model.BackupCompleted {
+		t.Fatalf("destination short-write should recover via copy-only retry: %v %+v", err, manifest)
+	}
+	if got := source.callCount(); got != 3 {
+		t.Fatalf("destination short-write retry must not re-query ClickHouse, got %d calls", got)
+	}
+	retries := 0
+	for _, slice := range manifest.Tables[0].Slices {
+		if slice.Metrics != nil {
+			retries += slice.Metrics.Retries
+		}
+	}
+	if retries < 1 {
+		t.Fatalf("expected at least 1 copy retry recorded in slice metrics: %+v", manifest.Tables[0].Slices)
+	}
+	if got := walkFiles(t, stagingDir); len(got) != 0 {
+		t.Fatalf("staging must be cleaned after recovered copy, got %v", got)
+	}
+}
+
+func TestStagedDestinationShortWriteExhaustedKeepsStaging(t *testing.T) {
+	dest := t.TempDir()
+	stagingDir := t.TempDir()
+	var failures int32 = 100
+	source := &recordingSource{}
+	svc := fastStagedService(source, stagingDir, nil)
+	svc.ForceStaging = true
+	svc.CopyWorkers = 1
+	installDestShortWrites(svc, dest, &failures)
+
+	manifest, err := svc.Start(context.Background(), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+		Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
+	})
+	if err == nil || manifest.Status != model.BackupFailed || len(manifest.Gaps) != 3 {
+		t.Fatalf("expected failed gap manifest after short-write retry exhaustion: %v %+v", err, manifest)
+	}
+	if got := source.callCount(); got != 3 {
+		t.Fatalf("exhausted destination short-write retries must not re-query ClickHouse, got %d calls", got)
+	}
+	store, _ := storage.NewStore(dest)
+	for _, gap := range manifest.Gaps {
+		if gap.Attempts != 4 {
+			t.Fatalf("expected 4 attempts (1 + 3 copy retries), got %+v", gap)
+		}
+	}
+	for _, slice := range manifest.Tables[0].Slices {
+		if slice.Status == model.TableCompleted || slice.Stage != model.StageStaged || slice.StagingBytes == 0 || slice.Digest == "" {
+			t.Fatalf("slice %s must preserve complete staged metadata: %+v", slice.Day, slice)
+		}
+		if slice.Metrics == nil || slice.Metrics.Retries != 3 {
+			t.Fatalf("slice %s expected 3 copy retries in metrics: %+v", slice.Day, slice.Metrics)
+		}
+		abs := filepath.Join(stagingDir, filepath.FromSlash(slice.StagingPath))
+		if info, statErr := os.Stat(abs); statErr != nil || info.Size() != slice.StagingBytes {
+			t.Fatalf("slice %s complete staging file must be retained: %v %+v", slice.Day, statErr, info)
+		}
+		if _, statErr := os.Stat(store.DayFilePath(manifest.ID, "events", slice.Day)); !os.IsNotExist(statErr) {
+			t.Fatalf("slice %s final destination file must not exist: %v", slice.Day, statErr)
+		}
+		if _, statErr := os.Stat(store.DayFilePartPath(manifest.ID, "events", slice.Day)); !os.IsNotExist(statErr) {
+			t.Fatalf("slice %s destination .part file must be removed: %v", slice.Day, statErr)
+		}
+	}
+}
+
+type faultExportFile struct {
+	*os.File
+	failWriteOnFlush bool
+	failShortFlush   bool
+	failSync         bool
+}
+
+func (f *faultExportFile) Write(p []byte) (int, error) {
+	if f.failShortFlush {
+		if len(p) <= 1 {
+			return 0, nil
+		}
+		return len(p) / 2, nil
+	}
+	if f.failWriteOnFlush {
+		return 0, errors.New("simulated flush write error")
+	}
+	return f.File.Write(p)
+}
+
+func (f *faultExportFile) Sync() error {
+	if f.failSync {
+		return errors.New("simulated sync error")
+	}
+	return f.File.Sync()
+}
+
+func TestWriteUnitFileFlushAndSyncFailuresLeaveNoDestinationOrCompletedManifest(t *testing.T) {
+	cases := []struct {
+		name           string
+		failWriteFlush bool
+		failShortFlush bool
+		failSync       bool
+	}{
+		{name: "flush-write-error", failWriteFlush: true},
+		{name: "flush-short-write", failShortFlush: true},
+		{name: "sync-error", failSync: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := t.TempDir()
+			source := &recordingSource{}
+			svc := NewService(nil, source, "test-origin", nil)
+			svc.RetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+			svc.BufferSize = MinBufferBytes // larger than a single test row so stream succeeds and sink.Flush triggers the fault
+			svc.OpenFile = func(path string, flag int, perm os.FileMode) (ExportFile, error) {
+				f, err := os.OpenFile(path, flag, perm)
+				if err != nil {
+					return nil, err
+				}
+				return &faultExportFile{
+					File:             f,
+					failWriteOnFlush: tc.failWriteFlush,
+					failShortFlush:   tc.failShortFlush,
+					failSync:         tc.failSync,
+				}, nil
+			}
+			manifest, err := svc.Start(context.Background(), model.BackupRequest{
+				Database: "default", Tables: []string{"events"}, Destination: dest,
+			})
+			if err == nil || manifest.Status != model.BackupFailed {
+				t.Fatalf("expected backup failure on %s, got manifest=%+v err=%v", tc.name, manifest, err)
+			}
+			if got := source.callCount(); got != 1 {
+				t.Fatalf("local flush/sync failure must not arm retry loop, got %d calls", got)
+			}
+			store, _ := storage.NewStore(dest)
+			finalPath := store.TablePath(manifest.ID, "events")
+			if _, statErr := os.Stat(finalPath); !os.IsNotExist(statErr) {
+				t.Fatalf("destination file must not exist after %s: %v", tc.name, statErr)
+			}
+			if _, statErr := os.Stat(finalPath + ".part"); !os.IsNotExist(statErr) {
+				t.Fatalf("partial file must be cleaned after %s: %v", tc.name, statErr)
+			}
+			loaded, loadErr := store.LoadManifest(manifest.ID)
+			if loadErr != nil {
+				t.Fatal(loadErr)
+			}
+			if loaded.Restorable() || loaded.Status == model.BackupCompleted || loaded.Tables[0].Status == model.TableCompleted {
+				t.Fatalf("persisted manifest must not record completion after %s: %+v", tc.name, loaded)
+			}
+		})
+	}
+}
+
+type timedStreamSource struct {
+	recordingSource
+}
+
+func (*timedStreamSource) ExportTable(_ context.Context, _, _ string, _ *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
+	time.Sleep(25 * time.Millisecond)
+	p1 := []byte("{\"id\":1}\n")
+	if _, err := dst.Write(p1); err != nil {
+		return 0, 0, err
+	}
+	time.Sleep(25 * time.Millisecond)
+	p2 := []byte("{\"id\":2}\n")
+	if _, err := dst.Write(p2); err != nil {
+		return 0, 0, err
+	}
+	return 2, int64(len(p1) + len(p2)), nil
+}
+
+func TestWriteUnitFileSplitsQueryReadLocalWriteMsAndLogsSafeReason(t *testing.T) {
+	logger, err := logging.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+	prev := logging.Default()
+	logging.SetDefault(logger)
+	defer logging.SetDefault(prev)
+
+	svc := NewService(nil, &timedStreamSource{}, "test-origin", nil)
+	svc.TaskID = "task-metrics-readms"
+	partPath := filepath.Join(t.TempDir(), "events.jsonl.part")
+	metrics := newUnitMetrics("events", "2026-01-01", "", "")
+	res, err := svc.writeUnitFile(context.Background(), partPath, metrics, func(dst io.Writer) (int64, int64, error) {
+		return (&timedStreamSource{}).ExportTable(context.Background(), "default", "events", nil, dst)
+	})
+	if err != nil || res.rows != 2 || res.bytes == 0 {
+		t.Fatalf("writeUnitFile failed: res=%+v err=%v", res, err)
+	}
+	if metrics.QueryMs < 15 || metrics.ReadMs < 15 {
+		t.Fatalf("expected non-trivial QueryMs and ReadMs split, got %+v", metrics)
+	}
+	finalizeUnitMetrics(metrics, "failed", errors.New("connect https://user:topsecret@ch.internal:8443 failed"))
+	if strings.Contains(metrics.Error, "topsecret") || !strings.Contains(metrics.Error, "[已隐藏]") {
+		t.Fatalf("unit metrics error must be sanitized: %q", metrics.Error)
+	}
+	wantSum := metrics.QueueWaitMs + metrics.RetryWaitMs + metrics.QueryMs + metrics.ReadMs + metrics.LocalWriteMs + metrics.FlushSyncMs + metrics.CopyMs + metrics.CommitMs + metrics.ManifestMs
+	if metrics.StageSumMs != wantSum {
+		t.Fatalf("StageSumMs must include ReadMs: got %d want %d", metrics.StageSumMs, wantSum)
+	}
+	svc.logUnitMetrics("bk-1", "events", "2026-01-01", metrics)
+	page := logger.TailFiltered(20, logging.Info, 0, "task-metrics-readms")
+	if len(page.Events) == 0 {
+		t.Fatal("expected unit metrics log line")
+	}
+	msg := page.Events[0].Message
+	if !strings.Contains(msg, "读取传输 ") || !strings.Contains(msg, "失败原因 ") || strings.Contains(msg, "topsecret") {
+		t.Fatalf("unit log line missing ReadMs or sanitized reason: %q", msg)
 	}
 }
