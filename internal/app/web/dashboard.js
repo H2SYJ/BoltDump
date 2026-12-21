@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 const views = ['overview','backup','history','restore','schedules','logs','settings'];
 let lastActive = '';
-const state = {view:'overview', backupStep:1, restoreStep:1, backups:[], restores:[], schedules:[], destination:'', busy:false, selected:null, rule:false, verify:{fullVerify:false,concurrency:2}, verifyProgress:null, verifyError:null, tasks:[], task:null, stopLock:null, update:null, staging:null};
+const state = {view:'overview', backupStep:1, restoreStep:1, backups:[], restores:[], schedules:[], destination:'', busy:false, selected:null, manifestPreview:null, rule:false, verify:{fullVerify:false,concurrency:2}, verifyProgress:null, verifyError:null, tasks:[], task:null, stopLock:null, update:null, staging:null};
 const labels = {pending:'待处理',in_progress:'处理中',completed:'已完成',failed:'失败',paused:'已暂停',running:'执行中',preflight:'同名表预检停止',interrupted:'中断待续接'};
 function node(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n;}
 function fmtMs(ms){const n=Number(ms)||0;if(n<1000)return n+' ms';if(n<60000)return (n/1000).toFixed(2)+' s';return Math.floor(n/60000)+' 分 '+Math.round((n%60000)/1000)+' 秒';}
@@ -154,7 +154,50 @@ async function runJob(label,work,after){pendingJobs++;state.pending=label;state.
 $('startBackup').onclick=()=>runJob('正在启动备份…',async()=>{const req=request();await save();return api('backups',req);},()=>show('history'));
 function restore(policy){const target=$('target').value.trim();if(!target)throw validation('v5','请输入已存在的 Atomic 目标库');const dates=selectedDates();return runJob('正在预检并恢复…',()=>api('restores',{backupPath:pathOf(state.selected),targetDatabase:target,policy,...(dates?{dates}:{})}),report);}
 $('choose').onclick=()=>steps('restore',1);$('startRestore').onclick=()=>restore('stop');$('retarget').onclick=()=>steps('restore',state.selected?2:1);$('skip').onclick=()=>modal('确认跳过同名表？',`以下表保持原样，不覆盖、不追加：${state.report.tables.filter(r=>state.report.conflicts.includes(r.name)).map(r=>r.name+'（目标 '+(r.targetRows??'未知')+' 行 / 备份 '+(r.backupRows??'未知')+' 行）').join('、')}。其余表继续恢复。`,()=>restore('skip'));
-function resume(kind,item){return runJob('正在核验断点…',()=>api('resume',{kind,id:item.id,path:item.backupPath||pathOf(item)}),kind==='restore'?report:()=>show('history'));}
+function resume(kind,item){return runJob('正在核验断点…',()=>api('resume',{kind,id:item.id,path:kind==='restore'?(item.backupPath||pathOf(item)):undefined}),kind==='restore'?report:()=>show('history'));}
+function manifestTableStatus(t){return `${t.name}：${status(t)}${t.rows!=null?` · ${t.rows} 行`:''}${t.error?` · ${t.error}`:''}`;}
+function renderManifestPreview(p){
+ const box=$('manifestPreview'),button=$('resumeManifest');
+ if(!box||!button)return;
+ if(!p){box.hidden=true;box.replaceChildren();button.disabled=true;return;}
+ const details=[
+  ['备份 ID',p.id],['备份目录',p.backupDir],['备份根目录',p.root],['源库',p.database],
+  ['清单源连接',p.source],['当前源连接',p.currentSource],['清单状态',status(p)],
+  ['连接匹配',p.origin?`${p.originMatch?'原连接匹配':'原连接不匹配'} · ${p.sourceMatch?'源连接匹配':'源连接不匹配'}`:'缺少原连接身份'],
+  ['备份模式',p.dateRange?'日期范围':'全量'],
+  ['日期范围',p.dateRange?rangeLabel(p.dateRange):'—'],
+  ['本地中转',p.staged?'已启用':'未启用']
+ ];
+ const grid=node('div',null,'manifest-preview-grid');
+ for(const [label,value] of details){const item=node('div');item.append(node('span',label+'：','field-hint'),node('strong',String(value??'—')));grid.append(item);}
+ const tables=p.tables?.length?p.tables.map(manifestTableStatus).join('；'):'无表信息';
+ const tableLine=node('div',`表完成状态：${tables}`,'field-hint');
+ const gaps=(p.gaps||[]).length?`缺口：${p.gaps.map(gapLine).join('；')}`:'缺口：无';
+ const message=node('div',p.message,'callout '+(p.completed?'info':(p.resumable?'success':'warn')));
+ box.hidden=false;box.replaceChildren(grid,tableLine,node('div',gaps,'field-hint'),message);
+ button.disabled=!p.resumable;
+}
+async function loadManifest(raw){
+ const path=String(raw||'').trim();
+ if(!path){state.manifestPreview=null;renderManifestPreview(null);error('请输入 manifest.json 的绝对路径。','warning');return;}
+ const button=$('loadManifest');if(button)button.disabled=true;
+ try{const preview=await api('manifest/preview',{path});state.manifestPreview=preview;if($('manifestPath'))$('manifestPath').value=preview.path;renderManifestPreview(preview);error('');}
+ catch(e){state.manifestPreview=null;renderManifestPreview(null);error(e?.message||String(e),'warning');}
+ finally{if(button)button.disabled=false;}
+}
+function bindManifestLoader(){
+ const zone=$('manifestDropZone'),input=$('manifestPath'),load=$('loadManifest'),resumeButton=$('resumeManifest');
+ if(!zone||!input||!load||!resumeButton)return;
+ for(const event of ['dragenter','dragover'])zone.addEventListener(event,e=>{e.preventDefault();zone.classList.add('is-dragover');});
+ for(const event of ['dragleave','drop'])zone.addEventListener(event,e=>{e.preventDefault();zone.classList.remove('is-dragover');});
+ zone.addEventListener('drop',e=>{const file=e.dataTransfer?.files?.[0];const path=file?.path||file?.fullPath;if(path){input.value=path;void loadManifest(path);return;}error('当前环境无法读取拖放文件路径，请粘贴 manifest.json 绝对路径。','warning');});
+ zone.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();input.focus();}});
+ load.onclick=()=>void loadManifest(input.value);
+ input.addEventListener('keydown',e=>{if(e.key==='Enter')void loadManifest(input.value);});
+ resumeButton.onclick=()=>{const p=state.manifestPreview;if(!p?.resumable)return;void runJob('正在核验断点…',()=>api('resume',{kind:'backup',id:p.id,path:p.path}),()=>show('history'));};
+ window.__boltdumpManifestDrop=path=>{input.value=String(path||'');void loadManifest(input.value);};
+}
+bindManifestLoader();
 function backupRows(filter=''){return state.backups.filter(m=>`${m.id} ${m.database}`.toLowerCase().includes(filter.toLowerCase())).map(m=>[`${m.database} · ${m.id}`,new Date(m.createdAt).toLocaleString(),m.dateRange?'日期范围':'全量',`${m.tables?.length||0} 表 · ${(m.tables||[]).reduce((n,t)=>n+t.rows,0)} 行`,backupStatus(m),ready(m)?action('选择此版本',()=>pick(m)):resumeBlocked(m.id)?disabledAction('该版本运行中'):action('续接备份',()=>resume('backup',m))]);}
 const columns=['源库 / 版本','创建时间','模式','数据量','状态','操作'];
 function history(){ $('historyRows').replaceChildren(table(columns,backupRows($('search').value)));$('versions').replaceChildren(table(columns,backupRows()));}

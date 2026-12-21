@@ -546,11 +546,31 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		defer end()
 		return service.Start(ctx, req)
+	case "/api/manifest/preview":
+		var req struct {
+			Path string `json:"path"`
+		}
+		if e := decode(&req); e != nil {
+			return nil, e
+		}
+		return a.previewManifest(cfg, req.Path)
 	case "/api/resume":
 		a.setVerifyError(nil)
 		var req struct{ Kind, ID, Path string }
 		if e := decode(&req); e != nil {
 			return nil, e
+		}
+		var manifestStore *storage.Store
+		if req.Kind == "backup" && strings.TrimSpace(req.Path) != "" {
+			store, manifest, _, e := storage.ReadManifestPath(req.Path)
+			if e != nil {
+				return nil, e
+			}
+			if req.ID != "" && req.ID != manifest.ID {
+				return nil, errors.New("续接版本与清单 ID 不一致")
+			}
+			req.ID = manifest.ID
+			manifestStore = store
 		}
 		b, t, e := a.servicesFor(cfg, cfg.Active)
 		if e != nil {
@@ -566,7 +586,11 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		defer end()
 		if req.Kind == "backup" {
-			res, err := b.Resume(ctx, cfg.Destination, req.ID)
+			destination := cfg.Destination
+			if manifestStore != nil {
+				destination = manifestStore.Root
+			}
+			res, err := b.Resume(ctx, destination, req.ID)
 			if err != nil {
 				var ve *backup.VerifyError
 				if errors.As(err, &ve) {

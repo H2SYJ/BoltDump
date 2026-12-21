@@ -91,6 +91,10 @@ func NewService(store *storage.Store, source clickhouse.Source, origin string, p
 	return &Service{wait: waitRetry, Store: store, Source: source, origin: origin, progress: progress, Verify: model.ResolveVerify(nil)}
 }
 
+// Origin returns the stable identity used to bind a manifest to its source
+// connection. It is exposed for read-only manifest previews.
+func (s *Service) Origin() string { return s.origin }
+
 func NewID() string { return newID("backup") }
 
 func (s *Service) taskLog() *logging.TaskLogger {
