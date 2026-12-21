@@ -57,6 +57,9 @@ type App struct {
 	cancel      context.CancelFunc
 	taskMu      sync.Mutex
 	tasks       []*runningTask
+	updates     *updateManager
+	quit        func()
+	replacing   bool
 }
 
 func New() (*App, error) {
@@ -66,6 +69,8 @@ func New() (*App, error) {
 	}
 	a := &App{path: filepath.Join(dir, "BoltDump", "config.json")}
 	a.ctx, a.cancel = context.WithCancel(context.Background())
+	a.updates = newUpdateManager(filepath.Dir(a.path))
+	a.updates.baseCtx = a.ctx
 	data, e := os.ReadFile(a.path)
 	if e == nil {
 		if e = json.Unmarshal(data, &a.cfg); e != nil {
@@ -174,6 +179,7 @@ func (a *App) Start() (string, error) {
 	})}
 	a.sched.Start(a.ctx)
 	go a.server.Serve(l)
+	go a.autoCheckUpdates()
 	return "http://" + host, nil
 }
 func (a *App) Stop(ctx context.Context) error {
@@ -184,7 +190,7 @@ func (a *App) Stop(ctx context.Context) error {
 }
 func (a *App) api(w http.ResponseWriter, r *http.Request) {
 	out, e := a.route(w, r)
-	if category := map[string]string{"/api/config": "配置", "/api/tables": "连接", "/api/backups": "备份", "/api/restores": "恢复", "/api/resume": "续接", "/api/schedules": "定时规则", "/api/profile": "连接设置"}[r.URL.Path]; category != "" && r.Method == "POST" {
+	if category := map[string]string{"/api/config": "配置", "/api/tables": "连接", "/api/backups": "备份", "/api/restores": "恢复", "/api/resume": "续接", "/api/schedules": "定时规则", "/api/profile": "连接设置", "/api/update/check": "更新", "/api/update/download": "更新", "/api/update/install": "更新"}[r.URL.Path]; category != "" && r.Method == "POST" {
 		result := e
 		if task, ok := out.(model.RestoreTask); ok && e == nil && task.Status == model.RestorePreflight {
 			result = errors.New("存在同名表，已在写入前停止")
@@ -207,6 +213,8 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 	cfg := a.config()
 	if r.Method == "GET" {
 		switch r.URL.Path {
+		case "/api/update", "/api/update/status":
+			return a.updates.snapshot(), nil
 		case "/api/config":
 			return cfg.sanitized(true), nil
 		case "/api/logs":
@@ -241,6 +249,8 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 			out := map[string]any{
 				"progress": progress,
 				"busy":     len(tasks) > 0, "tasks": tasks,
+				"version":              a.updates.snapshot().CurrentVersion,
+				"update":               a.updates.snapshot(),
 				"schedules":            schedules,
 				"destination":          cfg.Destination,
 				"dataTimezone":         cfg.DataTimezone,
@@ -283,6 +293,14 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, errors.New("POST required")
 	}
 
+	switch r.URL.Path {
+	case "/api/update/check":
+		return a.updates.checkManual(r.Context())
+	case "/api/update/download":
+		return a.updates.startDownload()
+	case "/api/update/install":
+		return a.installUpdate()
+	}
 	if r.URL.Path == "/api/validation" {
 		var key string
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&key); err != nil {

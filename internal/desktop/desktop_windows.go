@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -37,6 +38,60 @@ func Acquire() (func(), bool, error) {
 	}
 	return release, true, nil
 }
+
+// CleanupOld removes the previous executable left by a successful self-update
+// once the new primary instance is running. Any failure leaves the backup in
+// place; it is never needed for the current process to start.
+func CleanupOld() {
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	_ = os.Remove(exe + ".old")
+	_ = os.Remove(exe + ".new")
+}
+
+// WaitProcessExit blocks the freshly spawned executable until the old process
+// has released the single-instance mutex, bounded by timeout so a stale PID
+// can never hang startup forever.
+func WaitProcessExit(pid int, timeout time.Duration) {
+	if pid <= 0 || pid == os.Getpid() {
+		return
+	}
+	kernel32 := syscall.NewLazyDLL("kernel32.dll")
+	openProcess := kernel32.NewProc("OpenProcess")
+	wait := kernel32.NewProc("WaitForSingleObject")
+	closeHandle := kernel32.NewProc("CloseHandle")
+	h, _, _ := openProcess.Call(0x00100000, 0, uintptr(pid))
+	if h == 0 {
+		return
+	}
+	defer closeHandle.Call(h)
+	waitMs := uintptr(200)
+	if timeout > 0 && timeout < 200*time.Millisecond {
+		waitMs = uintptr(timeout / time.Millisecond)
+	}
+	result, _, _ := wait.Call(h, waitMs)
+	if result == 0 {
+		return
+	}
+	// WAIT_TIMEOUT/WAIT_FAILED: fall through to a bounded deadline loop if the
+	// handle was not signaled yet, so normal update shutdown gets ample time.
+	deadline := time.Now().Add(timeout)
+	if timeout <= 0 {
+		deadline = time.Now().Add(60 * time.Second)
+	}
+	for time.Now().Before(deadline) {
+		result, _, _ = wait.Call(h, 250)
+		if result == 0 {
+			return
+		}
+	}
+}
+
 func Run(ctx context.Context, address string, quit func()) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
