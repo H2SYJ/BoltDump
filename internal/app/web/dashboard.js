@@ -39,15 +39,15 @@ $('dismiss').onclick=()=>error('');
 // 最新事件的 byteOff 向前补新行——任何一次刷新都不会整读日志文件。
 // 每次请求带递增序号与查询键；切换任务/级别/清除筛选后旧响应即使晚到，
 // 也会在写入前被丢弃，不会用旧任务日志覆盖当前视图。
-const logState={rows:[],more:false,busy:false,level:'info',task:'',seq:0};
+const logState={rows:[],more:false,busy:false,level:'info',task:'',seq:0,loading:false,error:''};
 function logQuery(extra=''){const task=logState.task?'&task='+encodeURIComponent(logState.task):'';return `logs?level=${logState.level}&limit=200${extra}${task}`;}
 function updateLogTask(){const box=$('logTaskFilter');if(!box)return;box.hidden=!logState.task;if(logState.task&&$('logTaskLabel'))$('logTaskLabel').textContent='仅显示任务 #'+logState.task;}
-function renderLogs(){$('logMore').hidden=!logState.more;$('logRows').replaceChildren(table(['时间','级别','模块','消息'],logState.rows.map(r=>[new Date(r.Time).toLocaleString(),r.Level,r.Module,r.Message])));}
+function renderLogs(){$('logMore').hidden=!logState.more;if(logState.error){$('logRows').replaceChildren(node('p','日志加载失败：'+logState.error,'field-hint'));return;}if(logState.loading){$('logRows').replaceChildren(node('p','正在加载日志…','field-hint'));return;}$('logRows').replaceChildren(table(['时间','级别','模块','消息'],logState.rows.map(r=>[new Date(r.Time).toLocaleString(),r.Level,r.Module,r.Message])));}
 function logRequestKey(){return `${logState.level}|${logState.task}`;}
 function beginLogRequest(){const req={seq:++logState.seq,key:logRequestKey()};logState.busy=true;return req;}
 function logRequestCurrent(req){return req.seq===logState.seq&&req.key===logRequestKey();}
 function finishLogRequest(req){if(req.seq===logState.seq)logState.busy=false;}
-async function loadLogs(){const req=beginLogRequest();try{const page=await api(logQuery());if(!logRequestCurrent(req))return;logState.rows=page?.events||[];logState.more=!!page?.more;renderLogs();}finally{finishLogRequest(req);}}
+async function loadLogs(){const req=beginLogRequest();logState.rows=[];logState.more=false;logState.error='';logState.loading=true;renderLogs();try{const page=await api(logQuery());if(!logRequestCurrent(req))return;logState.rows=page?.events||[];logState.more=!!page?.more;logState.error='';logState.loading=false;renderLogs();}catch(err){if(!logRequestCurrent(req))return;logState.rows=[];logState.more=false;logState.error=err?.message||String(err);logState.loading=false;renderLogs();}finally{finishLogRequest(req);}}
 async function loadOlderLogs(){if(logState.busy||!logState.more)return;const req=beginLogRequest();try{const cursor=logState.rows.length?logState.rows[logState.rows.length-1].byteOff:0;const page=await api(logQuery('&before='+cursor));if(!logRequestCurrent(req))return;if(page?.events?.length)logState.rows=logState.rows.concat(page.events);logState.more=!!page?.more;renderLogs();}finally{finishLogRequest(req);}}
 // 增量尾部拉取：取最新一页，只保留比当前最新行更新的条目；若一页装不下
 // 新条目则回退到整页重载（下一次轮询再向前补齐）。
