@@ -37,30 +37,43 @@ jobs:
       # Version policy: the first release is v0.1.0; later automatic releases
       # increment the patch of the latest formal vX.Y.Z tag. A maintainer can
       # push a higher manual vX.Y.Z tag, and the following automatic release
-      # increments from that tag instead.
+      # increments from that tag instead. Re-running a commit that already has
+      # a formal tag reuses that exact tag for idempotent repair, even when
+      # newer tags exist; an untagged stale commit older than the latest tag
+      # is refused instead of being published as a newer version.
       - name: Compute version
         id: version
         shell: bash
         run: |
           set -euo pipefail
-          tags="$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)"
-          latest="$(printf '%s\n' "$tags" | sed '/^$/d' | head -n1)"
-          if [ -z "$latest" ]; then
+          tags_desc="$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)"
+          latest="$(printf '%s\n' "$tags_desc" | sed '/^$/d' | head -n1)"
+          current_tag="$(git tag --points-at "$GITHUB_SHA" --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
+          mark_latest="true"
+          if [ -n "$current_tag" ]; then
+            version="$current_tag"
+            tags_asc="$(git tag --list 'v*' --sort=v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)"
+            previous="$(printf '%s\n' "$tags_asc" | awk -v cur="$version" '$0 == cur { print prev; exit } { prev = $0 }' || true)"
+            if [ "$version" != "$latest" ]; then
+              mark_latest="false"
+            fi
+            echo "Commit $GITHUB_SHA already has formal tag $version; reusing it for idempotent repair/re-run."
+          elif [ -z "$latest" ]; then
             version="v0.1.0"
             previous=""
-          elif [ "$(git rev-list -n1 "$latest")" = "$GITHUB_SHA" ]; then
-            # Workflow re-run on an already tagged commit: keep the version so
-            # tag/Release creation below is an idempotent no-op or repair.
-            version="$latest"
-            previous="$(printf '%s\n' "$tags" | sed '/^$/d' | grep -vx "$latest" | head -n1)"
           else
+            if ! git merge-base --is-ancestor "$latest" "$GITHUB_SHA"; then
+              echo "Commit $GITHUB_SHA predates latest formal tag $latest and has no formal tag of its own; refusing to publish stale code as a newer version." >&2
+              exit 1
+            fi
             previous="$latest"
             IFS=. read -r major minor patch <<< "${latest#v}"
             version="v${major}.${minor}.$((patch + 1))"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "previous=$previous" >> "$GITHUB_OUTPUT"
-          echo "Selected $version (previous: ${previous:-none})"
+          echo "mark_latest=$mark_latest" >> "$GITHUB_OUTPUT"
+          echo "Selected $version (previous: ${previous:-none}, latest: $mark_latest)"
 
       - name: Build Windows x64 executable
         shell: bash
@@ -79,6 +92,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
           PREVIOUS: ${{ steps.version.outputs.previous }}
+          MARK_LATEST: ${{ steps.version.outputs.mark_latest }}
         run: |
           set -euo pipefail
           if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -111,9 +125,13 @@ jobs:
           if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
             target_args=()
           fi
+          latest_args=(--latest)
+          if [ "$MARK_LATEST" != "true" ]; then
+            latest_args=()
+          fi
           gh release create "$VERSION" dist/boltdump.exe dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             "${target_args[@]}" \
             --title "$VERSION" \
             --notes-file "$notes" \
-            --latest
+            "${latest_args[@]}"
