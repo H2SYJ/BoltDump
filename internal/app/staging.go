@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -54,6 +55,15 @@ func (a *App) stagingStatus(c Config) map[string]any {
 	}
 	if storage.IsNetworkPath(dir) {
 		out["error"] = "本地中转目录必须是本机磁盘目录，不能使用网络共享路径"
+		return out
+	}
+	if info, statErr := os.Stat(dir); statErr == nil {
+		if !info.IsDir() {
+			out["error"] = "本地中转目录不是文件夹：" + dir
+			return out
+		}
+	} else if !os.IsNotExist(statErr) {
+		out["error"] = "无法访问本地中转目录：" + statErr.Error()
 		return out
 	}
 	free, err := storage.FreeSpace(dir)

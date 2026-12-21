@@ -72,13 +72,18 @@ type Service struct {
 	LocalStateDir  string
 	ForceStaging   bool
 	MinStagingFree uint64
-	FreeSpace      func(string) (uint64, error)
-	OpenFile       func(string, int, os.FileMode) (ExportFile, error)
-	NetworkCheck   func(string) bool
-	ManifestHook   func(model.BackupManifest) error
-	staged         bool
-	manifestMu     sync.Mutex
-	manifestWrites int
+	// Pipeline limits for staged (network-target) slice backups: bounded
+	// copy queue capacity, staging byte cap, and independent copy workers.
+	QueueCapacity   int
+	StagingMaxBytes int64
+	CopyWorkers     int
+	FreeSpace       func(string) (uint64, error)
+	OpenFile        func(string, int, os.FileMode) (ExportFile, error)
+	NetworkCheck    func(string) bool
+	ManifestHook    func(model.BackupManifest) error
+	staged          bool
+	manifestMu      sync.Mutex
+	manifestWrites  int
 }
 
 func NewService(store *storage.Store, source clickhouse.Source, origin string, progress ProgressFunc) *Service {
@@ -692,6 +697,9 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 	if err != nil {
 		return fmt.Errorf("resolve date column for %s: %w", table.Name, err)
 	}
+	if s.staged {
+		return s.exportStagedSliced(ctx, store, manifest, table, dc, done, total)
+	}
 	sem := make(chan struct{}, manifest.Split.Concurrency)
 	var wg sync.WaitGroup
 	var errMu sync.Mutex
@@ -724,12 +732,12 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 		manifest.UpdatedAt = time.Now().UTC()
 		s.manifest.Unlock()
 		wg.Add(1)
-		entered := make(chan struct{})
-		var enteredOnce sync.Once
-		markEntered := func() { enteredOnce.Do(func() { close(entered) }) }
+		started := make(chan struct{})
+		var startedOnce sync.Once
+		markStarted := func() { startedOnce.Do(func() { close(started) }) }
 		go func(slice *model.SliceManifest) {
 			defer wg.Done()
-			defer markEntered()
+			defer markStarted()
 			metrics := newUnitMetrics(table.Name, slice.Day, "", "")
 			metrics.StagingUsed = s.staged
 			var res *sliceExport
@@ -739,12 +747,7 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 				queueStart := time.Now()
 				select {
 				case sem <- struct{}{}:
-					// Signal the launcher once the first slot is held so
-					// slice attempts start in deterministic plan order even
-					// with a narrow concurrency window.
-					markEntered()
 				case <-ctx.Done():
-					markEntered()
 					return ctx.Err()
 				}
 				metrics.QueueWaitMs += time.Since(queueStart).Milliseconds()
@@ -759,7 +762,7 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 					return stopped
 				}
 				var exportErr error
-				res, exportErr = s.exportDay(ctx, store, manifest, table.Name, slice, dc, metrics)
+				res, exportErr = s.exportDay(ctx, store, manifest, table.Name, slice, dc, metrics, markStarted)
 				if exportErr != nil && !retryable(exportErr) {
 					errMu.Lock()
 					if firstErr == nil {
@@ -853,10 +856,10 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 			s.taskLog().Debugf(module, "任务 %s · 按天导出完成 %s 第 %d/%d 天 %s：%d 行 / %s，耗时 %s", manifest.ID,
 				table.Name, sliceIndex+1, len(table.Slices), slice.Day, res.rows, humanBytes(res.bytes), slice.CompletedAt.Sub(slice.StartedAt).Round(time.Millisecond))
 		}(slice)
-		// Wait until this slice either holds a concurrency slot or has given
-		// up before launching the next one: slots are handed out in plan
-		// order, while the next slices still run concurrently up to the limit.
-		<-entered
+		// Wait until this slice actually begins streaming before launching
+		// the next: attempts start in deterministic plan order while still
+		// running concurrently up to the split concurrency limit.
+		<-started
 	}
 	wg.Wait()
 	if firstErr != nil {
@@ -935,83 +938,24 @@ func (s *Service) discardWholeStaging(manifest *model.BackupManifest, store *sto
 // commits it. A retry or resume with a valid staging file skips the query
 // entirely and only performs the copy/commit stages. For local destinations
 // it streams directly into the destination .part and commits atomically.
-func (s *Service) exportDay(ctx context.Context, store *storage.Store, manifest *model.BackupManifest, table string, slice *model.SliceManifest, dc *clickhouse.DateColumn, metrics *model.UnitMetrics) (*sliceExport, error) {
+func (s *Service) exportDay(ctx context.Context, store *storage.Store, manifest *model.BackupManifest, table string, slice *model.SliceManifest, dc *clickhouse.DateColumn, metrics *model.UnitMetrics, onStart func()) (*sliceExport, error) {
 	rng := &clickhouse.DateRange{Column: manifest.DateRange.Column, From: slice.From, To: slice.To}
 	// The day bounds are already instants; Date/Date32 still need the day
 	// zone to turn them into calendar labels.
 	rng.Zone = dc.Zone
 	rng.EpochDateColumn = dc.EpochTicksPerSecond != 0
+	started := false
 	streamFn := func(dst io.Writer) (int64, int64, error) {
+		if !started {
+			started = true
+			if onStart != nil {
+				onStart()
+			}
+		}
 		return s.stream(ctx, manifest.Database, table, rng, dst)
 	}
 	partPath := store.DayFilePartPath(manifest.ID, table, slice.Day)
 	finalPath := store.DayFilePath(manifest.ID, table, slice.Day)
-	if s.staged {
-		stagedReady := slice.Stage == model.StageStaged && s.stagingArtifactOK(manifest.ID, table, slice.Day, slice.StagingPath, slice.StagingBytes, slice.Digest)
-		if !stagedReady {
-			if slice.StagingPath != "" {
-				if abs, err := s.resolveStagingRel(slice.StagingPath); err == nil {
-					_ = os.Remove(abs)
-				}
-			}
-			rel := stagingRelPath(manifest.ID, table, slice.Day)
-			abs, err := s.resolveStagingRel(rel)
-			if err != nil {
-				return nil, err
-			}
-			s.emitStage(manifest.ID, table, slice.Day, StageQueryToLocal, metrics, fmt.Sprintf("按天导出 %s %s 写入本地中转", table, slice.Day))
-			res, err := s.writeUnitFile(ctx, abs, metrics, streamFn)
-			if err != nil {
-				return nil, fmt.Errorf("export %s day %s: %w", table, slice.Day, err)
-			}
-			s.manifest.Lock()
-			slice.Status = model.TablePending
-			slice.Stage = model.StageStaged
-			slice.StagingPath = rel
-			slice.StagingBytes = res.bytes
-			slice.StagingRows = res.rows
-			slice.ConfirmedBytes = 0
-			slice.Digest = res.digest
-			slice.LastStageAt = time.Now().UTC()
-			manifest.UpdatedAt = time.Now().UTC()
-			dur, saveErr := s.persistManifest(store, *manifest)
-			s.manifest.Unlock()
-			if metrics != nil {
-				metrics.ManifestMs += dur.Milliseconds()
-			}
-			if saveErr != nil {
-				return nil, fmt.Errorf("persist staged slice %s day %s: %w", table, slice.Day, saveErr)
-			}
-			slice.Rows, slice.Bytes = res.rows, res.bytes
-		}
-		stagingAbs, err := s.resolveStagingRel(slice.StagingPath)
-		if err != nil {
-			return nil, err
-		}
-		s.emitStage(manifest.ID, table, slice.Day, StageCopyToNAS, metrics, fmt.Sprintf("按天 %s %s 复制到目标", table, slice.Day))
-		if err := s.copyStagingToTarget(ctx, stagingAbs, partPath, finalPath, slice.StagingBytes, slice.Digest, metrics, func() {
-			s.emitStage(manifest.ID, table, slice.Day, StageCommit, metrics, fmt.Sprintf("按天 %s %s 提交确认", table, slice.Day))
-		}); err != nil {
-			if errors.Is(err, errStagingInvalid) {
-				s.discardStagingSlice(manifest, slice)
-				return nil, fmt.Errorf("staging artifact for %s day %s is invalid: %w", table, slice.Day, err)
-			}
-			return nil, fmt.Errorf("copy %s day %s to destination: %w", table, slice.Day, err)
-		}
-		rows, bytes, digest := slice.StagingRows, slice.StagingBytes, slice.Digest
-		if metrics != nil {
-			metrics.Rows, metrics.Bytes = rows, bytes
-		}
-		s.manifest.Lock()
-		slice.Stage = model.StageCommitted
-		slice.ConfirmedBytes = bytes
-		slice.LastStageAt = time.Now().UTC()
-		manifest.UpdatedAt = time.Now().UTC()
-		s.manifest.Unlock()
-		return &sliceExport{rows: rows, bytes: bytes, digest: digest, stagingAbs: stagingAbs, days: []model.DateFile{{
-			Date: slice.Day, File: storage.DayFileRel(table, slice.Day), Digest: digest, Rows: rows, Bytes: bytes,
-		}}}, nil
-	}
 	s.emitStage(manifest.ID, table, slice.Day, StageWriteLocal, metrics, fmt.Sprintf("按天导出 %s %s 写入本地目标", table, slice.Day))
 	res, err := s.writeUnitFile(ctx, partPath, metrics, streamFn)
 	if err != nil {

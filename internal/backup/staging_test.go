@@ -719,3 +719,462 @@ func TestLocalLiveStateAndUnitMetricsWithoutManifestWrites(t *testing.T) {
 		t.Fatalf("manifest missing table unit metrics: %+v", manifest.Tables[0].Metrics)
 	}
 }
+
+type gatedCopyFile struct {
+	*os.File
+	ctx     context.Context
+	once    sync.Once
+	started chan struct{}
+	release <-chan struct{}
+}
+
+func (f *gatedCopyFile) Write(p []byte) (int, error) {
+	f.once.Do(func() { close(f.started) })
+	select {
+	case <-f.release:
+		return f.File.Write(p)
+	case <-f.ctx.Done():
+		return 0, f.ctx.Err()
+	}
+}
+
+// gateFirstDecisionCopy blocks the first destination .part write until the
+// returned release channel is closed, simulating a slow NAS copy while
+// letting later destination files (including retries) proceed.
+func gateFirstDecisionCopy(svc *Service, dest string, ctx context.Context) (started chan struct{}, release chan struct{}) {
+	started = make(chan struct{})
+	release = make(chan struct{})
+	var mu sync.Mutex
+	gated := false
+	root := filepath.Clean(dest)
+	svc.OpenFile = func(path string, flag int, perm os.FileMode) (ExportFile, error) {
+		f, err := os.OpenFile(path, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		clean := filepath.Clean(path)
+		if strings.HasPrefix(clean, root) && strings.HasSuffix(clean, ".part") && strings.Contains(clean, string(os.PathSeparator)+"tables"+string(os.PathSeparator)) {
+			mu.Lock()
+			if !gated {
+				gated = true
+				mu.Unlock()
+				return &gatedCopyFile{File: f, ctx: ctx, started: started, release: release}, nil
+			}
+			mu.Unlock()
+		}
+		return f, nil
+	}
+	return started, release
+}
+
+func waitFor(t *testing.T, what string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if condition() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func (f *recordingSource) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func TestStagedPipelineQueriesNextDayWhileCopyBlocked(t *testing.T) {
+	dest := t.TempDir()
+	stagingDir := t.TempDir()
+	source := &recordingSource{}
+	rec := &progressRecorder{}
+	svc := fastStagedService(source, stagingDir, rec)
+	svc.ForceStaging = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started, release := gateFirstDecisionCopy(svc, dest, ctx)
+
+	done := make(chan struct{})
+	var manifest model.BackupManifest
+	var startErr error
+	go func() {
+		defer close(done)
+		manifest, startErr = svc.Start(ctx, model.BackupRequest{
+			Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+			Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
+		})
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first copy never started")
+	}
+	// While day 1 is still blocked in NAS copy, day 2 must complete its
+	// query + local staging without waiting for the copy to finish.
+	deadline := time.Now().Add(5 * time.Second)
+	for !(source.callCount() >= 2 && rec.hasStage(StageQueryToLocal, "events", "2026-01-02")) {
+		select {
+		case <-done:
+			t.Fatalf("backup ended early: %v calls=%d events=%+v", startErr, source.callCount(), rec.events)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for day 2 query+staging during copy: calls=%d events=%+v", source.callCount(), rec.events)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	select {
+	case <-done:
+		t.Fatal("backup finished while NAS copy was still blocked")
+	default:
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("backup did not finish after copy release")
+	}
+	if startErr != nil || manifest.Status != model.BackupCompleted {
+		t.Fatalf("staged pipeline failed: %v %+v", startErr, manifest)
+	}
+	if got := source.callCount(); got != 3 {
+		t.Fatalf("expected exactly 3 day queries, got %d", got)
+	}
+	if got := len(walkFiles(t, stagingDir)); got != 0 {
+		t.Fatalf("staging must be cleaned after completion, got %v", walkFiles(t, stagingDir))
+	}
+	table := manifest.Tables[0]
+	if table.Status != model.TableCompleted || len(table.DateFiles) != 3 {
+		t.Fatalf("table not complete: %+v", table)
+	}
+	for _, slice := range table.Slices {
+		if slice.Stage != model.StageCommitted || slice.ConfirmedBytes != slice.Bytes || slice.Metrics == nil {
+			t.Fatalf("slice %s missing committed pipeline metadata: %+v", slice.Day, slice)
+		}
+		m := slice.Metrics
+		sum := m.QueueWaitMs + m.RetryWaitMs + m.QueryMs + m.LocalWriteMs + m.FlushSyncMs + m.CopyMs + m.CommitMs + m.ManifestMs
+		if m.StageSumMs != sum {
+			t.Fatalf("slice %s stage sum mismatch: %d != %d (%+v)", slice.Day, m.StageSumMs, sum, m)
+		}
+		if m.Result != "completed" || !m.StagingUsed || m.Rows == 0 || m.Bytes == 0 {
+			t.Fatalf("slice %s metrics incomplete: %+v", slice.Day, m)
+		}
+		if m.Hint != "" && !strings.Contains(m.Hint, "仅基于本次样本") {
+			t.Fatalf("hint must remain advisory: %q", m.Hint)
+		}
+	}
+}
+
+func TestStagedPipelineCopyRetriesWhileNextDaysContinueQuerying(t *testing.T) {
+	dest := t.TempDir()
+	stagingDir := t.TempDir()
+	var failures int32 = 1
+	source := &recordingSource{}
+	svc := fastStagedService(source, stagingDir, nil)
+	svc.ForceStaging = true
+	svc.QueueCapacity = 3
+	svc.CopyWorkers = 1
+	installDestFailures(svc, dest, &failures)
+	retryEntered := make(chan struct{})
+	retryRelease := make(chan struct{})
+	var retryOnce sync.Once
+	svc.wait = func(ctx context.Context, _ time.Duration) error {
+		retryOnce.Do(func() { close(retryEntered) })
+		select {
+		case <-retryRelease:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	done := make(chan struct{})
+	var manifest model.BackupManifest
+	var startErr error
+	go func() {
+		defer close(done)
+		manifest, startErr = svc.Start(context.Background(), model.BackupRequest{
+			Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+			Split: &model.SplitConfig{Enabled: true, Concurrency: 2},
+		})
+	}()
+	select {
+	case <-retryEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("copy retry wait never started")
+	}
+	waitFor(t, "all days queried while copy retry waits", func() bool {
+		return source.callCount() == 3
+	})
+	if atomic.LoadInt32(&failures) > 0 {
+		t.Fatalf("first copy should have failed before retry wait, failures left %d", failures)
+	}
+	close(retryRelease)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("backup did not finish after copy retry")
+	}
+	if startErr != nil || manifest.Status != model.BackupCompleted {
+		t.Fatalf("pipeline should complete after copy retry: %v %+v", startErr, manifest)
+	}
+	if got := source.callCount(); got != 3 {
+		t.Fatalf("copy failure retry must not re-query ClickHouse, got %d calls", got)
+	}
+	totalRetries := 0
+	for _, slice := range manifest.Tables[0].Slices {
+		if slice.Metrics != nil {
+			totalRetries += slice.Metrics.Retries
+		}
+	}
+	if totalRetries < 1 {
+		t.Fatalf("expected an independent copy retry metric, got %+v", manifest.Tables[0].Slices)
+	}
+	if got := walkFiles(t, stagingDir); len(got) != 0 {
+		t.Fatalf("staging must be cleaned after retried copy, got %v", got)
+	}
+}
+
+func TestStagedPipelineBackpressureStagingCapAndFreeSpace(t *testing.T) {
+	t.Run("capacity-cap", func(t *testing.T) {
+		dest := t.TempDir()
+		source := &recordingSource{}
+		svc := fastStagedService(source, t.TempDir(), nil)
+		svc.ForceStaging = true
+		svc.StagingMaxBytes = 1
+		svc.CopyWorkers = 1
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		started, release := gateFirstDecisionCopy(svc, dest, ctx)
+		done := make(chan struct{})
+		var manifest model.BackupManifest
+		var err error
+		go func() {
+			defer close(done)
+			manifest, err = svc.Start(ctx, model.BackupRequest{
+				Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+				Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
+			})
+		}()
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("copy never started")
+		}
+		// Day 1 staging already fills the 1-byte cap, so day 2 query must
+		// remain paused while day 1 copy is still in flight.
+		time.Sleep(80 * time.Millisecond)
+		if got := source.callCount(); got != 1 {
+			t.Fatalf("staging cap should pause next query until copy frees space, got %d calls", got)
+		}
+		close(release)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("backup did not finish")
+		}
+		if err != nil || manifest.Status != model.BackupCompleted || source.callCount() != 3 {
+			t.Fatalf("capacity backpressure run failed: %v calls=%d %+v", err, source.callCount(), manifest)
+		}
+	})
+
+	t.Run("reserved-free-space", func(t *testing.T) {
+		dest := t.TempDir()
+		source := &recordingSource{}
+		svc := fastStagedService(source, t.TempDir(), nil)
+		svc.ForceStaging = true
+		svc.MinStagingFree = 100
+		svc.StagingMaxBytes = 1 << 30
+		var lowFree atomic.Bool
+		var recovered atomic.Bool
+		var freeCalls atomic.Int32
+		svc.FreeSpace = func(string) (uint64, error) {
+			// Allow preflight + day 1 admission, then simulate the disk
+			// dropping below the reserve before day 2 admission runs.
+			if recovered.Load() {
+				return 1 << 30, nil
+			}
+			if lowFree.Load() {
+				return 1, nil
+			}
+			if freeCalls.Add(1) <= 2 {
+				return 1 << 30, nil
+			}
+			return 1, nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		started, release := gateFirstDecisionCopy(svc, dest, ctx)
+		done := make(chan struct{})
+		var manifest model.BackupManifest
+		var err error
+		go func() {
+			defer close(done)
+			manifest, err = svc.Start(ctx, model.BackupRequest{
+				Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+				Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
+			})
+		}()
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("copy never started")
+		}
+		lowFree.Store(true)
+		time.Sleep(80 * time.Millisecond)
+		if got := source.callCount(); got != 1 {
+			t.Fatalf("insufficient reserved free space should pause next query, got %d calls", got)
+		}
+		// Free space recovers and the copy finishes; the paused query resumes.
+		lowFree.Store(false)
+		recovered.Store(true)
+		close(release)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("backup did not finish")
+		}
+		if err != nil || manifest.Status != model.BackupCompleted || source.callCount() != 3 {
+			t.Fatalf("free-space backpressure run failed: %v calls=%d %+v", err, source.callCount(), manifest)
+		}
+	})
+
+	t.Run("reserved-space-fails-fast-without-work", func(t *testing.T) {
+		source := &recordingSource{}
+		svc := fastStagedService(source, t.TempDir(), nil)
+		svc.ForceStaging = true
+		svc.MinStagingFree = 100
+		calls := 0
+		var mu sync.Mutex
+		svc.FreeSpace = func(string) (uint64, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			calls++
+			if calls == 1 {
+				return 1 << 30, nil // preflight passes
+			}
+			return 1, nil // disk fills before any query can start
+		}
+		_, err := svc.Start(context.Background(), model.BackupRequest{
+			Database: "default", Tables: []string{"events"}, Destination: t.TempDir(), DateRange: dayRange(),
+			Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
+		})
+		if err == nil || !strings.Contains(err.Error(), "预留空间不足") {
+			t.Fatalf("expected reserved-space failure, got %v", err)
+		}
+		if source.callCount() != 0 {
+			t.Fatalf("reserved-space failure must fail before any query, got %d calls", source.callCount())
+		}
+	})
+
+	t.Run("queue-full", func(t *testing.T) {
+		dest := t.TempDir()
+		source := &recordingSource{}
+		svc := fastStagedService(source, t.TempDir(), nil)
+		svc.ForceStaging = true
+		svc.StagingMaxBytes = 1 << 30
+		svc.QueueCapacity = 1
+		svc.CopyWorkers = 1
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		started, release := gateFirstDecisionCopy(svc, dest, ctx)
+		done := make(chan struct{})
+		var manifest model.BackupManifest
+		var err error
+		go func() {
+			defer close(done)
+			manifest, err = svc.Start(ctx, model.BackupRequest{
+				Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+				Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
+			})
+		}()
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("copy never started")
+		}
+		// One day is queued behind the blocked copy; the third query must wait
+		// for the queue to drain before it starts.
+		time.Sleep(80 * time.Millisecond)
+		if got := source.callCount(); got != 2 {
+			t.Fatalf("queue-full backpressure expected exactly 2 queries, got %d", got)
+		}
+		close(release)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("backup did not finish")
+		}
+		if err != nil || manifest.Status != model.BackupCompleted || source.callCount() != 3 {
+			t.Fatalf("queue backpressure run failed: %v calls=%d %+v", err, source.callCount(), manifest)
+		}
+	})
+}
+
+func TestStagedPipelineCopyFailureKeepsStagingAndResumeCopiesWithoutRequery(t *testing.T) {
+	dest := t.TempDir()
+	stagingDir := t.TempDir()
+	var failures int32 = 1000
+	source := &recordingSource{}
+	svc := fastStagedService(source, stagingDir, nil)
+	svc.ForceStaging = true
+	svc.CopyWorkers = 1
+	installDestFailures(svc, dest, &failures)
+	manifest, err := svc.Start(context.Background(), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: dest, DateRange: dayRange(),
+		Split: &model.SplitConfig{Enabled: true, Concurrency: 1},
+	})
+	if err == nil || manifest.Status != model.BackupFailed || len(manifest.Gaps) == 0 {
+		t.Fatalf("expected failed gap manifest when all copies fail: %v %+v", err, manifest)
+	}
+	if got := source.callCount(); got != 3 {
+		t.Fatalf("copy retries must not re-query ClickHouse, got %d calls", got)
+	}
+	table := manifest.Tables[0]
+	if table.Status == model.TableCompleted {
+		t.Fatal("table must not be complete while NAS commits failed")
+	}
+	store, _ := storage.NewStore(dest)
+	for _, slice := range table.Slices {
+		if slice.Status == model.TableCompleted {
+			t.Fatalf("slice %s must not be completed after copy failure", slice.Day)
+		}
+		if slice.Stage != model.StageStaged || slice.StagingPath == "" || slice.StagingBytes == 0 || slice.Digest == "" || slice.ConfirmedBytes != 0 {
+			t.Fatalf("slice %s must retain complete staging metadata: %+v", slice.Day, slice)
+		}
+		abs := filepath.Join(stagingDir, filepath.FromSlash(slice.StagingPath))
+		if info, statErr := os.Stat(abs); statErr != nil || info.Size() != slice.StagingBytes {
+			t.Fatalf("slice %s staging file must survive failed copy: %v %+v", slice.Day, statErr, info)
+		}
+		if _, statErr := os.Stat(store.DayFilePath(manifest.ID, "events", slice.Day)); !os.IsNotExist(statErr) {
+			t.Fatalf("slice %s final NAS file must not exist: %v", slice.Day, statErr)
+		}
+		if _, statErr := os.Stat(store.DayFilePartPath(manifest.ID, "events", slice.Day)); !os.IsNotExist(statErr) {
+			t.Fatalf("slice %s NAS .part must be cleaned: %v", slice.Day, statErr)
+		}
+	}
+
+	source2 := &recordingSource{}
+	svc2 := fastStagedService(source2, stagingDir, nil)
+	svc2.ForceStaging = true
+	resumed, err := svc2.Resume(context.Background(), dest, manifest.ID)
+	if err != nil || resumed.Status != model.BackupCompleted {
+		t.Fatalf("resume from retained staging failed: %v %+v", err, resumed)
+	}
+	if got := source2.callCount(); got != 0 {
+		t.Fatalf("resume must copy staged days without re-querying ClickHouse, got %d calls", got)
+	}
+	if len(resumed.Gaps) != 0 || resumed.Tables[0].Status != model.TableCompleted || len(resumed.Tables[0].DateFiles) != 3 {
+		t.Fatalf("resumed manifest incomplete: %+v", resumed)
+	}
+	for _, df := range resumed.Tables[0].DateFiles {
+		path := store.DayFilePath(resumed.ID, "events", df.Date)
+		if got := fileDigest(t, path); got != df.Digest {
+			t.Fatalf("day %s resumed digest mismatch: got %s want %s", df.Date, got, df.Digest)
+		}
+	}
+	if got := walkFiles(t, stagingDir); len(got) != 0 {
+		t.Fatalf("staging must be cleaned after resumed copy, got %v", got)
+	}
+}
