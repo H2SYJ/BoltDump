@@ -81,10 +81,10 @@ func sliceDayDigestsOK(store *storage.Store, id string, slice *model.SliceManife
 // tableDayDigestsOK re-verifies every per-day file of a completed
 // days-layout table. A table is only completed after all its day windows
 // are, so DateFiles is the authoritative list of what restore will read.
-func tableDayDigestsOK(store *storage.Store, id string, table *model.TableManifest) bool {
+func tableDayDigestsOK(log *logging.TaskLogger, store *storage.Store, id string, table *model.TableManifest) bool {
 	for _, df := range table.DateFiles {
 		if !dayDigestOK(store, id, df) {
-			logging.Default().Warnf(module, "按天文件校验失败 %s：%s", table.Name, df.File)
+			log.Warnf(module, "按天文件校验失败 %s：%s", table.Name, df.File)
 			return false
 		}
 	}

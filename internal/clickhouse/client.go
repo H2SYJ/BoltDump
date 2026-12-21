@@ -974,7 +974,7 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 	defer resp.Body.Close()
 	source, err := decodedBody(resp)
 	if err != nil {
-		return 0, 0, fmt.Errorf("decode compressed export stream: %w", err)
+		return 0, 0, exportReadError(err, fmt.Errorf("decode compressed export stream: %w", err))
 	}
 	if source != resp.Body {
 		defer source.Close()
@@ -1004,12 +1004,12 @@ func (c *Client) ExportTable(ctx context.Context, database, table string, dateRa
 			if len(line) > 0 {
 				// JSONEachRow terminates every row with a newline; a trailing
 				// partial line means the stream was cut mid-row.
-				return rows, written, errors.New("ClickHouse 流式响应在最后一行中途截断")
+				return rows, written, &StreamBreak{errors.New("ClickHouse 流式响应在最后一行中途截断")}
 			}
 			break
 		}
 		if readErr != nil {
-			return rows, written, readErr
+			return rows, written, exportReadError(readErr, readErr)
 		}
 	}
 	// Without wait_end_of_query the server reports 200 before computing, so a

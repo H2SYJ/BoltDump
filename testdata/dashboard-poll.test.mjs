@@ -10,7 +10,7 @@ import vm from 'node:vm';
 
 const src = readFileSync(new URL('../internal/app/web/dashboard.js', import.meta.url), 'utf8');
 
-class DomNode { constructor(t) { this.text = t; } }
+class DomNode { constructor(t) { this.text = t; this.textContent = t; } }
 
 function makeEl(id) {
   const calls = {replaceChildren: 0, lastArgs: []};
@@ -32,10 +32,21 @@ function makeEl(id) {
       if (p === 'replaceChildren') {
         return (...a) => { t.calls.replaceChildren++; t.calls.lastArgs = a; t.children = a; };
       }
-      if (p === 'insertRow' || p === 'insertCell' || p === 'createTHead' || p === 'createTBody') {
-        return () => makeEl(id + ':' + p);
+      if (p === 'createTHead') {
+        return () => { if (!t.tHead) { t.tHead = makeEl('thead'); t.children.push(t.tHead); } return t.tHead; };
       }
-      if (p === 'showModal' || p === 'close' || p === 'focus' || p === 'setAttribute' || p === 'removeAttribute' || p === 'addEventListener') return () => {};
+      if (p === 'createTBody') {
+        return () => { if (!t.tBodies) t.tBodies = []; const body = makeEl('tbody'); t.tBodies.push(body); t.children.push(body); return body; };
+      }
+      if (p === 'insertRow') {
+        return () => { if (!t.rows) t.rows = []; const row = makeEl('tr'); t.rows.push(row); t.children.push(row); return row; };
+      }
+      if (p === 'insertCell') {
+        return () => { if (!t.cells) t.cells = []; const cell = makeEl('td'); t.cells.push(cell); t.children.push(cell); return cell; };
+      }
+      if (p === 'showModal') return () => { t.open = true; };
+      if (p === 'close') return () => { t.open = false; };
+      if (p === 'focus' || p === 'setAttribute' || p === 'removeAttribute' || p === 'addEventListener') return () => {};
       if (p === 'getAttribute') return () => null;
       if (p === Symbol.toPrimitive) return () => String(id);
       return () => makeEl(id + ':' + String(p));
@@ -49,6 +60,12 @@ function makeServer() {
     calls: [],
     historyCalls: 0,
     statusCalls: 0,
+    cancels: [],
+    logQueries: [],
+    logEvents: [],
+    logQueue: [],
+    logHoldTask: null,
+    logFailTask: null,
     historyHold: false,
     historyFail: false,
     historyQueue: [],       // resolvers for deferred history responses
@@ -91,7 +108,30 @@ async function boot(srv) {
       }
       return respond(true, srv.config);
     }
-    if (name === 'logs') return respond(true, []);
+    if (name === 'tasks/cancel') { srv.cancels.push(JSON.parse(opts.body)); return respond(true, true); }
+    if (name.startsWith('logs')) {
+      const query = Object.fromEntries(new URLSearchParams(name.split('?')[1] || ''));
+      srv.logQueries.push(query);
+      const ranks = {debug: 0, info: 1, warn: 2, error: 3};
+      const min = ranks[query.level] ?? 1;
+      const rows = srv.logEvents.filter(e => {
+        if ((ranks[String(e.Level || 'info').toLowerCase()] ?? 1) < min) return false;
+        if (query.task && String(e.Task || '').toLowerCase() !== String(query.task).replace(/^#/, '').toLowerCase()) return false;
+        return true;
+      }).map((e, i) => ({Time: '2026-01-01T00:00:00Z', Level: 'info', Module: '备份', Task: '', Message: '', byteOff: i + 1, ...e})).reverse();
+      const body = {events: rows, cursor: 0, more: false};
+      if (srv.logFailTask && query.task === srv.logFailTask) {
+        const fail = () => respond(false, {error: '日志服务暂不可用'}, 503);
+        if (srv.logHoldTask && query.task === srv.logHoldTask) {
+          return new Promise(resolve => srv.logQueue.push(() => resolve(fail())));
+        }
+        return fail();
+      }
+      if (srv.logHoldTask && query.task === srv.logHoldTask) {
+        return new Promise(resolve => srv.logQueue.push(() => resolve(respond(true, body))));
+      }
+      return respond(true, body);
+    }
     if (name === 'schedules') { if (opts?.method === 'POST') { srv.status.schedules = JSON.parse(opts.body); } return respond(true, true); }
     return respond(true, true);
   };
@@ -115,7 +155,8 @@ async function boot(srv) {
   await delay(80);
   // const/let declarations don't attach to the vm global object — pull state out.
   const state = vm.runInContext('state', sandbox);
-  return {sandbox, byId, state, ctx: sandbox};
+  const logState = vm.runInContext('logState', sandbox);
+  return {sandbox, byId, state, logState, ctx: sandbox};
 }
 
 // vm arrays fail strict deepEqual cross-realm — spread into a host array first.
@@ -256,6 +297,342 @@ await test('P3b: final flush arriving while busy — idle tick restores resume b
   srv.status.busy = false; srv.status.task = null; srv.status.progress = '';
   await ctx.refresh(); await delay(60);      // idle tick: same version+data, only busy flipped
   assert.equal(hasResumeBtn(), true, 'resume button restored once idle without navigation');
+});
+
+const textOf = n => (n?.textContent || '') + (n?.children || []).map(textOf).join(' ');
+const allText = arr => (arr || []).map(textOf).join(' ');
+const findButton = (root, label) => {
+  if (!root) return null;
+  if ((root.tag === 'button' || root.textContent === label) && root.textContent === label) return root;
+  for (const c of (root.children || [])) { const hit = findButton(c, label); if (hit) return hit; }
+  return null;
+};
+const findAll = (root, pred) => {
+  const out = [];
+  const walk = n => { if (!n) return; if (pred(n)) out.push(n); for (const c of (n.children || [])) walk(c); };
+  walk(root);
+  return out;
+};
+// Read the rendered table rows under #logRows, not the in-memory logState array.
+const visibleLogRows = byId => findAll(byId('logRows'), n => n.tag === 'tr')
+  .filter(tr => (tr.children || []).some(c => c.tag === 'td'))
+  .map(tr => (tr.children || []).filter(c => c.tag === 'td').map(c => textOf(c).trim()));
+const visibleLogMessages = byId => visibleLogRows(byId).map(cols => cols[cols.length - 1]);
+const visibleLogText = byId => textOf(byId('logRows'));
+
+await test('M1: two tasks run in parallel; stopping one binds id+version, not row position', async () => {
+  const srv = makeServer();
+  const {ctx, byId, state} = await boot(srv);
+  srv.status.busy = true;
+  srv.status.tasks = [
+    {id: 'BK-1', version: 'v-bk', kind: 'backup', source: '手动备份', scope: 'events', progress: '1/4'},
+    {id: 'RS-2', version: 'v-rs', kind: 'restore', source: '手动恢复', scope: 'db2', progress: '2/4'},
+  ];
+  await ctx.refresh(); await delay(20);
+  assert.equal(byId('stopTask').hidden, false, 'legacy primary stop visible');
+  assert.match(byId('activeTask').textContent, /2 个任务并行中/);
+  const cards = byId('taskList').children;
+  assert.equal(cards.length, 2, 'two task cards rendered');
+  assert.match(allText(cards), /BK-1/); assert.match(allText(cards), /RS-2/);
+  const stop1 = findButton(cards[0], '仅停止 #BK-1');
+  assert.ok(stop1, 'per-task stop button names task id');
+  stop1.onclick();
+  assert.deepEqual({...state.stopLock}, {id: 'BK-1', version: 'v-bk', kind: 'backup'});
+  assert.equal(byId('dialog').open, true);
+  assert.equal(byId('confirm').textContent, '仅停止 #BK-1');
+  assert.equal(byId('confirm').disabled, false);
+  // Poll returns in a different order: dialog must stay locked to BK-1 / v-bk.
+  srv.status.tasks = [srv.status.tasks[1], srv.status.tasks[0]];
+  await ctx.refresh(); await delay(20);
+  assert.equal(byId('confirm').textContent, '仅停止 #BK-1', 'stop target does not follow row position');
+  assert.match(byId('dialogMessage').textContent, /BK-1/);
+  await byId('confirm').onclick(); await delay(20);
+  assert.deepEqual(srv.cancels, [{id: 'BK-1', version: 'v-bk'}], 'cancel request carries id+version only');
+});
+
+await test('M2: task ending while stop dialog is open disables stop and never cancels the survivor', async () => {
+  const srv = makeServer();
+  const {ctx, byId, state} = await boot(srv);
+  srv.status.busy = true;
+  srv.status.tasks = [
+    {id: 'BK-1', version: 'v-bk', kind: 'backup', source: '手动备份', progress: '3/4'},
+    {id: 'RS-2', version: 'v-rs', kind: 'restore', source: '手动恢复', progress: '1/4'},
+  ];
+  await ctx.refresh(); await delay(20);
+  findButton(byId('taskList').children[0], '仅停止 #BK-1').onclick();
+  srv.status.tasks = [srv.status.tasks[1]]; // BK-1 finishes, RS-2 keeps running
+  await ctx.refresh(); await delay(20);
+  assert.equal(state.stopLock.id, 'BK-1', 'lock stays on the original task');
+  assert.equal(byId('confirm').disabled, true, 'confirm disabled after original task ended');
+  assert.equal(byId('confirm').textContent, '原任务已结束');
+  assert.match(byId('dialogMessage').textContent, /不会停止其他任务/);
+  // Even if a stale click fires, the captured lock is checked against live id+version.
+  await byId('confirm').onclick(); await delay(20);
+  assert.deepEqual(srv.cancels, [], 'no cancel sent for the surviving task');
+  assert.match(byId('reason').textContent, /已结束/);
+});
+
+await test('M3: retry wait state is distinct from gaps and gap summary only arrives at task end', async () => {
+  const srv = makeServer();
+  const {ctx, byId} = await boot(srv);
+  srv.status.busy = true;
+  srv.status.tasks = [{
+    id: 'BK-3', version: 'v-3', kind: 'backup', source: '手动备份', progress: '2/5',
+    retries: [{table: 'events', day: '2026-01-02', reason: 'unexpected EOF', attempts: 1, next: new Date(Date.now() + 15000).toISOString()}],
+    gaps: [],
+  }];
+  await ctx.refresh(); await delay(20);
+  let txt = allText(byId('taskList').children);
+  assert.match(txt, /重试等待中/);
+  assert.match(txt, /events · 日期 2026-01-02 · unexpected EOF · 已尝试 1 次 · 下次重试/);
+  assert.match(txt, /第 1\/3 次重试/);
+  assert.doesNotMatch(txt, /已有缺口|已结束 · 有缺口/);
+  // Retry budget exhausted on that day: gap is reported while task continues on other days.
+  srv.status.tasks = [{
+    id: 'BK-3', version: 'v-3', kind: 'backup', source: '手动备份', progress: '3/5',
+    retries: [],
+    gaps: [{table: 'events', day: '2026-01-02', reason: 'unexpected EOF', attempts: 3}],
+  }];
+  await ctx.refresh(); await delay(20);
+  txt = allText(byId('taskList').children);
+  assert.match(txt, /已有缺口 · 继续导出/);
+  assert.match(txt, /events · 日期 2026-01-02 · unexpected EOF · 已尝试 3 次/);
+  assert.doesNotMatch(txt, /重试等待中/);
+  // Whole task ended: task card gone, history row carries final gap summary via backupStatus + resume list.
+  srv.status.busy = false; srv.status.tasks = []; srv.status.task = null;
+  srv.status.historyVersion = 1;
+  srv.history = {backups: [{...bkp('BK-3', 'D:\\A', 'failed'), error: '任务 BK-3 已结束 · 有缺口 1 处，完成 4/5，可手动续接',
+    gaps: [{table: 'events', day: '2026-01-02', reason: 'unexpected EOF', attempts: 3}],
+    tables: [{name: 'events', status: 'failed', rows: 0}]}], restores: [], destination: 'D:\\A'};
+  await ctx.refresh(); await delay(60);
+  assert.match(ctx.backupStatus(srv.history.backups[0]), /已结束 · 有缺口（1 处）/);
+  assert.match(ctx.backupStatus(srv.history.backups[0]), /events · 日期 2026-01-02 · unexpected EOF · 已尝试 3 次/);
+  assert.equal(byId('taskList').children.length, 0, 'finished task card removed');
+  assert.match(allText(byId('resumeList').children), /缺口：events · 日期 2026-01-02/);
+  assert.match(allText(byId('resumeList').children), /从已校验进度续接/);
+});
+
+await test('M4: unrelated running task does not hide resume for another version; same version is blocked', async () => {
+  const srv = makeServer();
+  srv.history = {backups: [bkp('b-resume', 'D:\\A', 'failed')], restores: [], destination: 'D:\\A'};
+  const {ctx, byId} = await boot(srv);
+  await ctx.refresh(); await delay(60);
+  const hasResume = () => allText(byId('resumeList').children).includes('从已校验进度续接');
+  srv.status.busy = true;
+  srv.status.tasks = [{id: 'RS-9', version: 'v-restore', kind: 'restore', source: '手动恢复', progress: '1/2'}];
+  await ctx.refresh(); await delay(20);
+  assert.equal(hasResume(), true, 'unrelated task allows resuming failed backup');
+  srv.status.tasks = [{id: 'BK-9', version: 'b-resume', kind: 'backup', source: '手动续接', progress: '1/2'}];
+  await ctx.refresh(); await delay(20);
+  assert.equal(hasResume(), false, 'same version already running is not offered again');
+});
+
+await test('M5: task card opens task-scoped logs; clear restores the global logs page', async () => {
+  const srv = makeServer();
+  srv.logEvents = [
+    {Task: 'BK-1', Module: '备份', Message: 'begin BK-1'},
+    {Task: 'RS-2', Module: '恢复', Message: 'begin RS-2'},
+    {Task: 'BK-1', Module: '备份', Message: 'retry wait BK-1'},
+    {Task: '', Module: '系统', Message: 'global app log'},
+  ];
+  const {ctx, byId, logState} = await boot(srv);
+  srv.status.busy = true;
+  srv.status.tasks = [
+    {id: 'BK-1', version: 'v-bk', kind: 'backup', source: '手动备份', progress: '1/4'},
+    {id: 'RS-2', version: 'v-rs', kind: 'restore', source: '手动恢复', progress: '2/4'},
+  ];
+  await ctx.refresh(); await delay(20);
+  const logBtn = findButton(byId('taskList').children[0], '日志');
+  assert.ok(logBtn, 'task card offers per-task log entry');
+  assert.equal(logBtn.disabled, false);
+  logBtn.onclick(); await delay(40);
+  assert.equal(srv.logQueries.at(-1).task, 'BK-1', 'task log view queries /api/logs?task=BK-1');
+  assert.deepEqual(visibleLogMessages(byId), ['retry wait BK-1', 'begin BK-1'], 'only that task\'s rendered rows appear');
+  assert.equal(byId('logTaskFilter').hidden, false);
+  assert.match(byId('logTaskLabel').textContent, /#BK-1/);
+  // Another task's card button switches the filter to that task.
+  findButton(byId('taskList').children[1], '日志').onclick(); await delay(40);
+  assert.equal(srv.logQueries.at(-1).task, 'RS-2');
+  assert.deepEqual(visibleLogMessages(byId), ['begin RS-2']);
+  // Leaving the logs page and returning via nav clears the filter: global view intact.
+  byId('logTaskClear').onclick(); await delay(40);
+  assert.equal(srv.logQueries.at(-1).task, undefined, 'global log query carries no task filter');
+  assert.equal(byId('logTaskFilter').hidden, true);
+  assert.deepEqual(visibleLogMessages(byId).sort(), ['begin BK-1', 'begin RS-2', 'global app log', 'retry wait BK-1']);
+});
+
+await test('M6: unsplit date-range retry/gap displays table + range while Day stays empty', async () => {
+  const srv = makeServer();
+  const {ctx, byId} = await boot(srv);
+  srv.status.busy = true;
+  srv.status.tasks = [{
+    id: 'BK-4', version: 'v-4', kind: 'backup', source: '手动备份', progress: '1/2',
+    retries: [{table: 'events', day: '', rangeFrom: '2026-01-01', rangeTo: '2026-01-04', reason: 'unexpected EOF', attempts: 1, next: new Date(Date.now() + 5000).toISOString()}],
+    gaps: [],
+  }];
+  await ctx.refresh(); await delay(20);
+  let txt = allText(byId('taskList').children);
+  assert.match(txt, /重试等待中/);
+  assert.match(txt, /events · 整表 · 2026-01-01 至 2026-01-04（不含） · unexpected EOF · 已尝试 1 次 · 下次重试/);
+  assert.match(txt, /第 1\/3 次重试/);
+  assert.doesNotMatch(txt, /日期 2026-01-01|已有缺口/);
+  srv.status.tasks = [{
+    id: 'BK-4', version: 'v-4', kind: 'backup', source: '手动备份', progress: '2/2', retries: [],
+    gaps: [{table: 'events', day: '', rangeFrom: '2026-01-01', rangeTo: '2026-01-04', reason: 'unexpected EOF', attempts: 3}],
+  }];
+  await ctx.refresh(); await delay(20);
+  txt = allText(byId('taskList').children);
+  assert.match(txt, /已有缺口 · 继续导出/);
+  assert.match(txt, /events · 整表 · 2026-01-01 至 2026-01-04（不含） · unexpected EOF · 已尝试 3 次/);
+  srv.status.busy = false; srv.status.tasks = []; srv.status.task = null;
+  srv.status.historyVersion = 1;
+  srv.history = {backups: [{...bkp('BK-4', 'D:\\A', 'failed'), error: '任务 BK-4 已结束 · 有缺口 1 处，完成 0/1，可手动续接',
+    gaps: [{table: 'events', day: '', rangeFrom: '2026-01-01', rangeTo: '2026-01-04', reason: 'unexpected EOF', attempts: 3}],
+    tables: [{name: 'events', status: 'failed', rows: 0}]}], restores: [], destination: 'D:\\A'};
+  await ctx.refresh(); await delay(60);
+  assert.match(ctx.backupStatus(srv.history.backups[0]), /已结束 · 有缺口（1 处）/);
+  assert.match(ctx.backupStatus(srv.history.backups[0]), /events · 整表 · 2026-01-01 至 2026-01-04（不含）/);
+  assert.match(allText(byId('resumeList').children), /缺口：events · 整表 · 2026-01-01 至 2026-01-04（不含）/);
+});
+
+await test('M7: stale in-flight task log response is dropped after switching task and clearing filter', async () => {
+  const srv = makeServer();
+  srv.logEvents = [
+    {Task: 'BK-1', Module: '备份', Message: 'bk1-private'},
+    {Task: 'RS-2', Module: '恢复', Message: 'rs2-private'},
+    {Task: '', Module: '系统', Message: 'global-line'},
+    {Task: 'BK-1', Module: '备份', Message: 'bk1-second'},
+  ];
+  const {ctx, byId, logState} = await boot(srv);
+  srv.status.busy = true;
+  srv.status.tasks = [
+    {id: 'BK-1', version: 'v-bk', kind: 'backup', source: '手动备份', progress: '1/4'},
+    {id: 'RS-2', version: 'v-rs', kind: 'restore', source: '手动恢复', progress: '2/4'},
+  ];
+  await ctx.refresh(); await delay(20);
+  const messages = () => visibleLogMessages(byId);
+  // Hold BK-1's first log request in flight.
+  srv.logHoldTask = 'BK-1';
+  findButton(byId('taskList').children[0], '日志').onclick();
+  await delay(20);
+  assert.equal(srv.logQueue.length, 1, 'BK-1 log request is in flight');
+  assert.equal(srv.logQueries.at(-1).task, 'BK-1');
+  // Switch to RS-2 while the old request is still pending: new request must issue immediately.
+  findButton(byId('taskList').children[1], '日志').onclick();
+  await delay(30);
+  assert.equal(srv.logQueries.at(-1).task, 'RS-2', 'switch must not be blocked by the in-flight request');
+  assert.deepEqual(messages(), ['rs2-private'], 'RS-2 rows render before the stale response returns');
+  // Release the late BK-1 response: it must not overwrite the RS-2 view.
+  while (srv.logQueue.length) srv.logQueue.shift()();
+  await delay(30);
+  assert.match(byId('logTaskLabel').textContent, /#RS-2/);
+  assert.deepEqual(messages(), ['rs2-private'], 'stale BK-1 response dropped after task switch');
+  // Hold BK-1 again, then clear the filter while it is pending.
+  findButton(byId('taskList').children[0], '日志').onclick();
+  await delay(20);
+  assert.equal(srv.logQueue.length, 1, 'second BK-1 log request is in flight');
+  byId('logTaskClear').onclick();
+  await delay(30);
+  assert.equal(srv.logQueries.at(-1).task, undefined, 'clear filter issues the global query immediately');
+  assert.equal(byId('logTaskFilter').hidden, true);
+  assert.deepEqual(messages().sort(), ['bk1-private', 'bk1-second', 'global-line', 'rs2-private']);
+  // Release the late task-scoped response: global rows must stay intact.
+  while (srv.logQueue.length) srv.logQueue.shift()();
+  await delay(30);
+  assert.deepEqual(messages().sort(), ['bk1-private', 'bk1-second', 'global-line', 'rs2-private'], 'stale task response dropped after clearing filter');
+});
+
+await test('M8: visible log table clears immediately and never shows old rows while loading/failing', async () => {
+  const srv = makeServer();
+  srv.logEvents = [
+    {Task: 'BK-1', Module: '备份', Message: 'bk1-private'},
+    {Task: 'RS-2', Module: '恢复', Message: 'rs2-private'},
+    {Task: '', Module: '系统', Message: 'global-line'},
+  ];
+  const {ctx, byId, logState} = await boot(srv);
+  srv.status.busy = true;
+  srv.status.tasks = [
+    {id: 'BK-1', version: 'v-bk', kind: 'backup', source: '手动备份', progress: '1/4'},
+    {id: 'RS-2', version: 'v-rs', kind: 'restore', source: '手动恢复', progress: '2/4'},
+  ];
+  await ctx.refresh(); await delay(20);
+
+  // 1. Render BK-1 table with actual visible rows.
+  srv.logHoldTask = 'BK-1';
+  findButton(byId('taskList').children[0], '日志').onclick();
+  await delay(20);
+  assert.equal(srv.logQueue.length, 1, 'initial BK-1 log request is held');
+  srv.logQueue.shift()();
+  await delay(30);
+  assert.deepEqual(visibleLogMessages(byId), ['bk1-private'], 'old task table has visible data');
+
+  // 2. Refresh BK-1 while held: visible table clears immediately and shows loading.
+  byId('logRefresh').onclick();
+  await delay(20);
+  assert.equal(srv.logQueue.length, 1, 'BK-1 refresh is held in flight');
+  assert.match(visibleLogText(byId), /正在加载日志/);
+  assert.equal(visibleLogRows(byId).length, 0, 'old visible rows removed during refresh');
+  assert.doesNotMatch(visibleLogText(byId), /bk1-private/);
+
+  // 3. Switch to RS-2 while both BK-1 refresh and RS-2 request are pending.
+  srv.logHoldTask = 'RS-2';
+  findButton(byId('taskList').children[1], '日志').onclick();
+  await delay(20);
+  assert.match(byId('logTaskLabel').textContent, /#RS-2/);
+  assert.equal(srv.logQueue.length, 2, 'both old refresh and new task request are in flight');
+  assert.match(visibleLogText(byId), /正在加载日志/);
+  assert.equal(visibleLogRows(byId).length, 0, 'no old row visible while RS-2 loads');
+  assert.doesNotMatch(visibleLogText(byId), /bk1-private|rs2-private/);
+
+  // 4. Release the old BK-1 response while RS-2 is still pending: still loading, no old rows.
+  srv.logQueue.shift()();
+  await delay(30);
+  assert.match(visibleLogText(byId), /正在加载日志/);
+  assert.equal(visibleLogRows(byId).length, 0, 'late BK-1 response cannot repaint old rows');
+  assert.doesNotMatch(visibleLogText(byId), /bk1-private/);
+
+  // 5. Release the new RS-2 response: only RS-2 rows become visible.
+  srv.logQueue.shift()();
+  await delay(30);
+  assert.deepEqual(visibleLogMessages(byId), ['rs2-private']);
+  assert.doesNotMatch(visibleLogText(byId), /bk1-private/);
+
+  // 6. New task request fails (HTTP 503): only the current query error is visible.
+  srv.logHoldTask = null;
+  srv.logFailTask = 'BK-1';
+  findButton(byId('taskList').children[0], '日志').onclick();
+  await delay(30);
+  assert.match(byId('logTaskLabel').textContent, /#BK-1/);
+  assert.equal(visibleLogRows(byId).length, 0, 'failed new request leaves no old rows');
+  assert.match(visibleLogText(byId), /日志加载失败：日志服务暂不可用/);
+  assert.doesNotMatch(visibleLogText(byId), /rs2-private|bk1-private/);
+  assert.equal(logState.loading, false);
+
+  // 7. Clear filter: global rows render and error/loading markers disappear.
+  srv.logFailTask = null;
+  byId('logTaskClear').onclick();
+  await delay(30);
+  assert.equal(byId('logTaskFilter').hidden, true);
+  assert.deepEqual(visibleLogMessages(byId).sort(), ['bk1-private', 'global-line', 'rs2-private']);
+  assert.doesNotMatch(visibleLogText(byId), /正在加载日志|日志加载失败/);
+
+  // 8. Switching log level clears the visible table immediately while the new query is pending.
+  srv.logHoldTask = 'BK-1';
+  findButton(byId('taskList').children[0], '日志').onclick();
+  await delay(20);
+  srv.logQueue.shift()();
+  await delay(30);
+  assert.deepEqual(visibleLogMessages(byId), ['bk1-private']);
+  byId('logLevel').value = 'debug';
+  byId('logLevel').onchange();
+  await delay(20);
+  assert.equal(srv.logQueue.length, 1, 'level query is held in flight');
+  assert.match(visibleLogText(byId), /正在加载日志/);
+  assert.equal(visibleLogRows(byId).length, 0, 'old level rows cleared immediately');
+  assert.doesNotMatch(visibleLogText(byId), /bk1-private/);
+  srv.logQueue.shift()();
+  await delay(30);
+  assert.deepEqual(visibleLogMessages(byId), ['bk1-private']);
 });
 
 let failed = 0;

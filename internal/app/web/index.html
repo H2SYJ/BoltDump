@@ -158,9 +158,11 @@
 </div>
 <div class="card">
 <div class="card-header">
-<h2 class="card-title">当前任务与校验进度</h2>
+<h2 class="card-title">并行任务与校验进度</h2>
 </div>
 <div id="activeTask" role="status">
+</div>
+<div id="taskList" class="list">
 </div>
 <div id="verifyPanel" hidden></div>
 <progress id="progress" hidden>
@@ -379,7 +381,7 @@
 </div>
 </div>
 </section>
-<section id="logs" hidden><h1 class="page-title">操作日志</h1><p class="page-subtitle">按级别过滤的每日日志，最新记录在前；完整 debug 日志见 BoltDump\logs 目录。</p><div class="toolbar"><label class="field-hint" for="logLevel">级别</label><select id="logLevel" class="select"><option value="info" selected>info 及以上</option><option value="warn">warn 及以上</option><option value="error">仅 error</option><option value="debug">全部（含 debug）</option></select><button id="logRefresh" class="btn btn-sm">刷新</button><button id="logMore" class="btn btn-sm" hidden>加载更早</button></div><div class="card" id="logRows"></div></section>
+<section id="logs" hidden><h1 class="page-title">操作日志</h1><p class="page-subtitle">按级别过滤的每日日志，最新记录在前；完整 debug 日志见 BoltDump\logs 目录。</p><div class="toolbar"><label class="field-hint" for="logLevel">级别</label><select id="logLevel" class="select"><option value="info" selected>info 及以上</option><option value="warn">warn 及以上</option><option value="error">仅 error</option><option value="debug">全部（含 debug）</option></select><button id="logRefresh" class="btn btn-sm">刷新</button><button id="logMore" class="btn btn-sm" hidden>加载更早</button><span id="logTaskFilter" hidden><span id="logTaskLabel" class="pill pill-info"></span> <button id="logTaskClear" class="btn btn-sm" type="button">查看全部日志</button></span></div><div class="card" id="logRows"></div></section>
 <section id="settings" hidden><h1 class="page-title">桌面设置</h1><div class="card"><h2 class="card-title">外观</h2><button class="btn" id="theme">切换深色</button></div>
 <div class="card"><h2 class="card-title">数据时区</h2><div class="form-grid"><label class="form-field"><span class="field-label">数据时区（IANA 时区名，留空跟随操作系统）</span><input class="input" id="dataTz" type="text" list="tzList" placeholder="如 Asia/Shanghai，留空跟随操作系统"><datalist id="tzList"></datalist></label></div><p class="field-hint" id="dataTzHint">随每个 ClickHouse 请求作为 session_timezone 发送。</p><p class="callout warn" id="dataTzParamWarn" hidden></p><div class="toolbar"><button class="btn" id="saveTz">保存数据时区</button></div></div>
 <div class="card" id="verifySettingsCard"><div class="card-header"><h2 class="card-title">断点续接核验</h2><span class="pill pill-info" id="verifySavedPill">已保存：快速核验 · 并发 2</span></div><div class="form-grid"><label class="check-row"><input type="checkbox" id="verifyFull"><span>续接时启用完整核验（逐文件流式重算并比对 SHA-256）</span></label></div><div class="callout warn" id="verifyModeHint"></div><div class="form-grid"><label class="form-field"><span class="field-label">核验并发数（1～8，默认 2，独立于导出分片并发）</span><div class="concurrency-row"><input class="input mono" id="verifyConc" type="text" inputmode="numeric" value="2" style="width:96px;flex:none;"><div class="concurrency-presets"><button type="button" class="btn btn-sm" data-verify-conc="1">1 串行</button><button type="button" class="btn btn-sm" data-verify-conc="2">2 默认</button><button type="button" class="btn btn-sm" data-verify-conc="4">4</button><button type="button" class="btn btn-sm" data-verify-conc="8">8 上限</button></div></div><div class="field-error-text" id="verifyConcError" role="alert" hidden></div><div class="field-hint" id="verifyConcHint">同时核验的已完成文件数；独立配置，修改备份向导中的「分片并发数」不会改变此处数值。</div></label><div class="form-field"><span class="field-label">共用入口与生效规则</span><div class="callout" style="margin:0;"><div>概览页与历史备份页共用此处已保存配置，点击「续接」时直接读取执行，不再弹出模式选择弹窗。</div></div></div></div><div id="verifySaveStatus" hidden></div><div class="toolbar"><button type="button" class="btn btn-primary" id="saveVerify">保存核验设置</button><button type="button" class="btn" id="resetVerify">恢复默认（快速 · 并发 2）</button></div></div>

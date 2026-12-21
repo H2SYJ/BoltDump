@@ -58,6 +58,15 @@ func (j *journal) recordMessage(category, message string) {
 	}
 }
 
+// recordTaskMessage writes a fixed UI message tagged with the execution task
+// ID, so a manual stop entry is visible both globally and in that task's log.
+func (j *journal) recordTaskMessage(taskID, category, message string) {
+	j.append(logging.Info, category, message)
+	if logger := logging.Default(); logger != nil {
+		logger.WithTask(taskID).Infof(category, "%s", message)
+	}
+}
+
 func (j *journal) list() []journalEntry {
 	j.mu.Lock()
 	defer j.mu.Unlock()

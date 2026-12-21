@@ -139,7 +139,7 @@ func (c *Client) nativeExport(ctx context.Context, q string, w io.Writer) (int64
 			}
 			count++
 		}
-		return c.nativeError(rows.Err())
+		return exportReadError(rows.Err(), c.nativeError(rows.Err()))
 	})
 	// Test the actual capability, not a version threshold: some 22.8
 	// builds have formatRow. HTTP uses FORMAT JSONEachRow directly.

@@ -14,6 +14,7 @@ type Service struct {
 	mu        sync.Mutex
 	schedules map[string]model.Schedule
 	runner    Runner
+	jobs      sync.WaitGroup
 	stop      chan struct{}
 	done      chan struct{}
 }
@@ -49,6 +50,7 @@ func (s *Service) List() []model.Schedule {
 func (s *Service) Start(ctx context.Context) {
 	go func() {
 		defer close(s.done)
+		defer s.jobs.Wait()
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -82,14 +84,25 @@ func (s *Service) tick(ctx context.Context) {
 		if s.runner == nil {
 			continue
 		}
-		if err := s.runner(ctx, schedule); err != nil {
-			s.mu.Lock()
-			value := s.schedules[schedule.ID]
-			value.LastError = err.Error()
-			s.schedules[schedule.ID] = value
-			s.mu.Unlock()
-		}
+		s.jobs.Add(1)
+		go s.runScheduled(ctx, schedule)
 	}
+}
+
+func (s *Service) runScheduled(ctx context.Context, schedule model.Schedule) {
+	defer s.jobs.Done()
+	err := s.runner(ctx, schedule)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.schedules[schedule.ID]
+	if !ok || !value.LastRun.Equal(schedule.LastRun) {
+		return
+	}
+	value.LastError = ""
+	if err != nil {
+		value.LastError = err.Error()
+	}
+	s.schedules[schedule.ID] = value
 }
 
 func nextRun(now time.Time, hour, minute int) time.Time {
