@@ -37,23 +37,29 @@ function error(msg,kind='error'){const card=$('error');card.hidden=!msg;card.dat
 $('dismiss').onclick=()=>error('');
 // 日志视图按「页」读取服务端分级日志：分页用 before 游标向后翻，增量用
 // 最新事件的 byteOff 向前补新行——任何一次刷新都不会整读日志文件。
-const logState={rows:[],more:false,busy:false,level:'info',task:''};
+// 每次请求带递增序号与查询键；切换任务/级别/清除筛选后旧响应即使晚到，
+// 也会在写入前被丢弃，不会用旧任务日志覆盖当前视图。
+const logState={rows:[],more:false,busy:false,level:'info',task:'',seq:0};
 function logQuery(extra=''){const task=logState.task?'&task='+encodeURIComponent(logState.task):'';return `logs?level=${logState.level}&limit=200${extra}${task}`;}
 function updateLogTask(){const box=$('logTaskFilter');if(!box)return;box.hidden=!logState.task;if(logState.task&&$('logTaskLabel'))$('logTaskLabel').textContent='仅显示任务 #'+logState.task;}
 function renderLogs(){$('logMore').hidden=!logState.more;$('logRows').replaceChildren(table(['时间','级别','模块','消息'],logState.rows.map(r=>[new Date(r.Time).toLocaleString(),r.Level,r.Module,r.Message])));}
-async function loadLogs(){if(logState.busy)return;logState.busy=true;try{const page=await api(logQuery());logState.rows=page?.events||[];logState.more=!!page?.more;renderLogs();}finally{logState.busy=false;}}
-async function loadOlderLogs(){if(logState.busy||!logState.more)return;logState.busy=true;try{const cursor=logState.rows.length?logState.rows[logState.rows.length-1].byteOff:0;const page=await api(logQuery('&before='+cursor));if(page?.events?.length)logState.rows=logState.rows.concat(page.events);logState.more=!!page?.more;renderLogs();}finally{logState.busy=false;}}
+function logRequestKey(){return `${logState.level}|${logState.task}`;}
+function beginLogRequest(){const req={seq:++logState.seq,key:logRequestKey()};logState.busy=true;return req;}
+function logRequestCurrent(req){return req.seq===logState.seq&&req.key===logRequestKey();}
+function finishLogRequest(req){if(req.seq===logState.seq)logState.busy=false;}
+async function loadLogs(){const req=beginLogRequest();try{const page=await api(logQuery());if(!logRequestCurrent(req))return;logState.rows=page?.events||[];logState.more=!!page?.more;renderLogs();}finally{finishLogRequest(req);}}
+async function loadOlderLogs(){if(logState.busy||!logState.more)return;const req=beginLogRequest();try{const cursor=logState.rows.length?logState.rows[logState.rows.length-1].byteOff:0;const page=await api(logQuery('&before='+cursor));if(!logRequestCurrent(req))return;if(page?.events?.length)logState.rows=logState.rows.concat(page.events);logState.more=!!page?.more;renderLogs();}finally{finishLogRequest(req);}}
 // 增量尾部拉取：取最新一页，只保留比当前最新行更新的条目；若一页装不下
 // 新条目则回退到整页重载（下一次轮询再向前补齐）。
-async function tailLogs(){if(logState.busy)return;if(!logState.rows.length)return loadLogs();logState.busy=true;try{const newest=logState.rows[0].byteOff;const page=await api(logQuery());const events=page?.events||[];const fresh=events.filter(e=>e.byteOff>newest);const oldest=events.length?events[events.length-1]:null;if(oldest&&oldest.byteOff>newest){// >200 行突发：一页全是新行，已有列表与最新页之间出现缺口；
+async function tailLogs(){if(logState.busy)return;if(!logState.rows.length)return loadLogs();const req=beginLogRequest();try{const newest=logState.rows[0].byteOff;const page=await api(logQuery());if(!logRequestCurrent(req))return;const events=page?.events||[];const fresh=events.filter(e=>e.byteOff>newest);const oldest=events.length?events[events.length-1]:null;if(oldest&&oldest.byteOff>newest){// >200 行突发：一页全是新行，已有列表与最新页之间出现缺口；
 // 直接替换为最新页（比整页重载少一次请求），之后再增量补齐。
-logState.rows=events;logState.more=!!page?.more;renderLogs();return;}if(fresh.length){logState.rows=fresh.concat(logState.rows);renderLogs();}logState.more=logState.more||!!page?.more;}finally{logState.busy=false;}}
+logState.rows=events;logState.more=!!page?.more;renderLogs();return;}if(fresh.length){logState.rows=fresh.concat(logState.rows);renderLogs();}logState.more=logState.more||!!page?.more;}finally{finishLogRequest(req);}}
 function pollLogs(sig){const key=JSON.stringify(sig||{});if(pollLogs.last===key)return;pollLogs.last=key;if(state.view==='logs')void tailLogs();}
-$('logLevel').onchange=()=>{logState.level=$('logLevel').value;void loadLogs();};
+$('logLevel').onchange=()=>{logState.level=$('logLevel').value;logState.seq++;void loadLogs();};
 $('logRefresh').onclick=()=>loadLogs();
 $('logMore').onclick=()=>loadOlderLogs();
-$('logTaskClear').onclick=()=>{logState.task='';logState.rows=[];logState.more=false;updateLogTask();void loadLogs();};
-function showTaskLogs(t){if(!t?.id)return;logState.task=t.id;logState.rows=[];logState.more=false;updateLogTask();show('logs',true);}
+$('logTaskClear').onclick=()=>{logState.task='';logState.seq++;logState.rows=[];logState.more=false;logState.busy=false;updateLogTask();void loadLogs();};
+function showTaskLogs(t){if(!t?.id)return;logState.task=t.id;logState.seq++;logState.rows=[];logState.more=false;logState.busy=false;updateLogTask();show('logs',true);}
 window.addEventListener('unhandledrejection',e=>{error(e.reason?.message||String(e.reason),e.reason?.kind);});
 function show(view,keepLogTask=false){error('');if(view==='logs'){if(!keepLogTask&&logState.task){logState.task='';logState.rows=[];logState.more=false;}updateLogTask();void loadLogs();}views.forEach(id=>$(id).hidden=id!==view);document.querySelectorAll('[data-nav]').forEach(n=>n.classList.toggle('active',n.dataset.nav===view));if((view==='history'||view==='restore')&&state.view!==view)void refresh(true);state.view=view;}
 document.querySelectorAll('[data-nav],[data-go]').forEach(n=>n.onclick=()=>show(n.dataset.nav||n.dataset.go));

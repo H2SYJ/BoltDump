@@ -54,6 +54,8 @@ function makeServer() {
     cancels: [],
     logQueries: [],
     logEvents: [],
+    logQueue: [],
+    logHoldTask: null,
     historyHold: false,
     historyFail: false,
     historyQueue: [],       // resolvers for deferred history responses
@@ -107,7 +109,11 @@ async function boot(srv) {
         if (query.task && String(e.Task || '').toLowerCase() !== String(query.task).replace(/^#/, '').toLowerCase()) return false;
         return true;
       }).map((e, i) => ({Time: '2026-01-01T00:00:00Z', Level: 'info', Module: '备份', Task: '', Message: '', byteOff: i + 1, ...e})).reverse();
-      return respond(true, {events: rows, cursor: 0, more: false});
+      const body = {events: rows, cursor: 0, more: false};
+      if (srv.logHoldTask && query.task === srv.logHoldTask) {
+        return new Promise(resolve => srv.logQueue.push(() => resolve(respond(true, body))));
+      }
+      return respond(true, body);
     }
     if (name === 'schedules') { if (opts?.method === 'POST') { srv.status.schedules = JSON.parse(opts.body); } return respond(true, true); }
     return respond(true, true);
@@ -458,6 +464,53 @@ await test('M6: unsplit date-range retry/gap displays table + range while Day st
   assert.match(ctx.backupStatus(srv.history.backups[0]), /已结束 · 有缺口（1 处）/);
   assert.match(ctx.backupStatus(srv.history.backups[0]), /events · 整表 · 2026-01-01 至 2026-01-04（不含）/);
   assert.match(allText(byId('resumeList').children), /缺口：events · 整表 · 2026-01-01 至 2026-01-04（不含）/);
+});
+
+await test('M7: stale in-flight task log response is dropped after switching task and clearing filter', async () => {
+  const srv = makeServer();
+  srv.logEvents = [
+    {Task: 'BK-1', Module: '备份', Message: 'bk1-private'},
+    {Task: 'RS-2', Module: '恢复', Message: 'rs2-private'},
+    {Task: '', Module: '系统', Message: 'global-line'},
+    {Task: 'BK-1', Module: '备份', Message: 'bk1-second'},
+  ];
+  const {ctx, byId, logState} = await boot(srv);
+  srv.status.busy = true;
+  srv.status.tasks = [
+    {id: 'BK-1', version: 'v-bk', kind: 'backup', source: '手动备份', progress: '1/4'},
+    {id: 'RS-2', version: 'v-rs', kind: 'restore', source: '手动恢复', progress: '2/4'},
+  ];
+  await ctx.refresh(); await delay(20);
+  const messages = () => Array.from(logState.rows, r => r.Message);
+  // Hold BK-1's first log request in flight.
+  srv.logHoldTask = 'BK-1';
+  findButton(byId('taskList').children[0], '日志').onclick();
+  await delay(20);
+  assert.equal(srv.logQueue.length, 1, 'BK-1 log request is in flight');
+  assert.equal(srv.logQueries.at(-1).task, 'BK-1');
+  // Switch to RS-2 while the old request is still pending: new request must issue immediately.
+  findButton(byId('taskList').children[1], '日志').onclick();
+  await delay(30);
+  assert.equal(srv.logQueries.at(-1).task, 'RS-2', 'switch must not be blocked by the in-flight request');
+  assert.deepEqual(messages(), ['rs2-private'], 'RS-2 rows render before the stale response returns');
+  // Release the late BK-1 response: it must not overwrite the RS-2 view.
+  while (srv.logQueue.length) srv.logQueue.shift()();
+  await delay(30);
+  assert.match(byId('logTaskLabel').textContent, /#RS-2/);
+  assert.deepEqual(messages(), ['rs2-private'], 'stale BK-1 response dropped after task switch');
+  // Hold BK-1 again, then clear the filter while it is pending.
+  findButton(byId('taskList').children[0], '日志').onclick();
+  await delay(20);
+  assert.equal(srv.logQueue.length, 1, 'second BK-1 log request is in flight');
+  byId('logTaskClear').onclick();
+  await delay(30);
+  assert.equal(srv.logQueries.at(-1).task, undefined, 'clear filter issues the global query immediately');
+  assert.equal(byId('logTaskFilter').hidden, true);
+  assert.deepEqual(messages().sort(), ['bk1-private', 'bk1-second', 'global-line', 'rs2-private']);
+  // Release the late task-scoped response: global rows must stay intact.
+  while (srv.logQueue.length) srv.logQueue.shift()();
+  await delay(30);
+  assert.deepEqual(messages().sort(), ['bk1-private', 'bk1-second', 'global-line', 'rs2-private'], 'stale task response dropped after clearing filter');
 });
 
 let failed = 0;
