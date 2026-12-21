@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -70,6 +71,75 @@ func TestTailLevelsAndPaging(t *testing.T) {
 			t.Fatalf("duplicate event across pages: %+v", ev)
 		}
 		seen[ev.ByteOff] = true
+	}
+}
+
+// Task-scoped entries carry a structured task field that survives parsing
+// and filters independently, while the default view stays global.
+func TestTaskScopedLogsAndFilter(t *testing.T) {
+	l, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	l.Infof("备份", "global-0")
+	ctx := WithTask(context.Background(), "#T-100")
+	if got := TaskFromContext(ctx); got != "T-100" {
+		t.Fatalf("normalized task from context: %q", got)
+	}
+	if got := TaskFromContext(context.Background()); got != "" {
+		t.Fatalf("plain context must have no task: %q", got)
+	}
+	l.WithTask("#T-100").Infof("备份", "任务 T-100 · events 整表 · 2026-01-01 至 2026-01-04（不含） · unexpected EOF · 已尝试 1 次")
+	l.WithTask("T-200").Warnf("备份", "任务 T-200 · events 日期 2026-01-02 · unexpected EOF · 已尝试 1 次")
+	l.WithTask("t-100").Errorf("恢复", "恢复失败（任务 T-100）表 events：boom")
+
+	page := l.TailFiltered(100, Debug, 0, "#t-100")
+	if len(page.Events) != 2 {
+		t.Fatalf("task filter must return only that task's events: %+v", page.Events)
+	}
+	for _, ev := range page.Events {
+		if !strings.EqualFold(ev.Task, "T-100") {
+			t.Fatalf("parsed event must carry structured task id: %+v", ev)
+		}
+		if strings.Contains(ev.Message, "task=#") {
+			t.Fatalf("structured field leaked into message: %+v", ev)
+		}
+	}
+	if page.Events[0].Message != "恢复失败（任务 T-100）表 events：boom" || !strings.EqualFold(page.Events[1].Task, "T-100") {
+		t.Fatalf("unexpected task event payload: %+v", page.Events)
+	}
+
+	all := l.Tail(100, Debug, 0)
+	if len(all.Events) != 4 {
+		t.Fatalf("global log view must keep every entry: %+v", all.Events)
+	}
+	if all.Events[3].Message != "global-0" || all.Events[3].Task != "" {
+		t.Fatalf("untagged legacy line must remain unchanged: %+v", all.Events[3])
+	}
+	// Task filtering paging honors the same byteOff cursor discipline.
+	first := l.TailFiltered(1, Debug, 0, "T-100")
+	if len(first.Events) != 1 || !first.More || first.Events[0].Message != "恢复失败（任务 T-100）表 events：boom" {
+		t.Fatalf("task filter first page: %+v", first)
+	}
+	second := l.TailFiltered(100, Debug, first.Cursor, "T-100")
+	if len(second.Events) != 1 || second.Events[0].Message == "" || second.More {
+		t.Fatalf("task filter remaining page: %+v", second)
+	}
+}
+
+// A legacy four-column message that itself contains " | " must not be
+// mistaken for a structured task field.
+func TestLegacyPipeMessageStaysIntact(t *testing.T) {
+	l, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	l.Infof("系统", "legacy | message")
+	page := l.Tail(10, Debug, 0)
+	if len(page.Events) != 1 || page.Events[0].Message != "legacy | message" || page.Events[0].Task != "" {
+		t.Fatalf("legacy pipe message must stay intact: %+v", page.Events)
 	}
 }
 

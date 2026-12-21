@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/H2SYJ/BoltDump/internal/clickhouse"
-	"github.com/H2SYJ/BoltDump/internal/logging"
 	"github.com/H2SYJ/BoltDump/internal/model"
 	"github.com/H2SYJ/BoltDump/internal/storage"
 )
@@ -35,7 +34,7 @@ type VerifyIO interface {
 
 type osVerifyIO struct{}
 
-func (osVerifyIO) Stat(path string) (os.FileInfo, error)     { return os.Stat(path) }
+func (osVerifyIO) Stat(path string) (os.FileInfo, error)   { return os.Stat(path) }
 func (osVerifyIO) Open(path string) (io.ReadCloser, error) { return os.Open(path) }
 
 type VerifyStats struct {
@@ -486,12 +485,12 @@ func (s *Service) verifyResumeFiles(
 		return nil, contextStopErr(ctx)
 	}
 	if len(items) == 0 {
-		logging.Default().Infof(module, "续接核验完成（任务 %s）：模式=%s，并发=%d，无待核验已完成文件，直接进入后续阶段", manifest.ID, modeText, verifyCfg.Concurrency)
+		s.taskLog().Infof(module, "续接核验完成（任务 %s）：模式=%s，并发=%d，无待核验已完成文件，直接进入后续阶段", manifest.ID, modeText, verifyCfg.Concurrency)
 		s.setLastVerify(&res.stats)
 		return res, nil
 	}
 
-	logging.Default().Infof(module, "开始续接核验（任务 %s）：模式=%s，并发=%d，待核验=%d 个文件（%s）",
+	s.taskLog().Infof(module, "开始续接核验（任务 %s）：模式=%s，并发=%d，待核验=%d 个文件（%s）",
 		manifest.ID, modeText, verifyCfg.Concurrency, len(items), humanBytes(totalBytes))
 
 	start := time.Now()
@@ -768,7 +767,7 @@ dispatchLoop:
 	s.setLastVerify(&res.stats)
 
 	if ctx.Err() != nil {
-		logging.Default().Warnf(module, "续接核验已中止/取消（任务 %s）：模式=%s，已核验=%d/%d 个文件，实际读取=%s，耗时 %s",
+		s.taskLog().Warnf(module, "续接核验已中止/取消（任务 %s）：模式=%s，已核验=%d/%d 个文件，实际读取=%s，耗时 %s",
 			manifest.ID, modeText, verifiedFiles, len(items), humanBytes(res.stats.ReadBytes), dur.Round(time.Millisecond))
 		return nil, contextStopErr(ctx)
 	}
@@ -778,7 +777,7 @@ dispatchLoop:
 		snap := buildSnapshotLocked(true, "")
 		stateMu.Unlock()
 		ve := buildVerifyError(*abortOutcome, manifest, mode, verifyCfg.Concurrency, snap, pendingTables)
-		logging.Default().Errorf(module, "续接核验失败并中止（任务 %s）：模式=%s，表=%s，日期=%s，文件=%s，原因=%s，耗时 %s",
+		s.taskLog().Errorf(module, "续接核验失败并中止（任务 %s）：模式=%s，表=%s，日期=%s，文件=%s，原因=%s，耗时 %s",
 			manifest.ID, modeText, ve.Table, ve.Date, ve.File, clickhouse.SafeReason(ve.Reason), dur.Round(time.Millisecond))
 		return nil, ve
 	}
@@ -786,7 +785,7 @@ dispatchLoop:
 	for _, pf := range partialFailed {
 		key := [2]int{pf.item.tableIdx, pf.item.sliceIdx}
 		res.failedSlices[key] = true
-		logging.Default().Warnf(module, "未完成拆分表分片核验未通过（任务 %s）：表=%s，日期=%s，文件=%s，原因=%s；将仅重导该日期",
+		s.taskLog().Warnf(module, "未完成拆分表分片核验未通过（任务 %s）：表=%s，日期=%s，文件=%s，原因=%s；将仅重导该日期",
 			manifest.ID, pf.item.tableName, pf.item.date, pf.item.relPath, clickhouse.SafeReason(fmt.Sprint(pf.err)))
 	}
 
@@ -809,7 +808,7 @@ dispatchLoop:
 	doneSnap := buildSnapshotLocked(false, completedSummary)
 	stateMu.Unlock()
 
-	logging.Default().Infof(module, "续接核验完成（任务 %s）：模式=%s，并发=%d，已校验=%d/%d 个文件，实际读取=%s，跳过未读=%s，异常待重导分片=%d，耗时 %s",
+	s.taskLog().Infof(module, "续接核验完成（任务 %s）：模式=%s，并发=%d，已校验=%d/%d 个文件，实际读取=%s，跳过未读=%s，异常待重导分片=%d，耗时 %s",
 		manifest.ID, modeText, verifyCfg.Concurrency, verifiedFiles, len(items), humanBytes(res.stats.ReadBytes), humanBytes(res.stats.SkippedBytes), len(res.failedSlices), dur.Round(time.Millisecond))
 
 	s.emit(Progress{

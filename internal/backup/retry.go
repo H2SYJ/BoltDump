@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/H2SYJ/BoltDump/internal/clickhouse"
-	"github.com/H2SYJ/BoltDump/internal/logging"
 	"github.com/H2SYJ/BoltDump/internal/model"
 )
 
@@ -67,7 +66,20 @@ func retryable(err error) bool {
 	return errors.As(err, &broken)
 }
 
-func (s *Service) retryUnit(ctx context.Context, id, table, day string, attempt func() error) (*model.ExportGap, error) {
+// unitLogLabel names a failed export unit in logs/UI. The Day value remains
+// the matching/resume key; an unsplit unit keeps Day="" and displays its
+// configured date bounds separately.
+func unitLogLabel(table, day, rangeFrom, rangeTo string) string {
+	if day != "" {
+		return table + " " + day
+	}
+	if rangeFrom != "" && rangeTo != "" {
+		return fmt.Sprintf("%s 整表 · %s 至 %s（不含）", table, rangeFrom, rangeTo)
+	}
+	return table + " 整表"
+}
+
+func (s *Service) retryUnit(ctx context.Context, id, table, day, rangeFrom, rangeTo string, attempt func() error) (*model.ExportGap, error) {
 	delays := [...]time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
 	if len(s.RetryDelays) > 0 {
 		delays = [...]time.Duration{0, 0, 0}
@@ -85,13 +97,14 @@ func (s *Service) retryUnit(ctx context.Context, id, table, day string, attempt 
 		if err == nil || !retryable(err) || ctx.Err() != nil {
 			return nil, err
 		}
-		unit := model.ExportGap{Table: table, Day: day, Attempts: n, Reason: clickhouse.SafeReason(err.Error())}
+		unit := model.ExportGap{Table: table, Day: day, RangeFrom: rangeFrom, RangeTo: rangeTo, Attempts: n, Reason: clickhouse.SafeReason(err.Error())}
 		if n > len(delays) {
 			return &unit, nil
 		}
 		delay := delays[n-1]
 		retry := Retry{ExportGap: unit, Next: time.Now().Add(delay)}
-		logging.Default().Warnf(module, "任务 %s · %s %s · %s · 已尝试 %d 次，等待 %s，下次重试 %s（第 %d/3 次重试）", id, table, day, unit.Reason, n, delay, retry.Next.Format(time.RFC3339), n)
+		label := unitLogLabel(table, day, rangeFrom, rangeTo)
+		s.taskLog().Warnf(module, "任务 %s · %s · %s · 已尝试 %d 次，等待 %s，下次重试 %s（第 %d/3 次重试）", id, label, unit.Reason, n, delay, retry.Next.Format(time.RFC3339), n)
 		s.manifest.Lock()
 		s.emit(Progress{ID: id, Table: table, Retry: &retry})
 		s.manifest.Unlock()
@@ -118,7 +131,7 @@ func (s *Service) recordGap(m *model.BackupManifest, g *model.ExportGap) {
 		m.Gaps = append(m.Gaps, *g)
 	}
 	m.UpdatedAt = time.Now().UTC()
-	logging.Default().Warnf(module, "任务 %s · %s %s · %s · 已尝试 %d 次，记为缺口，继续导出", m.ID, g.Table, g.Day, g.Reason, g.Attempts)
+	s.taskLog().Warnf(module, "任务 %s · %s · %s · 已尝试 %d 次，记为缺口，继续导出", m.ID, unitLogLabel(g.Table, g.Day, g.RangeFrom, g.RangeTo), g.Reason, g.Attempts)
 	s.emit(Progress{ID: m.ID, Gap: g})
 }
 

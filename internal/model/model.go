@@ -392,11 +392,16 @@ type TableManifest struct {
 }
 
 // ExportGap records a unit that exhausted all automatic export attempts.
+// Day stays the matching/clear/resume key for a unit ("" means the unsplit
+// whole-table unit); RangeFrom/RangeTo are display-only bounds for an
+// unsplit export that was configured with a date range.
 type ExportGap struct {
-	Table    string `json:"table"`
-	Day      string `json:"day,omitempty"`
-	Reason   string `json:"reason"`
-	Attempts int    `json:"attempts"`
+	Table     string `json:"table"`
+	Day       string `json:"day,omitempty"`
+	RangeFrom string `json:"rangeFrom,omitempty"`
+	RangeTo   string `json:"rangeTo,omitempty"`
+	Reason    string `json:"reason"`
+	Attempts  int    `json:"attempts"`
 }
 
 type BackupManifest struct {

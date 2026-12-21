@@ -1,7 +1,8 @@
 // Package logging implements BoltDump's leveled file log: one file per day
 // under <config>/BoltDump/logs/boltdump-YYYYMMDD.log, kept for 30 days, in
-// the line format "时间 | 级别 | 模块 | 消息". The UI reads info and above;
-// the file keeps everything down to debug.
+// the line format "时间 | 级别 | 模块 | 消息". Task-scoped entries carry a
+// structured task field before the message ("... | 模块 | task=#ID | 消息").
+// The UI reads info and above; the file keeps everything down to debug.
 //
 // All writers serialize on one mutex, so concurrent backup/restore
 // goroutines cannot interleave a line. The day file is resolved per write
@@ -11,6 +12,7 @@ package logging
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -92,8 +94,74 @@ type Event struct {
 	Time    time.Time `json:"Time"`
 	Level   string    `json:"Level"`
 	Module  string    `json:"Module"`
+	Task    string    `json:"Task,omitempty"`
 	Message string    `json:"Message"`
 	ByteOff int64     `json:"byteOff"`
+}
+
+// TaskLogger writes entries carrying a structured task identifier so the UI
+// and /api/logs?task= can isolate one task's export/verify/retry/gap/stop log
+// timeline. An empty task writes the classic four-column line.
+type TaskLogger struct {
+	l    *Logger
+	task string
+}
+
+type taskContextKey struct{}
+
+func normalizeTask(task string) string {
+	task = strings.TrimSpace(task)
+	task = strings.TrimPrefix(task, "#")
+	return strings.TrimSpace(task)
+}
+
+// WithTask attaches the execution task ID to log entries written through the
+// returned logger; a nil logger remains a safe no-op.
+func (l *Logger) WithTask(task string) *TaskLogger {
+	return &TaskLogger{l: l, task: normalizeTask(task)}
+}
+
+// WithTask stores the execution task ID on ctx so services can tag every log
+// entry emitted while working on that task.
+func WithTask(ctx context.Context, task string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, taskContextKey{}, normalizeTask(task))
+}
+
+// TaskFromContext returns the execution task ID attached to ctx, if any.
+func TaskFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	task, _ := ctx.Value(taskContextKey{}).(string)
+	return normalizeTask(task)
+}
+
+func (t *TaskLogger) Debugf(module, format string, args ...any) {
+	if t == nil || t.l == nil {
+		return
+	}
+	t.l.logTask(t.task, Debug, module, format, args...)
+}
+func (t *TaskLogger) Infof(module, format string, args ...any) {
+	if t == nil || t.l == nil {
+		return
+	}
+	t.l.logTask(t.task, Info, module, format, args...)
+}
+func (t *TaskLogger) Warnf(module, format string, args ...any) {
+	if t == nil || t.l == nil {
+		return
+	}
+	t.l.logTask(t.task, Warn, module, format, args...)
+}
+func (t *TaskLogger) Errorf(module, format string, args ...any) {
+	if t == nil || t.l == nil {
+		return
+	}
+	t.l.logTask(t.task, Error, module, format, args...)
 }
 
 // Page is one backward page of events, newest first. Cursor is the ByteOff
@@ -162,6 +230,10 @@ func (l *Logger) prune(now time.Time) {
 }
 
 func (l *Logger) log(level Level, module, format string, args ...any) {
+	l.logTask("", level, module, format, args...)
+}
+
+func (l *Logger) logTask(task string, level Level, module, format string, args ...any) {
 	if l == nil {
 		return
 	}
@@ -172,7 +244,11 @@ func (l *Logger) log(level Level, module, format string, args ...any) {
 	// One entry, one line: embedded newlines would corrupt the line format
 	// and the tail reader's cursor math.
 	msg = strings.ReplaceAll(strings.ReplaceAll(msg, "\r\n", " ⏎ "), "\n", " ⏎ ")
+	task = normalizeTask(task)
 	line := fmt.Sprintf("%s | %s | %s | %s\n", now.Format("2006-01-02 15:04:05"), level, module, msg)
+	if task != "" {
+		line = fmt.Sprintf("%s | %s | %s | task=#%s | %s\n", now.Format("2006-01-02 15:04:05"), level, module, task, msg)
+	}
 	path := filepath.Join(l.dir, filePrefix+now.Format("20060102")+fileExt)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err == nil {
@@ -260,9 +336,14 @@ func byteOff(name string, off int64) int64 {
 	return nameDay(name)*(1<<32) + off
 }
 
-var linePattern = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \| (\w+) \| (.*?) \| (.*)$`)
+var (
+	linePattern      = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \| (\w+) \| (.*?) \| (.*)$`)
+	taskTokenPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
+)
 
-// parseLine parses one raw log line; unparseable lines return false.
+// parseLine parses one raw log line; unparseable lines return false. The
+// optional leading "task=#ID | " segment in the message column carries the
+// structured task identifier without breaking legacy four-column lines.
 func parseLine(line string) (Event, bool) {
 	if len(line) > maxLine {
 		line = line[:maxLine]
@@ -275,7 +356,14 @@ func parseLine(line string) (Event, bool) {
 	if err != nil {
 		return Event{}, false
 	}
-	return Event{Time: t, Level: m[2], Module: m[3], Message: m[4]}, true
+	ev := Event{Time: t, Level: m[2], Module: m[3], Message: m[4]}
+	if rest := strings.SplitN(ev.Message, " | ", 2); len(rest) == 2 && strings.HasPrefix(rest[0], "task=") {
+		if task := normalizeTask(strings.TrimPrefix(rest[0], "task=")); task != "" && taskTokenPattern.MatchString(task) {
+			ev.Task = task
+			ev.Message = rest[1]
+		}
+	}
+	return ev, true
 }
 
 // fileEvents reads the [from, to) byte range of one day file (to<0 = EOF)
@@ -363,9 +451,16 @@ func fileEvents(path, name string, from, to int64) (events []Event, head bool, e
 // offset (a skipped partial head is covered by the previous window whose
 // `to` boundary aligned to that line's start).
 func (l *Logger) Tail(limit int, minLevel Level, before int64) Page {
+	return l.TailFiltered(limit, minLevel, before, "")
+}
+
+// TailFiltered is Tail with an optional structured task filter. An empty
+// task returns the global timeline unchanged.
+func (l *Logger) TailFiltered(limit int, minLevel Level, before int64, task string) Page {
 	if l == nil {
 		return Page{Events: []Event{}}
 	}
+	task = normalizeTask(task)
 	if limit <= 0 {
 		limit = 200
 	}
@@ -417,6 +512,9 @@ func (l *Logger) Tail(limit int, minLevel Level, before int64) Page {
 			for j := len(events) - 1; j >= 0; j-- {
 				ev := events[j]
 				if ParseLevel(ev.Level) < minLevel {
+					continue
+				}
+				if task != "" && !strings.EqualFold(ev.Task, task) {
 					continue
 				}
 				page.Events = append(page.Events, ev)

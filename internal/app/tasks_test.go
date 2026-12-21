@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/H2SYJ/BoltDump/internal/logging"
 	"github.com/H2SYJ/BoltDump/internal/model"
 )
 
@@ -139,6 +140,116 @@ func TestStatusListsParallelTasks(t *testing.T) {
 	}
 	if resp.Tasks[0].Version != "backup-1" || resp.Tasks[1].Version != "restore-2" {
 		t.Fatalf("task versions missing from status: %+v", resp.Tasks)
+	}
+}
+
+// /api/logs?task=ID isolates one execution's export/verify/retry/gap/stop
+// timeline while the unfiltered endpoint remains the global view.
+func TestLogsAPIFiltersByTaskID(t *testing.T) {
+	a := newTestApp(t)
+	_, end1, err := a.beginTask(taskView{Kind: "backup", Source: "手动备份", Version: "v-bk", Scope: "default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer end1()
+	_, end2, err := a.beginTask(taskView{Kind: "restore", Source: "手动恢复", Version: "v-rs", Scope: "target"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer end2()
+	views := a.snapshots()
+	var backupID, restoreID string
+	for _, v := range views {
+		switch v.Kind {
+		case "backup":
+			backupID = v.ID
+		case "restore":
+			restoreID = v.ID
+		}
+	}
+	if backupID == "" || restoreID == "" || backupID == restoreID {
+		t.Fatalf("expected two distinct task ids: %+v", views)
+	}
+	logging.Default().WithTask(backupID).Warnf("备份", "任务 %s · events 整表 · 2026-01-01 至 2026-01-04（不含） · unexpected EOF · 已尝试 1 次，等待 5s，下次重试 2026-01-01T00:00:05Z（第 1/3 次重试）", backupID)
+	logging.Default().WithTask(restoreID).Errorf("恢复", "恢复失败（任务 %s）表 events：boom", restoreID)
+
+	// Stop the backup task: its manual-stop journal entry must carry that task id too.
+	w := httptest.NewRecorder()
+	a.api(w, httptest.NewRequest("POST", "/api/tasks/cancel", strings.NewReader(`{"id":"`+backupID+`","version":"v-bk"}`)))
+	if w.Code != 200 {
+		t.Fatalf("cancel status=%d %s", w.Code, w.Body.String())
+	}
+
+	getLogs := func(query string) logging.Page {
+		w := httptest.NewRecorder()
+		a.api(w, httptest.NewRequest("GET", "/api/logs"+query, nil))
+		if w.Code != 200 {
+			t.Fatalf("logs%s status=%d %s", query, w.Code, w.Body.String())
+		}
+		var page logging.Page
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		return page
+	}
+
+	page := getLogs("?level=debug&task=" + backupID)
+	if len(page.Events) == 0 {
+		t.Fatal("task-filtered log page is empty")
+	}
+	var sawStart, sawRetry, sawStop bool
+	for _, ev := range page.Events {
+		if ev.Task != backupID {
+			t.Fatalf("task filter leaked %q event: %+v", ev.Task, ev)
+		}
+		if strings.Contains(ev.Message, "手动备份") && strings.Contains(ev.Message, "#"+backupID) {
+			sawStart = true
+		}
+		if strings.Contains(ev.Message, "整表 · 2026-01-01 至 2026-01-04（不含）") && strings.Contains(ev.Message, "第 1/3 次重试") {
+			sawRetry = true
+		}
+		if strings.Contains(ev.Module, "备份 · 用户手动停止") {
+			sawStop = true
+		}
+	}
+	if !sawStart || !sawRetry || !sawStop {
+		t.Fatalf("task log view missing entries: start=%v retry=%v stop=%v events=%+v", sawStart, sawRetry, sawStop, page.Events)
+	}
+	if again := getLogs("?level=debug&task=%23" + backupID); len(again.Events) != len(page.Events) {
+		t.Fatalf("task filter must normalize leading #: %d vs %d", len(again.Events), len(page.Events))
+	}
+
+	restorePage := getLogs("?level=debug&task=" + restoreID)
+	for _, ev := range restorePage.Events {
+		if ev.Task != restoreID {
+			t.Fatalf("restore task filter leaked %q event: %+v", ev.Task, ev)
+		}
+		if strings.Contains(ev.Message, "events 整表") {
+			t.Fatalf("backup task event leaked into restore task view: %+v", ev)
+		}
+	}
+	foundRestore := false
+	for _, ev := range restorePage.Events {
+		if strings.Contains(ev.Message, "boom") {
+			foundRestore = true
+		}
+	}
+	if !foundRestore {
+		t.Fatalf("restore task log missing its error: %+v", restorePage.Events)
+	}
+
+	global := getLogs("?level=debug")
+	var sawBackup, sawRestore bool
+	for _, ev := range global.Events {
+		if strings.Contains(ev.Message, "events 整表") {
+			sawBackup = true
+		}
+		if strings.Contains(ev.Message, "boom") {
+			sawRestore = true
+		}
+	}
+	if !sawBackup || !sawRestore {
+		t.Fatalf("global log view must keep all tasks: backup=%v restore=%v events=%+v", sawBackup, sawRestore, global.Events)
 	}
 }
 

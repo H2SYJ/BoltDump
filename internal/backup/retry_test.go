@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/H2SYJ/BoltDump/internal/clickhouse"
+	"github.com/H2SYJ/BoltDump/internal/logging"
 	"github.com/H2SYJ/BoltDump/internal/model"
 	"github.com/H2SYJ/BoltDump/internal/storage"
 )
@@ -191,6 +192,137 @@ func TestExhaustedRetriesBecomeGapAndResumeOnlyFailedDay(t *testing.T) {
 		if got := source.attemptCount("events|" + day); got != 1 {
 			t.Fatalf("resume must not re-export completed day %s, got %d attempts", day, got)
 		}
+	}
+}
+
+// Unsplit exports keep Day="" for gap matching/resume, but a configured date
+// range must be visible in the gap payload and in task-scoped logs.
+func TestUnsplitDateRangeGapLogsRangeAndResumeOnlyFailedTable(t *testing.T) {
+	logger, err := logging.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+	prev := logging.Default()
+	logging.SetDefault(logger)
+	defer logging.SetDefault(prev)
+
+	source := &retrySource{failUntil: map[string]int{"events|2026-01-01": 99}}
+	service := newRetryService(source)
+	dest := t.TempDir()
+	ctx := logging.WithTask(context.Background(), "task-unsplit-1")
+	manifest, err := service.Start(ctx, model.BackupRequest{
+		Database: "default", Tables: []string{"events", "users"}, Destination: dest, DateRange: dayRange(),
+		Split: &model.SplitConfig{Enabled: false, Concurrency: 1},
+	})
+	if err == nil || manifest.Status != model.BackupFailed {
+		t.Fatalf("expected gap failure: %+v %v", manifest, err)
+	}
+	if len(manifest.Gaps) != 1 {
+		t.Fatalf("expected one gap: %+v", manifest.Gaps)
+	}
+	gap := manifest.Gaps[0]
+	if gap.Table != "events" || gap.Day != "" || gap.RangeFrom != "2026-01-01" || gap.RangeTo != "2026-01-04" {
+		t.Fatalf("unsplit gap must keep Day empty and expose display bounds: %+v", gap)
+	}
+	if gap.Attempts != 4 || !strings.Contains(gap.Reason, "unexpected EOF") {
+		t.Fatalf("unsplit date-range gap details: %+v", gap)
+	}
+	if manifest.Tables[1].Status != model.TableCompleted || source.attemptCount("users|2026-01-01") != 1 {
+		t.Fatalf("later table must export once: %+v", manifest.Tables)
+	}
+
+	page := logger.TailFiltered(200, logging.Debug, 0, "task-unsplit-1")
+	if len(page.Events) == 0 {
+		t.Fatal("task-scoped log view is empty")
+	}
+	var sawRetryWait, sawGap bool
+	for _, ev := range page.Events {
+		if ev.Task != "task-unsplit-1" {
+			t.Fatalf("task log filter leaked another task/global entry: %+v", ev)
+		}
+		if strings.Contains(ev.Message, "events 整表 · 2026-01-01 至 2026-01-04（不含）") {
+			if strings.Contains(ev.Message, "已尝试 1 次") && strings.Contains(ev.Message, "第 1/3 次重试") && strings.Contains(ev.Message, "unexpected EOF") {
+				sawRetryWait = true
+			}
+			if strings.Contains(ev.Message, "已尝试 4 次，记为缺口") {
+				sawGap = true
+			}
+		}
+	}
+	if !sawRetryWait || !sawGap {
+		t.Fatalf("task logs must carry table+range for retry wait and gap: wait=%v gap=%v events=%+v", sawRetryWait, sawGap, page.Events)
+	}
+
+	// Resume the gap with only the failed table re-exported; the Day key
+	// remains "" and the range still comes from the request.
+	delete(source.failUntil, "events|2026-01-01")
+	resumed, err := service.Resume(logging.WithTask(context.Background(), "task-unsplit-2"), dest, manifest.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Status != model.BackupCompleted || !resumed.Restorable() || len(resumed.Gaps) != 0 {
+		t.Fatalf("resume must clear gap and complete: %+v", resumed)
+	}
+	if got := source.attemptCount("events|2026-01-01"); got != 5 {
+		t.Fatalf("resume must re-export only the failed unsplit table once, got %d attempts", got)
+	}
+	if got := source.attemptCount("users|2026-01-01"); got != 1 {
+		t.Fatalf("resume must not re-export completed table, got %d attempts", got)
+	}
+	other := logger.TailFiltered(200, logging.Debug, 0, "task-unsplit-2")
+	if len(other.Events) == 0 {
+		t.Fatal("resume logs must be tagged with the resuming task id")
+	}
+	for _, ev := range other.Events {
+		if ev.Task != "task-unsplit-2" {
+			t.Fatalf("resume task filter leaked another task/global entry: %+v", ev)
+		}
+	}
+}
+
+// A fourth-attempt success of an unsplit date-range export logs the range on
+// every retry wait, clears the retry state, and leaves no gap.
+func TestUnsplitDateRangeFourthAttemptSuccessLogsRange(t *testing.T) {
+	logger, err := logging.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+	prev := logging.Default()
+	logging.SetDefault(logger)
+	defer logging.SetDefault(prev)
+
+	source := &retrySource{failUntil: map[string]int{"events|2026-01-01": 3}}
+	service := newRetryService(source)
+	manifest, err := service.Start(logging.WithTask(context.Background(), "task-unsplit-ok"), model.BackupRequest{
+		Database: "default", Tables: []string{"events"}, Destination: t.TempDir(), DateRange: dayRange(),
+		Split: &model.SplitConfig{Enabled: false, Concurrency: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Status != model.BackupCompleted || !manifest.Restorable() || len(manifest.Gaps) != 0 {
+		t.Fatalf("fourth attempt must complete without gap: %+v", manifest)
+	}
+	if got := source.attemptCount("events|2026-01-01"); got != 4 {
+		t.Fatalf("expected first attempt + 3 retries, got %d", got)
+	}
+	page := logger.TailFiltered(200, logging.Debug, 0, "task-unsplit-ok")
+	var waits int
+	for _, ev := range page.Events {
+		if strings.Contains(ev.Message, "记为缺口") {
+			t.Fatalf("successful fourth attempt must not log a gap: %+v", ev)
+		}
+		if strings.Contains(ev.Message, "已尝试") && strings.Contains(ev.Message, "下次重试") {
+			if !strings.Contains(ev.Message, "events 整表 · 2026-01-01 至 2026-01-04（不含）") || !strings.Contains(ev.Message, "unexpected EOF") {
+				t.Fatalf("retry log must include table, range and reason: %+v", ev)
+			}
+			waits++
+		}
+	}
+	if waits != 3 {
+		t.Fatalf("expected 3 retry wait logs, got %d", waits)
 	}
 }
 

@@ -213,7 +213,14 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 			q := r.URL.Query()
 			limit, _ := strconv.Atoi(q.Get("limit"))
 			before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
-			return a.log.Tail(limit, logging.ParseLevel(q.Get("level")), before), nil
+			task := q.Get("task")
+			if task == "" {
+				task = q.Get("taskId")
+			}
+			if task == "" {
+				task = q.Get("taskID")
+			}
+			return a.log.TailFiltered(limit, logging.ParseLevel(q.Get("level")), before, task), nil
 		case "/api/status":
 			a.mu.RLock()
 			verifyErr := a.verifyError
@@ -302,7 +309,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 				category = "恢复"
 				message = "成功；目标库可能残留 _boltdump_ 前缀临时表，不会自动删除，需要时可手动清理"
 			}
-			a.journal.recordMessage(category+" · 用户手动停止", message)
+			a.journal.recordTaskMessage(task.ID, category+" · 用户手动停止", message)
 		}
 		return map[string]any{"stopped": true, "kind": task.Kind, "id": task.ID}, nil
 	}

@@ -52,6 +52,8 @@ function makeServer() {
     historyCalls: 0,
     statusCalls: 0,
     cancels: [],
+    logQueries: [],
+    logEvents: [],
     historyHold: false,
     historyFail: false,
     historyQueue: [],       // resolvers for deferred history responses
@@ -95,7 +97,18 @@ async function boot(srv) {
       return respond(true, srv.config);
     }
     if (name === 'tasks/cancel') { srv.cancels.push(JSON.parse(opts.body)); return respond(true, true); }
-    if (name === 'logs') return respond(true, []);
+    if (name.startsWith('logs')) {
+      const query = Object.fromEntries(new URLSearchParams(name.split('?')[1] || ''));
+      srv.logQueries.push(query);
+      const ranks = {debug: 0, info: 1, warn: 2, error: 3};
+      const min = ranks[query.level] ?? 1;
+      const rows = srv.logEvents.filter(e => {
+        if ((ranks[String(e.Level || 'info').toLowerCase()] ?? 1) < min) return false;
+        if (query.task && String(e.Task || '').toLowerCase() !== String(query.task).replace(/^#/, '').toLowerCase()) return false;
+        return true;
+      }).map((e, i) => ({Time: '2026-01-01T00:00:00Z', Level: 'info', Module: '备份', Task: '', Message: '', byteOff: i + 1, ...e})).reverse();
+      return respond(true, {events: rows, cursor: 0, more: false});
+    }
     if (name === 'schedules') { if (opts?.method === 'POST') { srv.status.schedules = JSON.parse(opts.body); } return respond(true, true); }
     return respond(true, true);
   };
@@ -119,7 +132,8 @@ async function boot(srv) {
   await delay(80);
   // const/let declarations don't attach to the vm global object — pull state out.
   const state = vm.runInContext('state', sandbox);
-  return {sandbox, byId, state, ctx: sandbox};
+  const logState = vm.runInContext('logState', sandbox);
+  return {sandbox, byId, state, logState, ctx: sandbox};
 }
 
 // vm arrays fail strict deepEqual cross-realm — spread into a host array first.
@@ -376,6 +390,74 @@ await test('M4: unrelated running task does not hide resume for another version;
   srv.status.tasks = [{id: 'BK-9', version: 'b-resume', kind: 'backup', source: '手动续接', progress: '1/2'}];
   await ctx.refresh(); await delay(20);
   assert.equal(hasResume(), false, 'same version already running is not offered again');
+});
+
+await test('M5: task card opens task-scoped logs; clear restores the global logs page', async () => {
+  const srv = makeServer();
+  srv.logEvents = [
+    {Task: 'BK-1', Module: '备份', Message: 'begin BK-1'},
+    {Task: 'RS-2', Module: '恢复', Message: 'begin RS-2'},
+    {Task: 'BK-1', Module: '备份', Message: 'retry wait BK-1'},
+    {Task: '', Module: '系统', Message: 'global app log'},
+  ];
+  const {ctx, byId, logState} = await boot(srv);
+  srv.status.busy = true;
+  srv.status.tasks = [
+    {id: 'BK-1', version: 'v-bk', kind: 'backup', source: '手动备份', progress: '1/4'},
+    {id: 'RS-2', version: 'v-rs', kind: 'restore', source: '手动恢复', progress: '2/4'},
+  ];
+  await ctx.refresh(); await delay(20);
+  const logBtn = findButton(byId('taskList').children[0], '日志');
+  assert.ok(logBtn, 'task card offers per-task log entry');
+  assert.equal(logBtn.disabled, false);
+  logBtn.onclick(); await delay(40);
+  assert.equal(srv.logQueries.at(-1).task, 'BK-1', 'task log view queries /api/logs?task=BK-1');
+  assert.deepEqual(Array.from(logState.rows, r => r.Message), ['retry wait BK-1', 'begin BK-1'], 'only that task\'s entries render');
+  assert.equal(byId('logTaskFilter').hidden, false);
+  assert.match(byId('logTaskLabel').textContent, /#BK-1/);
+  // Another task's card button switches the filter to that task.
+  findButton(byId('taskList').children[1], '日志').onclick(); await delay(40);
+  assert.equal(srv.logQueries.at(-1).task, 'RS-2');
+  assert.deepEqual(Array.from(logState.rows, r => r.Message), ['begin RS-2']);
+  // Leaving the logs page and returning via nav clears the filter: global view intact.
+  byId('logTaskClear').onclick(); await delay(40);
+  assert.equal(srv.logQueries.at(-1).task, undefined, 'global log query carries no task filter');
+  assert.equal(byId('logTaskFilter').hidden, true);
+  assert.deepEqual(Array.from(logState.rows, r => r.Message).sort(), ['begin BK-1', 'begin RS-2', 'global app log', 'retry wait BK-1']);
+});
+
+await test('M6: unsplit date-range retry/gap displays table + range while Day stays empty', async () => {
+  const srv = makeServer();
+  const {ctx, byId} = await boot(srv);
+  srv.status.busy = true;
+  srv.status.tasks = [{
+    id: 'BK-4', version: 'v-4', kind: 'backup', source: '手动备份', progress: '1/2',
+    retries: [{table: 'events', day: '', rangeFrom: '2026-01-01', rangeTo: '2026-01-04', reason: 'unexpected EOF', attempts: 1, next: new Date(Date.now() + 5000).toISOString()}],
+    gaps: [],
+  }];
+  await ctx.refresh(); await delay(20);
+  let txt = allText(byId('taskList').children);
+  assert.match(txt, /重试等待中/);
+  assert.match(txt, /events · 整表 · 2026-01-01 至 2026-01-04（不含） · unexpected EOF · 已尝试 1 次 · 下次重试/);
+  assert.match(txt, /第 1\/3 次重试/);
+  assert.doesNotMatch(txt, /日期 2026-01-01|已有缺口/);
+  srv.status.tasks = [{
+    id: 'BK-4', version: 'v-4', kind: 'backup', source: '手动备份', progress: '2/2', retries: [],
+    gaps: [{table: 'events', day: '', rangeFrom: '2026-01-01', rangeTo: '2026-01-04', reason: 'unexpected EOF', attempts: 3}],
+  }];
+  await ctx.refresh(); await delay(20);
+  txt = allText(byId('taskList').children);
+  assert.match(txt, /已有缺口 · 继续导出/);
+  assert.match(txt, /events · 整表 · 2026-01-01 至 2026-01-04（不含） · unexpected EOF · 已尝试 3 次/);
+  srv.status.busy = false; srv.status.tasks = []; srv.status.task = null;
+  srv.status.historyVersion = 1;
+  srv.history = {backups: [{...bkp('BK-4', 'D:\\A', 'failed'), error: '任务 BK-4 已结束 · 有缺口 1 处，完成 0/1，可手动续接',
+    gaps: [{table: 'events', day: '', rangeFrom: '2026-01-01', rangeTo: '2026-01-04', reason: 'unexpected EOF', attempts: 3}],
+    tables: [{name: 'events', status: 'failed', rows: 0}]}], restores: [], destination: 'D:\\A'};
+  await ctx.refresh(); await delay(60);
+  assert.match(ctx.backupStatus(srv.history.backups[0]), /已结束 · 有缺口（1 处）/);
+  assert.match(ctx.backupStatus(srv.history.backups[0]), /events · 整表 · 2026-01-01 至 2026-01-04（不含）/);
+  assert.match(allText(byId('resumeList').children), /缺口：events · 整表 · 2026-01-01 至 2026-01-04（不含）/);
 });
 
 let failed = 0;

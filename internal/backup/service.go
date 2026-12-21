@@ -43,6 +43,7 @@ type ProgressFunc func(Progress)
 type Service struct {
 	Guard       *taskguard.Registry
 	NewVersion  string
+	TaskID      string
 	wait        func(context.Context, time.Duration) error
 	RetryDelays []time.Duration
 	Store       *storage.Store
@@ -63,6 +64,10 @@ func NewService(store *storage.Store, source clickhouse.Source, origin string, p
 
 func NewID() string { return newID("backup") }
 
+func (s *Service) taskLog() *logging.TaskLogger {
+	return logging.Default().WithTask(s.TaskID)
+}
+
 func newID(prefix string) string {
 	var bytes [8]byte
 	if _, err := rand.Read(bytes[:]); err != nil {
@@ -78,6 +83,9 @@ func (s *Service) emit(progress Progress) {
 }
 
 func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model.BackupManifest, error) {
+	if task := logging.TaskFromContext(ctx); task != "" {
+		s.TaskID = task
+	}
 	if r := request.DateRange; r != nil {
 		if err := r.Valid(); err != nil {
 			return model.BackupManifest{}, err
@@ -119,7 +127,7 @@ func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model
 		return model.BackupManifest{}, err
 	}
 	defer release()
-	logging.Default().Infof(module, "开始备份 %s：%d 张表 -> %s（任务 %s）", request.Database, len(request.Tables), request.Destination, request.ID)
+	s.taskLog().Infof(module, "开始备份 %s：%d 张表 -> %s（任务 %s）", request.Database, len(request.Tables), request.Destination, request.ID)
 	manifest := model.BackupManifest{
 		Version: 1, ID: request.ID, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 		Database: request.Database, Source: s.Source.Name(), Origin: s.origin, Destination: request.Destination,
@@ -154,6 +162,9 @@ func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model
 // an already-completed table aborts before mutating the manifest or re-exporting,
 // while incomplete split tables only re-export failed or pending dates.
 func (s *Service) Resume(ctx context.Context, destination, id string) (model.BackupManifest, error) {
+	if task := logging.TaskFromContext(ctx); task != "" {
+		s.TaskID = task
+	}
 	store, err := storage.NewStore(destination)
 	if err != nil {
 		return model.BackupManifest{}, err
@@ -196,7 +207,7 @@ func (s *Service) Resume(ctx context.Context, destination, id string) (model.Bac
 		}
 		return manifest, err
 	}
-	logging.Default().Infof(module, "任务 %s · 续接备份 %s：%d 张表 -> %s", manifest.ID, manifest.Database, len(manifest.Tables), manifest.Destination)
+	s.taskLog().Infof(module, "任务 %s · 续接备份 %s：%d 张表 -> %s", manifest.ID, manifest.Database, len(manifest.Tables), manifest.Destination)
 	manifest.Status = model.BackupRunning
 	manifest.Error = ""
 	manifest.UpdatedAt = time.Now().UTC()
@@ -220,7 +231,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			continue
 		}
 		if table.Layout == model.DayLayout {
-			if !tableDayDigestsOK(store, manifest.ID, table) {
+			if !tableDayDigestsOK(s.taskLog(), store, manifest.ID, table) {
 				return manifest, errors.New("completed backup file failed checksum: " + table.Name)
 			}
 			done++
@@ -270,7 +281,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			for i := range table.Slices {
 				slice := &table.Slices[i]
 				total++
-				logging.Default().Debugf(module, "任务 %s · 按天计划 %s 第 %d/%d 天 %s", manifest.ID, table.Name, slice.Index+1, len(table.Slices), slice.Day)
+				s.taskLog().Debugf(module, "任务 %s · 按天计划 %s 第 %d/%d 天 %s", manifest.ID, table.Name, slice.Index+1, len(table.Slices), slice.Day)
 				if verifyRes != nil {
 					if slice.Status == model.TableCompleted && len(slice.Days) > 0 && !verifyRes.failedSlices[[2]int{index, i}] {
 						done++
@@ -323,8 +334,13 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		if split {
 			exportErr = s.exportSliced(ctx, store, &manifest, table, &done, total)
 		} else {
+			rangeFrom, rangeTo := "", ""
+			if manifest.DateRange.Enabled() {
+				rangeFrom = manifest.DateRange.From.UTC().Format("2006-01-02")
+				rangeTo = manifest.DateRange.To.UTC().Format("2006-01-02")
+			}
 			var gap *model.ExportGap
-			gap, exportErr = s.retryUnit(ctx, manifest.ID, table.Name, "", func() error { return s.exportWhole(ctx, store, &manifest, table) })
+			gap, exportErr = s.retryUnit(ctx, manifest.ID, table.Name, "", rangeFrom, rangeTo, func() error { return s.exportWhole(ctx, store, &manifest, table) })
 			if gap != nil {
 				s.recordGap(&manifest, gap)
 				table.Status, table.Error = model.TableFailed, gap.Reason
@@ -365,7 +381,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			return manifest, saveErr
 		}
 		s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Done: done, Total: total, Message: manifest.Error})
-		logging.Default().Errorf(module, "%s", manifest.Error)
+		s.taskLog().Errorf(module, "%s", manifest.Error)
 		return manifest, err
 	}
 	manifest.Gaps = nil
@@ -381,7 +397,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		totalRows += t.Rows
 		totalBytes += t.Bytes
 	}
-	logging.Default().Infof(module, "备份完成（任务 %s）：%d 张表，%d 行 / %s，总耗时 %s", manifest.ID, len(manifest.Tables), totalRows, humanBytes(totalBytes), time.Since(runStarted).Round(time.Second))
+	s.taskLog().Infof(module, "备份完成（任务 %s）：%d 张表，%d 行 / %s，总耗时 %s", manifest.ID, len(manifest.Tables), totalRows, humanBytes(totalBytes), time.Since(runStarted).Round(time.Second))
 	return manifest, nil
 }
 
@@ -490,7 +506,7 @@ func (s *Service) exportWhole(ctx context.Context, store *storage.Store, manifes
 	table.Status = model.TableCompleted
 	table.CompletedAt = time.Now().UTC()
 	manifest.UpdatedAt = time.Now().UTC()
-	logging.Default().Debugf(module, "任务 %s · 整表导出完成 %s：%d 行 / %s，耗时 %s", manifest.ID, table.Name, rows, humanBytes(bytes), table.CompletedAt.Sub(table.StartedAt).Round(time.Millisecond))
+	s.taskLog().Debugf(module, "任务 %s · 整表导出完成 %s：%d 行 / %s，耗时 %s", manifest.ID, table.Name, rows, humanBytes(bytes), table.CompletedAt.Sub(table.StartedAt).Round(time.Millisecond))
 	return store.SaveManifest(*manifest)
 }
 
@@ -548,7 +564,7 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 		go func(slice *model.SliceManifest) {
 			defer wg.Done()
 			var res *sliceExport
-			gap, err := s.retryUnit(ctx, manifest.ID, table.Name, slice.Day, func() error {
+			gap, err := s.retryUnit(ctx, manifest.ID, table.Name, slice.Day, "", "", func() error {
 				// Hold a concurrency slot only for the actual export attempt:
 				// a unit waiting between retries must not stall other days.
 				select {
@@ -606,7 +622,7 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 				return
 			}
 			*done++
-			logging.Default().Debugf(module, "任务 %s · 按天导出完成 %s 第 %d/%d 天 %s：%d 行 / %s，耗时 %s", manifest.ID,
+			s.taskLog().Debugf(module, "任务 %s · 按天导出完成 %s 第 %d/%d 天 %s：%d 行 / %s，耗时 %s", manifest.ID,
 				table.Name, slice.Index+1, len(table.Slices), slice.Day, res.rows, humanBytes(res.bytes), slice.CompletedAt.Sub(slice.StartedAt).Round(time.Millisecond))
 			s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: *done, Total: total,
 				Message: fmt.Sprintf("第 %d/%d 天（%s）已导出", slice.Index+1, len(table.Slices), slice.Day)})
@@ -714,7 +730,7 @@ func (s *Service) finalizeDayTable(store *storage.Store, manifest *model.BackupM
 	table.Status = model.TableCompleted
 	table.CompletedAt = time.Now().UTC()
 	manifest.UpdatedAt = time.Now().UTC()
-	logging.Default().Debugf(module, "任务 %s · 按天导出完成 %s：%d 个日期文件 / %d 行 / %s，耗时 %s", manifest.ID,
+	s.taskLog().Debugf(module, "任务 %s · 按天导出完成 %s：%d 个日期文件 / %d 行 / %s，耗时 %s", manifest.ID,
 		table.Name, len(files), rows, humanBytes(bytes), table.CompletedAt.Sub(table.StartedAt).Round(time.Millisecond))
 	if err := store.SaveManifest(*manifest); err != nil {
 		return fmt.Errorf("persist completed table %s: %w", table.Name, err)
@@ -769,7 +785,7 @@ func (s *Service) interrupted(ctx context.Context, store *storage.Store, manifes
 	manifest.UpdatedAt = time.Now().UTC()
 	_ = store.SaveManifest(manifest)
 	s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Message: manifest.Error})
-	logging.Default().Warnf(module, "备份中断（任务 %s）：%s", manifest.ID, clickhouse.SafeReason(manifest.Error))
+	s.taskLog().Warnf(module, "备份中断（任务 %s）：%s", manifest.ID, clickhouse.SafeReason(manifest.Error))
 	return manifest, err
 }
 
@@ -781,7 +797,7 @@ func (s *Service) failed(store *storage.Store, manifest model.BackupManifest, ta
 	manifest.UpdatedAt = time.Now().UTC()
 	_ = store.SaveManifest(manifest)
 	s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Message: err.Error()})
-	logging.Default().Errorf(module, "备份失败（任务 %s）表 %s：%s", manifest.ID, table.Name, clickhouse.SafeReason(err.Error()))
+	s.taskLog().Errorf(module, "备份失败（任务 %s）表 %s：%s", manifest.ID, table.Name, clickhouse.SafeReason(err.Error()))
 	return manifest, err
 }
 

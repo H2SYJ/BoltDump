@@ -47,6 +47,11 @@ type Service struct {
 	progress   ProgressFunc
 	Guard      *taskguard.Registry
 	NewVersion string
+	TaskID     string
+}
+
+func (s *Service) taskLog() *logging.TaskLogger {
+	return logging.Default().WithTask(s.TaskID)
 }
 
 func NewService(source RestoreSource, progress ProgressFunc) *Service {
@@ -68,6 +73,9 @@ func NewID() string {
 }
 
 func (s *Service) Start(ctx context.Context, request model.RestoreRequest) (model.RestoreTask, error) {
+	if task := logging.TaskFromContext(ctx); task != "" {
+		s.TaskID = task
+	}
 	if request.BackupPath == "" || request.TargetDB == "" {
 		return model.RestoreTask{}, errors.New("backup path and target database are required")
 	}
@@ -148,7 +156,7 @@ func (s *Service) Start(ctx context.Context, request model.RestoreRequest) (mode
 	if err := store.SaveRestoreTask(task); err != nil {
 		return task, err
 	}
-	logging.Default().Infof(module, "预检完成（任务 %s）：%d 张表 -> %s.%s，冲突 %d，跳过 %d（策略 %s）",
+	s.taskLog().Infof(module, "预检完成（任务 %s）：%d 张表 -> %s.%s，冲突 %d，跳过 %d（策略 %s）",
 		task.ID, len(task.Tables), request.BackupPath, request.TargetDB, len(task.Conflicts), len(task.Skipped), request.Policy)
 	if len(task.Conflicts) > 0 && request.Policy == model.ConflictStop {
 		return task, nil
@@ -157,6 +165,9 @@ func (s *Service) Start(ctx context.Context, request model.RestoreRequest) (mode
 }
 
 func (s *Service) Resume(ctx context.Context, backupPath, id string) (model.RestoreTask, error) {
+	if task := logging.TaskFromContext(ctx); task != "" {
+		s.TaskID = task
+	}
 	store, manifest, err := openBackup(backupPath)
 	if err != nil {
 		return model.RestoreTask{}, err
@@ -191,7 +202,7 @@ func (s *Service) Resume(ctx context.Context, backupPath, id string) (model.Rest
 		return task, err
 	}
 	defer release()
-	logging.Default().Infof(module, "续接恢复（任务 %s）-> %s", task.ID, task.TargetDB)
+	s.taskLog().Infof(module, "续接恢复（任务 %s）-> %s", task.ID, task.TargetDB)
 	if err := s.Source.RequireAtomicDatabase(ctx, task.TargetDB); err != nil {
 		return task, err
 	}
@@ -294,7 +305,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			if err := store.SaveRestoreTask(task); err != nil {
 				return task, err
 			}
-			logging.Default().Warnf(module, "任务 %s · 恢复跳过 %s：所选日期无备份数据（%s）", task.ID, state.Name, strings.Join(plan.skipped, ", "))
+			s.taskLog().Warnf(module, "任务 %s · 恢复跳过 %s：所选日期无备份数据（%s）", task.ID, state.Name, strings.Join(plan.skipped, ", "))
 			s.emit(Progress{ID: task.ID, Status: task.Status, Table: state.Name, Done: done, Total: len(task.Tables), Message: "所选日期无数据，已跳过"})
 			continue
 		}
@@ -353,9 +364,9 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			rows = *state.BackupRows
 		}
 		if len(skippedDates) > 0 {
-			logging.Default().Warnf(module, "任务 %s · 表已部分恢复 %s -> %s：%d 行，跳过日期 %s", task.ID, state.Name, task.TargetDB, rows, strings.Join(skippedDates, ", "))
+			s.taskLog().Warnf(module, "任务 %s · 表已部分恢复 %s -> %s：%d 行，跳过日期 %s", task.ID, state.Name, task.TargetDB, rows, strings.Join(skippedDates, ", "))
 		}
-		logging.Default().Debugf(module, "任务 %s · 表已恢复 %s -> %s：%d 行，耗时 %s", task.ID, state.Name, task.TargetDB, rows, state.CompletedAt.Sub(state.StartedAt).Round(time.Millisecond))
+		s.taskLog().Debugf(module, "任务 %s · 表已恢复 %s -> %s：%d 行，耗时 %s", task.ID, state.Name, task.TargetDB, rows, state.CompletedAt.Sub(state.StartedAt).Round(time.Millisecond))
 		s.emit(Progress{ID: task.ID, Status: task.Status, Table: state.Name, Done: done, Total: len(task.Tables), Message: "已恢复"})
 	}
 	// Reconcile committed targets after normal execution and checkpoint recovery.
@@ -376,7 +387,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		return task, err
 	}
 	s.emit(Progress{ID: task.ID, Status: task.Status, Done: done, Total: len(task.Tables), Message: "恢复完成"})
-	logging.Default().Infof(module, "恢复完成（任务 %s）：%d/%d 张表 -> %s，跳过 %d，总耗时 %s",
+	s.taskLog().Infof(module, "恢复完成（任务 %s）：%d/%d 张表 -> %s，跳过 %d，总耗时 %s",
 		task.ID, done, len(task.Tables), task.TargetDB, len(task.Skipped), time.Since(runStarted).Round(time.Second))
 	return task, nil
 }
@@ -405,7 +416,7 @@ func (s *Service) paused(ctx context.Context, store *storage.Store, task model.R
 	task.UpdatedAt = time.Now().UTC()
 	_ = store.SaveRestoreTask(task)
 	s.emit(Progress{ID: task.ID, Status: task.Status, Message: task.Error})
-	logging.Default().Warnf(module, "恢复暂停（任务 %s）：%s", task.ID, clickhouse.SafeReason(task.Error))
+	s.taskLog().Warnf(module, "恢复暂停（任务 %s）：%s", task.ID, clickhouse.SafeReason(task.Error))
 	return task, err
 }
 
@@ -424,7 +435,7 @@ func (s *Service) failed(store *storage.Store, task model.RestoreTask, table *mo
 	task.UpdatedAt = time.Now().UTC()
 	_ = store.SaveRestoreTask(task)
 	s.emit(Progress{ID: task.ID, Status: task.Status, Table: table.Name, Message: err.Error()})
-	logging.Default().Errorf(module, "恢复失败（任务 %s）表 %s：%s", task.ID, table.Name, clickhouse.SafeReason(err.Error()))
+	s.taskLog().Errorf(module, "恢复失败（任务 %s）表 %s：%s", task.ID, table.Name, clickhouse.SafeReason(err.Error()))
 	return task, err
 }
 

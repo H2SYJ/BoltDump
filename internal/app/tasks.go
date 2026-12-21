@@ -44,9 +44,10 @@ func (a *App) beginTask(v taskView) (context.Context, func(), error) {
 	}
 	ctx, cancel := context.WithCancelCause(a.ctx)
 	v.ID = strings.TrimPrefix(backup.NewID(), "backup-")
+	ctx = logging.WithTask(ctx, v.ID)
 	t := &runningTask{taskView: v, cancel: cancel}
 	a.tasks = append(a.tasks, t)
-	logging.Default().Infof("任务", "#%s · %s · 版本 %s", v.ID, v.Source, v.Version)
+	logging.Default().WithTask(v.ID).Infof("任务", "#%s · %s · 版本 %s", v.ID, v.Source, v.Version)
 	return ctx, func() {
 		a.taskMu.Lock()
 		a.tasks = slices.DeleteFunc(a.tasks, func(x *runningTask) bool { return x == t })
@@ -76,7 +77,7 @@ func (a *App) cancelTask(id, version string) (taskView, bool) {
 			}
 			t.Stopping = true
 			t.cancel(model.ErrManuallyStopped)
-			logging.Default().Infof("任务", "#%s · 版本 %s · 手动停止", id, version)
+			logging.Default().WithTask(id).Infof("任务", "#%s · 版本 %s · 手动停止", id, version)
 			return t.taskView, true
 		}
 	}
