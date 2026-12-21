@@ -3,14 +3,17 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/H2SYJ/BoltDump/internal/clickhouse"
 	"github.com/H2SYJ/BoltDump/internal/model"
+	"github.com/H2SYJ/BoltDump/internal/storage"
 )
 
 func newManifestApp(t *testing.T, destination string) (*App, string, string) {
@@ -82,6 +85,142 @@ func TestManifestPreviewAndExplicitResumeKeepDestination(t *testing.T) {
 	}
 	if a.cfg.Destination != global {
 		t.Fatalf("explicit resume changed global destination to %q", a.cfg.Destination)
+	}
+}
+
+func TestExplicitResumeExportsOnlyGapToSelectedRoot(t *testing.T) {
+	var exports atomic.Int32
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query().Get("query")
+		if strings.Contains(query, "`done`") {
+			t.Error("completed table was queried")
+		}
+		switch {
+		case strings.HasPrefix(query, "SHOW CREATE TABLE"):
+			_, _ = w.Write([]byte(`{"statement":"CREATE TABLE events.missing (id UInt32) ENGINE = Memory"}` + "\n"))
+		case strings.HasPrefix(query, "SELECT * FROM"):
+			exports.Add(1)
+			_, _ = w.Write([]byte("{\"id\":1}\n"))
+		}
+	}))
+	defer source.Close()
+	global, external := t.TempDir(), t.TempDir()
+	a, _, _ := newManifestApp(t, global)
+	a.cfg.Profiles[0].Connection.URL = source.URL
+	service, _, err := a.servicesFor(a.cfg, a.cfg.Active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.NewStore(external)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := model.BackupManifest{
+		ID: "backup-gap", Database: "events", Source: service.Source.Name(), Origin: service.Origin(),
+		Destination: external, Status: model.BackupFailed, Gaps: []model.ExportGap{{Table: "missing", Reason: "读取超时"}},
+		Tables: []model.TableManifest{
+			{Name: "done", Status: model.TableCompleted, CreateSQL: "CREATE TABLE events.done (id UInt32)", DataFile: "tables/done.jsonl", Bytes: 3, Rows: 1},
+			{Name: "missing", Status: model.TableFailed},
+		},
+	}
+	if err := store.CreateBackup(m.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.TablePath(m.ID, "done"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := writeAppManifest(t, external, m)
+	body := `{"kind":"backup","path":` + mustJSON(t, path) + `}`
+	r := httptest.NewRecorder()
+	a.api(r, httptest.NewRequest("POST", "/api/resume", strings.NewReader(body)))
+	if r.Code != 200 || exports.Load() != 1 {
+		t.Fatalf("resume status=%d exports=%d body=%s", r.Code, exports.Load(), r.Body.String())
+	}
+	got, err := store.LoadManifest(m.ID)
+	if err != nil || !got.Restorable() || a.cfg.Destination != global {
+		t.Fatalf("manifest=%+v destination=%s err=%v", got, a.cfg.Destination, err)
+	}
+	if data, err := os.ReadFile(store.TablePath(m.ID, "missing")); err != nil || string(data) != "{\"id\":1}\n" {
+		t.Fatalf("external export=%q err=%v", data, err)
+	}
+}
+
+func TestManifestPreviewShowsDailyProgress(t *testing.T) {
+	a, origin, source := newManifestApp(t, t.TempDir())
+	m := model.BackupManifest{
+		ID: "backup-days", Database: "events", Source: source, Origin: origin, Staged: true,
+		Status: model.BackupInterrupted, Tables: []model.TableManifest{{
+			Name: "daily", Layout: model.DayLayout, Status: model.TableInProgress,
+			Slices: []model.SliceManifest{
+				{Day: "2026-01-01", Status: model.TableCompleted, Rows: 7, Bytes: 50},
+				{Day: "2026-01-02", Status: model.TablePending, Stage: "staged"},
+			},
+		}},
+	}
+	root := t.TempDir()
+	preview := func() []manifestDatePreview {
+		t.Helper()
+		p, err := a.previewManifest(a.cfg, writeAppManifest(t, root, m))
+		if err != nil || !p.Resumable || !p.Staged || len(p.Tables) != 1 {
+			t.Fatalf("preview=%+v err=%v", p, err)
+		}
+		return p.Tables[0].Dates
+	}
+	days := preview()
+	if len(days) != 2 || days[0].Date != "2026-01-01" || days[0].Status != model.TableCompleted || days[0].Rows != 7 || days[1].Date != "2026-01-02" || days[1].Status != model.TablePending {
+		t.Fatalf("progress without gaps: %+v", days)
+	}
+	m.Tables[0].DateFiles = []model.DateFile{{Date: "2026-01-03", File: "tables/daily/2026-01-03.jsonl"}}
+	m.Gaps = []model.ExportGap{{Table: "daily", Day: "2026-01-02", Reason: "导出超时"}}
+	days = preview()
+	if len(days) != 3 || days[1].Status != model.TableFailed || days[1].Error != "导出超时" || days[2].Status != model.TableCompleted {
+		t.Fatalf("progress with gaps: %+v", days)
+	}
+}
+
+func TestManifestRejectsInvalidResumeBeforeTask(t *testing.T) {
+	for _, tc := range []struct {
+		name, want  string
+		previewCode int
+		modify      func(*model.BackupManifest)
+	}{
+		{"empty-table", "缺少表名", 400, func(m *model.BackupManifest) { m.Tables[0] = model.TableManifest{} }},
+		{"unsafe-id", "原目录", 400, func(m *model.BackupManifest) { m.ID = "backup copy" }},
+		{"wrong-origin", "切回原连接", 200, func(m *model.BackupManifest) { m.Origin = "different" }},
+		{"incomplete-table", "表未完成", 200, func(m *model.BackupManifest) { m.Status = model.BackupCompleted }},
+		{"completed-with-gap", "仍有缺口", 200, func(m *model.BackupManifest) {
+			m.Status = model.BackupCompleted
+			m.Tables[0] = model.TableManifest{Name: "daily", Status: model.TableCompleted, CreateSQL: "CREATE TABLE daily", DataFile: "tables/daily.jsonl"}
+			m.Gaps = []model.ExportGap{{Table: "daily", Reason: "导出超时"}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			global := t.TempDir()
+			a, origin, source := newManifestApp(t, global)
+			// beginTask would return the update-in-progress error if reached.
+			a.replacing = true
+			m := model.BackupManifest{ID: "backup-test", Database: "events", Source: source, Origin: origin,
+				Status: model.BackupInterrupted, Tables: []model.TableManifest{{Name: "daily", Status: model.TablePending}}}
+			tc.modify(&m)
+			path := writeAppManifest(t, t.TempDir(), m)
+			body := `{"kind":"backup","path":` + mustJSON(t, path) + `}`
+			for endpoint, code := range map[string]int{"/api/manifest/preview": tc.previewCode, "/api/resume": 400} {
+				r := httptest.NewRecorder()
+				a.api(r, httptest.NewRequest("POST", endpoint, strings.NewReader(body)))
+				if r.Code != code || !strings.Contains(r.Body.String(), tc.want) {
+					t.Fatalf("%s: status=%d body=%s", endpoint, r.Code, r.Body.String())
+				}
+				if code == 200 {
+					var p manifestPreview
+					if err := json.Unmarshal(r.Body.Bytes(), &p); err != nil || p.Completed || p.Resumable {
+						t.Fatalf("unexpected preview: %+v err=%v", p, err)
+					}
+				}
+			}
+			if len(a.tasks) != 0 || a.cfg.Destination != global {
+				t.Fatal("invalid resume changed tasks or destination")
+			}
+		})
 	}
 }
 

@@ -307,7 +307,7 @@
 <div class="card-header"><h2 class="card-title">从清单加载备份</h2></div>
 <p class="field-hint">拖入备份目录中的 manifest.json，或粘贴它的绝对路径。加载只预览清单，不会自动开始续接。</p>
 <div class="manifest-drop-zone" id="manifestDropZone" tabindex="0" role="button" aria-label="拖入 manifest.json 文件">拖入 manifest.json 文件</div>
-<div class="manifest-path-row"><input class="input mono" id="manifestPath" placeholder="例如 C:\\Backups\\backups\\backup-id\\manifest.json 或 \\\\nas01\\share\\backups\\backup-id\\manifest.json"><button class="btn btn-primary" id="loadManifest">加载清单</button></div>
+<div class="manifest-path-row"><input class="input mono" id="manifestPath" aria-label="备份清单绝对路径" placeholder="例如 C:\\Backups\\backups\\backup-id\\manifest.json 或 \\\\nas01\\share\\backups\\backup-id\\manifest.json"><button class="btn btn-primary" id="loadManifest">加载清单</button></div>
 <div id="manifestPreview" class="manifest-preview" hidden></div>
 <div class="toolbar"><button class="btn btn-primary" id="resumeManifest" disabled>确认并续接</button></div>
 </div>

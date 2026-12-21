@@ -99,6 +99,38 @@ func TestReadManifestPathRejectsInvalidInputs(t *testing.T) {
 	}
 }
 
+func TestReadManifestPathRejectsInvalidPlan(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		modify     func(*model.BackupManifest)
+	}{
+		{"unsafe-id", "原目录", func(m *model.BackupManifest) { m.ID = "backup copy" }},
+		{"unknown-status", "状态无效", func(m *model.BackupManifest) { m.Status = "unknown" }},
+		{"no-name", "缺少表名", func(m *model.BackupManifest) { m.Tables[0] = model.TableManifest{} }},
+		{"no-status", "缺少状态", func(m *model.BackupManifest) { m.Tables[0].Status = "" }},
+		{"unknown-table-status", "状态无效", func(m *model.BackupManifest) { m.Tables[0].Status = "unknown" }},
+		{"duplicate-file", "文件名重复", func(m *model.BackupManifest) { m.Tables = append(m.Tables, m.Tables[0]) }},
+		{"bad-day", "切片日期", func(m *model.BackupManifest) {
+			m.Tables[0].Slices = []model.SliceManifest{{Day: "2026-02-30", Status: model.TablePending}}
+		}},
+		{"bad-slice-status", "切片状态", func(m *model.BackupManifest) {
+			m.Tables[0].Slices = []model.SliceManifest{{Day: "2026-01-01"}}
+		}},
+		{"no-file", "日期文件", func(m *model.BackupManifest) {
+			m.Tables[0].DateFiles = []model.DateFile{{Date: "2026-01-01"}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := validTestManifest("backup-test")
+			tc.modify(&m)
+			path := writeTestManifest(t, t.TempDir(), m.ID, m)
+			if _, _, _, err := ReadManifestPath(path); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error=%v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestReadManifestPathDoesNotCreateRoot(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "missing-root")
 	path := filepath.Join(root, "backups", "backup-test", "manifest.json")

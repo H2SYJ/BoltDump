@@ -78,7 +78,7 @@ $('logMore').onclick=()=>loadOlderLogs();
 $('logTaskClear').onclick=()=>{logState.task='';logState.table='';logState.day='';if($('logTable'))$('logTable').value='';if($('logDay'))$('logDay').value='';logState.seq++;logState.rows=[];logState.more=false;logState.busy=false;updateLogTask();void loadLogs();};
 function showTaskLogs(t){if(!t?.id)return;logState.task=t.id;logState.table='';logState.day='';if($('logTable'))$('logTable').value='';if($('logDay'))$('logDay').value='';logState.seq++;logState.rows=[];logState.more=false;logState.busy=false;updateLogTask();show('logs',true);}
 window.addEventListener('unhandledrejection',e=>{error(e.reason?.message||String(e.reason),e.reason?.kind);});
-function show(view,keepLogTask=false){error('');if(view==='logs'){if(!keepLogTask){if(logState.task||logState.table||logState.day){logState.task='';logState.table='';logState.day='';if($('logTable'))$('logTable').value='';if($('logDay'))$('logDay').value='';logState.rows=[];logState.more=false;}}updateLogTask();void loadLogs();}views.forEach(id=>$(id).hidden=id!==view);document.querySelectorAll('[data-nav]').forEach(n=>n.classList.toggle('active',n.dataset.nav===view));if((view==='history'||view==='restore')&&state.view!==view)void refresh(true);state.view=view;}
+function show(view,keepLogTask=false){error('');if(view==='logs'){if(!keepLogTask){if(logState.task||logState.table||logState.day){logState.task='';logState.table='';logState.day='';if($('logTable'))$('logTable').value='';if($('logDay'))$('logDay').value='';logState.rows=[];logState.more=false;}}updateLogTask();void loadLogs();}views.forEach(id=>$(id).hidden=id!==view);document.querySelectorAll('[data-nav]').forEach(n=>n.classList.toggle('active',n.dataset.nav===view));if((view==='history'||view==='restore')&&state.view!==view)void refresh(true);state.view=view;syncManifestDropZone();}
 document.querySelectorAll('[data-nav],[data-go]').forEach(n=>n.onclick=()=>show(n.dataset.nav||n.dataset.go));
 function steps(which,n){const prefix=which==='backup'?'b':'r';state[which+'Step']=n;Array.from($(which+'Steps').children).forEach((el,i)=>{el.classList.toggle('current',i+1===n);el.classList.toggle('done',i+1<n);$(prefix+(i+1)).hidden=i+1!==n;});if(which==='backup'){$('back').hidden=n===1;$('next').hidden=n===5;$('next').textContent=n===1?'测试连接并选择库表':'下一步';}error('');}
 function connection(){return {...security("ch"),profileId:$("preset").value,url:$('chUrl').value.trim(),database:$('db').value.trim(),username:$('user').value.trim(),password:$('password').value};}
@@ -170,32 +170,89 @@ function renderManifestPreview(p){
  ];
  const grid=node('div',null,'manifest-preview-grid');
  for(const [label,value] of details){const item=node('div');item.append(node('span',label+'：','field-hint'),node('strong',String(value??'—')));grid.append(item);}
- const tables=p.tables?.length?p.tables.map(manifestTableStatus).join('；'):'无表信息';
- const tableLine=node('div',`表完成状态：${tables}`,'field-hint');
+ const tableLine=node('div','表完成状态','manifest-tables');
+ for(const table of p.tables||[]){
+  tableLine.append(node('div',manifestTableStatus(table)));
+  if(!table.dates?.length)continue;
+  const dates=table.dates.map(day=>`${day.date}：${status(day)}${day.status==='completed'?` · ${day.rows} 行`:''}${day.error?` · ${day.error}`:''}`);
+  tableLine.append(node('div',dates.join('；'),'field-hint'));
+ }
  const gaps=(p.gaps||[]).length?`缺口：${p.gaps.map(gapLine).join('；')}`:'缺口：无';
  const message=node('div',p.message,'callout '+(p.completed?'info':(p.resumable?'success':'warn')));
  box.hidden=false;box.replaceChildren(grid,tableLine,node('div',gaps,'field-hint'),message);
  button.disabled=!p.resumable;
 }
+let manifestRevision=0;
+function invalidateManifest(){
+ manifestRevision++;
+ state.manifestPreview=null;
+ renderManifestPreview(null);
+ $('loadManifest').disabled=false;
+ $('loadManifest').textContent='加载清单';
+}
 async function loadManifest(raw){
- const path=String(raw||'').trim();
- if(!path){state.manifestPreview=null;renderManifestPreview(null);error('请输入 manifest.json 的绝对路径。','warning');return;}
- const button=$('loadManifest');if(button)button.disabled=true;
- try{const preview=await api('manifest/preview',{path});state.manifestPreview=preview;if($('manifestPath'))$('manifestPath').value=preview.path;renderManifestPreview(preview);error('');}
- catch(e){state.manifestPreview=null;renderManifestPreview(null);error(e?.message||String(e),'warning');}
- finally{if(button)button.disabled=false;}
+ invalidateManifest();
+ const revision=manifestRevision,path=String(raw||'').trim();
+ if(!path){error('请输入 manifest.json 的绝对路径。','warning');return;}
+ const button=$('loadManifest');
+ button.disabled=true;button.textContent='正在加载…';error('');
+ try{
+  const preview=await api('manifest/preview',{path});
+  if(revision!==manifestRevision)return;
+  $('manifestPath').value=preview.path;
+  state.manifestPreview=preview;
+  renderManifestPreview(preview);
+ }catch(e){
+  if(revision===manifestRevision)error(e?.message||String(e),'warning');
+ }finally{
+  if(revision===manifestRevision){button.disabled=false;button.textContent='加载清单';}
+ }
+}
+function syncManifestDropZone(){
+ if(!window.boltManifestDropZone)return;
+ const zone=$('manifestDropZone'),w=window.innerWidth,h=window.innerHeight;
+ const rect=state.view==='history'&&!$('history').hidden&&zone?.getBoundingClientRect();
+ if(!rect||!w||!h){void window.boltManifestDropZone({});return;}
+ void window.boltManifestDropZone({left:Math.max(0,rect.left/w),top:Math.max(0,rect.top/h),right:Math.min(1,rect.right/w),bottom:Math.min(1,rect.bottom/h)});
 }
 function bindManifestLoader(){
  const zone=$('manifestDropZone'),input=$('manifestPath'),load=$('loadManifest'),resumeButton=$('resumeManifest');
  if(!zone||!input||!load||!resumeButton)return;
  for(const event of ['dragenter','dragover'])zone.addEventListener(event,e=>{e.preventDefault();zone.classList.add('is-dragover');});
  for(const event of ['dragleave','drop'])zone.addEventListener(event,e=>{e.preventDefault();zone.classList.remove('is-dragover');});
- zone.addEventListener('drop',e=>{const file=e.dataTransfer?.files?.[0];const path=file?.path||file?.fullPath;if(path){input.value=path;void loadManifest(path);return;}error('当前环境无法读取拖放文件路径，请粘贴 manifest.json 绝对路径。','warning');});
+ function acceptDrop(path){
+  if(state.view!=='history'||$('history').hidden)return;
+  if(!path){invalidateManifest();error('当前环境无法读取拖放文件路径，请粘贴 manifest.json 绝对路径。','warning');return;}
+  input.value=path;
+  return loadManifest(path);
+ }
+ zone.addEventListener('drop',e=>{
+  const file=e.dataTransfer?.files?.[0];
+  void acceptDrop(file?.path||file?.fullPath);
+ });
+ zone.onclick=()=>input.focus();
  zone.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();input.focus();}});
  load.onclick=()=>void loadManifest(input.value);
+ input.oninput=invalidateManifest;
  input.addEventListener('keydown',e=>{if(e.key==='Enter')void loadManifest(input.value);});
- resumeButton.onclick=()=>{const p=state.manifestPreview;if(!p?.resumable)return;void runJob('正在核验断点…',()=>api('resume',{kind:'backup',id:p.id,path:p.path}),()=>show('history'));};
- window.__boltdumpManifestDrop=path=>{input.value=String(path||'');void loadManifest(input.value);};
+ resumeButton.onclick=()=>{
+  const p=state.manifestPreview;
+  if(!p?.resumable||resumeButton.disabled||p.path!==input.value)return;
+  invalidateManifest();
+  void runJob('正在核验断点…',()=>api('resume',{kind:'backup',id:p.id,path:p.path}),()=>show('history'));
+ };
+ window.__boltdumpManifestDrop=(path,x,y)=>{
+  if(state.view!=='history'||!Number.isFinite(x)||!Number.isFinite(y))return;
+  // Recheck the visible target after dispatch, including scroll and dialogs.
+  const target=document.elementFromPoint(x*window.innerWidth,y*window.innerHeight);
+  if(target!==zone&&!zone.contains(target))return;
+  return acceptDrop(path);
+ };
+ if(window.boltManifestDropZone){
+  new ResizeObserver(syncManifestDropZone).observe(zone);
+  window.addEventListener('resize',syncManifestDropZone);
+  window.addEventListener('scroll',syncManifestDropZone,true);
+ }
 }
 bindManifestLoader();
 function backupRows(filter=''){return state.backups.filter(m=>`${m.id} ${m.database}`.toLowerCase().includes(filter.toLowerCase())).map(m=>[`${m.database} · ${m.id}`,new Date(m.createdAt).toLocaleString(),m.dateRange?'日期范围':'全量',`${m.tables?.length||0} 表 · ${(m.tables||[]).reduce((n,t)=>n+t.rows,0)} 行`,backupStatus(m),ready(m)?action('选择此版本',()=>pick(m)):resumeBlocked(m.id)?disabledAction('该版本运行中'):action('续接备份',()=>resume('backup',m))]);}

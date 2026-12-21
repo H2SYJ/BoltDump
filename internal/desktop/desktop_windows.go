@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"syscall"
 	"time"
 	"unsafe"
@@ -106,23 +105,13 @@ func Run(ctx context.Context, address string, quit func()) error {
 		return errors.New("无法启动桌面窗口，请安装 Microsoft Edge WebView2 Runtime")
 	}
 	hwnd := uintptr(w.Window())
+	var zone manifestDropZone
 	var old uintptr
 	callback := syscall.NewCallback(func(h, msg, wp, lp uintptr) uintptr {
 		switch msg {
-		case 0x0233: // WM_DROPFILES: bridge the real path to the history-page loader.
-			hdrop := wp
-			count, _, _ := shell.NewProc("DragQueryFileW").Call(hdrop, ^uintptr(0), 0, 0)
-			if count > 0 {
-				buf := make([]uint16, 32768)
-				n, _, _ := shell.NewProc("DragQueryFileW").Call(hdrop, 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-				path := syscall.UTF16ToString(buf[:n])
-				shell.NewProc("DragFinish").Call(hdrop)
-				if path != "" {
-					js := "window.__boltdumpManifestDrop(" + strconv.Quote(path) + ");"
-					w.Dispatch(func() { w.Eval(js) })
-				}
-			} else {
-				shell.NewProc("DragFinish").Call(hdrop)
+		case 0x0233: // WM_DROPFILES
+			if js := zone.dropScript(h, wp); js != "" {
+				w.Dispatch(func() { w.Eval(js) })
 			}
 			return 0
 		case 0x83: // WM_NCCALCSIZE: content owns caption; retain resizable/snap window styles.
@@ -160,7 +149,16 @@ func Run(ctx context.Context, address string, quit func()) error {
 	style, _, _ := user.NewProc("GetWindowLongPtrW").Call(hwnd, gwlStyle)
 	user.NewProc("SetWindowLongPtrW").Call(hwnd, gwlStyle, style&^0x00c00000) // remove WS_CAPTION, keep maximize and sizing styles
 	user.NewProc("SetWindowPos").Call(hwnd, 0, 0, 0, 0, 0, 0x37)              // SWP_FRAMECHANGED without moving or activating
-	shell.NewProc("DragAcceptFiles").Call(hwnd, 1)
+	if err = w.Bind("boltManifestDropZone", func(bounds manifestDropZone) {
+		zone = bounds
+		var enabled uintptr
+		if zone.Left < zone.Right && zone.Top < zone.Bottom {
+			enabled = 1
+		}
+		shell.NewProc("DragAcceptFiles").Call(hwnd, enabled)
+	}); err != nil {
+		return err
+	}
 	defer shell.NewProc("DragAcceptFiles").Call(hwnd, 0)
 	if err = w.Bind("boltWindow", func(action string) {
 		switch action {

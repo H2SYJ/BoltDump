@@ -138,6 +138,30 @@ func TestExportRetriesOnlyFailedDayAndKeepsCompleted(t *testing.T) {
 	}
 }
 
+func TestResumeRejectsCompletedWithGap(t *testing.T) {
+	source := &retrySource{}
+	service := newRetryService(source)
+	store, err := storage.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := model.BackupManifest{
+		ID: "backup-gap", Database: "default", Origin: service.Origin(), Source: source.Name(),
+		Status: model.BackupCompleted, Gaps: []model.ExportGap{{Table: "events", Reason: "导出超时"}},
+		Tables: []model.TableManifest{{Name: "events", Status: model.TableFailed}},
+	}
+	if err := store.SaveManifest(m); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Resume(context.Background(), store.Root, m.ID); err == nil || !strings.Contains(err.Error(), "仍有缺口") {
+		t.Fatalf("contradictory completed state returned %v", err)
+	}
+	got, err := store.LoadManifest(m.ID)
+	if err != nil || got.Status != m.Status || len(got.Gaps) != 1 || source.attemptCount("events|whole") != 0 {
+		t.Fatalf("invalid resume changed the backup: %+v, err=%v", got, err)
+	}
+}
+
 func TestExhaustedRetriesBecomeGapAndResumeOnlyFailedDay(t *testing.T) {
 	source := &retrySource{failUntil: map[string]int{"events|2026-01-02": 99}}
 	service := newRetryService(source)

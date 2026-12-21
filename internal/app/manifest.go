@@ -2,18 +2,28 @@ package app
 
 import (
 	"path/filepath"
+	"sort"
 
 	"github.com/H2SYJ/BoltDump/internal/model"
 	"github.com/H2SYJ/BoltDump/internal/storage"
 )
 
-type manifestTablePreview struct {
-	Name   string            `json:"name"`
+type manifestDatePreview struct {
+	Date   string            `json:"date"`
 	Status model.TableStatus `json:"status"`
 	Rows   int64             `json:"rows"`
 	Bytes  int64             `json:"bytes"`
 	Error  string            `json:"error,omitempty"`
-	Layout string            `json:"layout,omitempty"`
+}
+
+type manifestTablePreview struct {
+	Name   string                `json:"name"`
+	Status model.TableStatus     `json:"status"`
+	Rows   int64                 `json:"rows"`
+	Bytes  int64                 `json:"bytes"`
+	Error  string                `json:"error,omitempty"`
+	Layout string                `json:"layout,omitempty"`
+	Dates  []manifestDatePreview `json:"dates,omitempty"`
 }
 
 type manifestPreview struct {
@@ -50,22 +60,26 @@ func (a *App) previewManifest(cfg Config, rawPath string) (manifestPreview, erro
 	currentSource := b.Source.Name()
 	originMatch := manifest.Origin != "" && manifest.Origin == b.Origin()
 	sourceMatch := manifest.Source != "" && manifest.Source == currentSource
-	completed := manifest.Status == model.BackupCompleted && len(manifest.Gaps) == 0
-	resumable := !completed && manifest.Origin != "" && originMatch && sourceMatch
+	checkErr := b.CheckResume(manifest)
+	completed := checkErr == nil && manifest.Status == model.BackupCompleted
+	resumable := checkErr == nil && !completed
 	message := "可以确认后续接"
-	switch {
-	case completed:
+	if checkErr != nil {
+		message = checkErr.Error()
+	} else if completed {
 		message = "已完成，无需续接"
-	case manifest.Origin == "":
-		message = "清单缺少原连接身份，请切回原连接后再试"
-	case !originMatch || !sourceMatch:
-		message = "当前连接不是备份的原连接，请切回原连接后再试"
+	}
+	gaps := make(map[string][]model.ExportGap)
+	for _, gap := range manifest.Gaps {
+		if gap.Day != "" {
+			gaps[gap.Table] = append(gaps[gap.Table], gap)
+		}
 	}
 	tables := make([]manifestTablePreview, 0, len(manifest.Tables))
 	for _, table := range manifest.Tables {
 		tables = append(tables, manifestTablePreview{
 			Name: table.Name, Status: table.Status, Rows: table.Rows, Bytes: table.Bytes,
-			Error: table.Error, Layout: table.Layout,
+			Error: table.Error, Layout: table.Layout, Dates: previewDates(table, gaps[table.Name]),
 		})
 	}
 	return manifestPreview{
@@ -76,4 +90,25 @@ func (a *App) previewManifest(cfg Config, rawPath string) (manifestPreview, erro
 		Split: manifest.Split, Staged: manifest.Staged, Completed: completed,
 		Resumable: resumable, Message: message,
 	}, nil
+}
+
+// A slice describes current progress, even if an older committed file exists.
+// Outstanding gaps take precedence and carry the reason for the failure.
+func previewDates(table model.TableManifest, gaps []model.ExportGap) []manifestDatePreview {
+	byDay := make(map[string]manifestDatePreview)
+	for _, file := range table.DateFiles {
+		byDay[file.Date] = manifestDatePreview{Date: file.Date, Status: model.TableCompleted, Rows: file.Rows, Bytes: file.Bytes}
+	}
+	for _, slice := range table.Slices {
+		byDay[slice.Day] = manifestDatePreview{Date: slice.Day, Status: slice.Status, Rows: slice.Rows, Bytes: slice.Bytes}
+	}
+	for _, gap := range gaps {
+		byDay[gap.Day] = manifestDatePreview{Date: gap.Day, Status: model.TableFailed, Error: gap.Reason}
+	}
+	dates := make([]manifestDatePreview, 0, len(byDay))
+	for _, day := range byDay {
+		dates = append(dates, day)
+	}
+	sort.Slice(dates, func(i, j int) bool { return dates[i].Date < dates[j].Date })
+	return dates
 }

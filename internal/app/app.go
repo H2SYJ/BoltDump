@@ -560,7 +560,8 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		if e := decode(&req); e != nil {
 			return nil, e
 		}
-		var manifestStore *storage.Store
+		var explicit *model.BackupManifest
+		destination := cfg.Destination
 		if req.Kind == "backup" && strings.TrimSpace(req.Path) != "" {
 			store, manifest, _, e := storage.ReadManifestPath(req.Path)
 			if e != nil {
@@ -570,11 +571,20 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 				return nil, errors.New("续接版本与清单 ID 不一致")
 			}
 			req.ID = manifest.ID
-			manifestStore = store
+			destination = store.Root
+			explicit = &manifest
 		}
 		b, t, e := a.servicesFor(cfg, cfg.Active)
 		if e != nil {
 			return nil, e
+		}
+		if explicit != nil {
+			if err := b.CheckResume(*explicit); err != nil {
+				return nil, err
+			}
+			if explicit.Status == model.BackupCompleted {
+				return *explicit, nil
+			}
 		}
 		kind := "restore"
 		if req.Kind == "backup" {
@@ -586,10 +596,6 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		defer end()
 		if req.Kind == "backup" {
-			destination := cfg.Destination
-			if manifestStore != nil {
-				destination = manifestStore.Root
-			}
 			res, err := b.Resume(ctx, destination, req.ID)
 			if err != nil {
 				var ve *backup.VerifyError
