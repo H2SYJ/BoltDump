@@ -12,13 +12,13 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/H2SYJ/BoltDump/internal/clickhouse"
 	"github.com/H2SYJ/BoltDump/internal/logging"
 	"github.com/H2SYJ/BoltDump/internal/model"
 	"github.com/H2SYJ/BoltDump/internal/storage"
+	"github.com/H2SYJ/BoltDump/internal/taskguard"
 )
 
 // module tags every restore-related log line so the UI's module filter can
@@ -43,9 +43,10 @@ type RestoreSource interface {
 }
 
 type Service struct {
-	Source   RestoreSource
-	progress ProgressFunc
-	mu       sync.Mutex
+	Source     RestoreSource
+	progress   ProgressFunc
+	Guard      *taskguard.Registry
+	NewVersion string
 }
 
 func NewService(source RestoreSource, progress ProgressFunc) *Service {
@@ -56,6 +57,14 @@ func (s *Service) emit(p Progress) {
 	if s.progress != nil {
 		s.progress(p)
 	}
+}
+
+func NewID() string {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return fmt.Sprintf("restore-%d", time.Now().UnixNano())
+	}
+	return "restore-" + hex.EncodeToString(nonce[:])
 }
 
 func (s *Service) Start(ctx context.Context, request model.RestoreRequest) (model.RestoreTask, error) {
@@ -81,8 +90,21 @@ func (s *Service) Start(ctx context.Context, request model.RestoreRequest) (mode
 	if _, err := store.LoadManifest(manifest.ID); err != nil {
 		return model.RestoreTask{}, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	id := s.NewVersion
+	if id == "" {
+		id = NewID()
+	}
+	names := make([]string, 0, len(manifest.Tables))
+	for _, table := range manifest.Tables {
+		if table.Layout != model.DayLayout || len(planDayFiles(table, request.Dates).files) > 0 {
+			names = append(names, table.Name)
+		}
+	}
+	release, err := s.Guard.Acquire(id, s.Source.Name(), request.TargetDB, names, true)
+	if err != nil {
+		return model.RestoreTask{}, err
+	}
+	defer release()
 	if err := s.Source.RequireAtomicDatabase(ctx, request.TargetDB); err != nil {
 		return model.RestoreTask{}, err
 	}
@@ -91,7 +113,7 @@ func (s *Service) Start(ctx context.Context, request model.RestoreRequest) (mode
 		return model.RestoreTask{}, fmt.Errorf("inspect target database: %w", err)
 	}
 	task := model.RestoreTask{
-		Endpoint: s.Source.Name(), Version: 1, ID: "restore-" + fmt.Sprintf("%d", time.Now().UnixNano()), CreatedAt: time.Now().UTC(),
+		Endpoint: s.Source.Name(), Version: 1, ID: id, CreatedAt: time.Now().UTC(),
 		UpdatedAt: time.Now().UTC(), BackupPath: request.BackupPath, TargetDB: request.TargetDB,
 		Policy: request.Policy, Status: model.RestorePreflight,
 		Dates:  request.Dates,
@@ -158,8 +180,17 @@ func (s *Service) Resume(ctx context.Context, backupPath, id string) (model.Rest
 	if len(task.Conflicts) > 0 && task.Policy == model.ConflictStop {
 		return task, errors.New("restore is stopped by same-name table conflicts; choose skip explicitly")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	var names []string
+	for _, table := range task.Tables {
+		if table.Status != model.TableCompleted {
+			names = append(names, table.Name)
+		}
+	}
+	release, err := s.Guard.Acquire(task.ID, s.Source.Name(), task.TargetDB, names, true)
+	if err != nil {
+		return task, err
+	}
+	defer release()
 	logging.Default().Infof(module, "续接恢复（任务 %s）-> %s", task.ID, task.TargetDB)
 	if err := s.Source.RequireAtomicDatabase(ctx, task.TargetDB); err != nil {
 		return task, err
@@ -263,7 +294,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			if err := store.SaveRestoreTask(task); err != nil {
 				return task, err
 			}
-			logging.Default().Warnf(module, "恢复跳过 %s：所选日期无备份数据（%s）", state.Name, strings.Join(plan.skipped, ", "))
+			logging.Default().Warnf(module, "任务 %s · 恢复跳过 %s：所选日期无备份数据（%s）", task.ID, state.Name, strings.Join(plan.skipped, ", "))
 			s.emit(Progress{ID: task.ID, Status: task.Status, Table: state.Name, Done: done, Total: len(task.Tables), Message: "所选日期无数据，已跳过"})
 			continue
 		}
@@ -322,9 +353,9 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			rows = *state.BackupRows
 		}
 		if len(skippedDates) > 0 {
-			logging.Default().Warnf(module, "表已部分恢复 %s -> %s：%d 行，跳过日期 %s", state.Name, task.TargetDB, rows, strings.Join(skippedDates, ", "))
+			logging.Default().Warnf(module, "任务 %s · 表已部分恢复 %s -> %s：%d 行，跳过日期 %s", task.ID, state.Name, task.TargetDB, rows, strings.Join(skippedDates, ", "))
 		}
-		logging.Default().Debugf(module, "表已恢复 %s -> %s：%d 行，耗时 %s", state.Name, task.TargetDB, rows, state.CompletedAt.Sub(state.StartedAt).Round(time.Millisecond))
+		logging.Default().Debugf(module, "任务 %s · 表已恢复 %s -> %s：%d 行，耗时 %s", task.ID, state.Name, task.TargetDB, rows, state.CompletedAt.Sub(state.StartedAt).Round(time.Millisecond))
 		s.emit(Progress{ID: task.ID, Status: task.Status, Table: state.Name, Done: done, Total: len(task.Tables), Message: "已恢复"})
 	}
 	// Reconcile committed targets after normal execution and checkpoint recovery.

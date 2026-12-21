@@ -14,6 +14,7 @@ func TestDuePlanRunsOnlyOnce(t *testing.T) {
 	s.Add(model.Schedule{ID: "disabled", NextRun: time.Now().Add(-time.Second)})
 	s.tick(context.Background())
 	s.tick(context.Background())
+	s.jobs.Wait()
 	if calls != 1 {
 		t.Fatalf("got %d executions", calls)
 	}

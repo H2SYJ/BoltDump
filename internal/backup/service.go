@@ -19,6 +19,7 @@ import (
 	"github.com/H2SYJ/BoltDump/internal/logging"
 	"github.com/H2SYJ/BoltDump/internal/model"
 	"github.com/H2SYJ/BoltDump/internal/storage"
+	"github.com/H2SYJ/BoltDump/internal/taskguard"
 )
 
 // module tags every backup-related log line so the UI's module filter can
@@ -33,26 +34,34 @@ type Progress struct {
 	Total   int
 	Message string
 	Verify  *VerifySnapshot
+	Retry   *Retry // zero Next removes the unit from the waiting list
+	Gap     *model.ExportGap
 }
 
 type ProgressFunc func(Progress)
 
 type Service struct {
-	Store      *storage.Store
-	Source     clickhouse.Source
-	Verify     model.VerifyConfig
-	VerifyIO   VerifyIO
-	origin     string
-	progress   ProgressFunc
-	mu         sync.Mutex
-	manifest   sync.Mutex
-	verifyMu   sync.Mutex
-	lastVerify *VerifyStats
+	Guard       *taskguard.Registry
+	NewVersion  string
+	wait        func(context.Context, time.Duration) error
+	RetryDelays []time.Duration
+	Store       *storage.Store
+	Source      clickhouse.Source
+	Verify      model.VerifyConfig
+	VerifyIO    VerifyIO
+	origin      string
+	progress    ProgressFunc
+	mu          sync.Mutex
+	manifest    sync.Mutex
+	verifyMu    sync.Mutex
+	lastVerify  *VerifyStats
 }
 
 func NewService(store *storage.Store, source clickhouse.Source, origin string, progress ProgressFunc) *Service {
-	return &Service{Store: store, Source: source, origin: origin, progress: progress, Verify: model.ResolveVerify(nil)}
+	return &Service{wait: waitRetry, Store: store, Source: source, origin: origin, progress: progress, Verify: model.ResolveVerify(nil)}
 }
+
+func NewID() string { return newID("backup") }
 
 func newID(prefix string) string {
 	var bytes [8]byte
@@ -86,7 +95,10 @@ func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model
 	}
 	s.TablesLock()
 	defer s.TablesUnlock()
-	request.ID = newID("backup")
+	request.ID = s.NewVersion
+	if request.ID == "" {
+		request.ID = NewID()
+	}
 	if len(request.Tables) == 0 {
 		request.Tables, err = s.Source.ListTables(ctx, request.Database)
 		if err != nil {
@@ -102,6 +114,11 @@ func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model
 			return model.BackupManifest{}, err
 		}
 	}
+	release, err := s.Guard.Acquire(request.ID, s.Source.Name(), request.Database, request.Tables, false)
+	if err != nil {
+		return model.BackupManifest{}, err
+	}
+	defer release()
 	logging.Default().Infof(module, "开始备份 %s：%d 张表 -> %s（任务 %s）", request.Database, len(request.Tables), request.Destination, request.ID)
 	manifest := model.BackupManifest{
 		Version: 1, ID: request.ID, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
@@ -161,6 +178,17 @@ func (s *Service) Resume(ctx context.Context, destination, id string) (model.Bac
 	s.TablesLock()
 	defer s.TablesUnlock()
 	split := manifest.Split != nil && manifest.Split.Enabled && manifest.DateRange.Enabled()
+	var names []string
+	for _, table := range manifest.Tables {
+		if table.Status != model.TableCompleted {
+			names = append(names, table.Name)
+		}
+	}
+	release, err := s.Guard.Acquire(id, s.Source.Name(), manifest.Database, names, false)
+	if err != nil {
+		return manifest, err
+	}
+	defer release()
 	verifyRes, err := s.verifyResumeFiles(ctx, store, &manifest, split, verifyCfg)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
@@ -168,7 +196,7 @@ func (s *Service) Resume(ctx context.Context, destination, id string) (model.Bac
 		}
 		return manifest, err
 	}
-	logging.Default().Infof(module, "续接备份 %s：%d 张表 -> %s", manifest.Database, len(manifest.Tables), manifest.Destination)
+	logging.Default().Infof(module, "任务 %s · 续接备份 %s：%d 张表 -> %s", manifest.ID, manifest.Database, len(manifest.Tables), manifest.Destination)
 	manifest.Status = model.BackupRunning
 	manifest.Error = ""
 	manifest.UpdatedAt = time.Now().UTC()
@@ -242,7 +270,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			for i := range table.Slices {
 				slice := &table.Slices[i]
 				total++
-				logging.Default().Debugf(module, "按天计划 %s 第 %d/%d 天 %s", table.Name, slice.Index+1, len(table.Slices), slice.Day)
+				logging.Default().Debugf(module, "任务 %s · 按天计划 %s 第 %d/%d 天 %s", manifest.ID, table.Name, slice.Index+1, len(table.Slices), slice.Day)
 				if verifyRes != nil {
 					if slice.Status == model.TableCompleted && len(slice.Days) > 0 && !verifyRes.failedSlices[[2]int{index, i}] {
 						done++
@@ -295,9 +323,24 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 		if split {
 			exportErr = s.exportSliced(ctx, store, &manifest, table, &done, total)
 		} else {
-			exportErr = s.exportWhole(ctx, store, &manifest, table)
+			var gap *model.ExportGap
+			gap, exportErr = s.retryUnit(ctx, manifest.ID, table.Name, "", func() error { return s.exportWhole(ctx, store, &manifest, table) })
+			if gap != nil {
+				s.recordGap(&manifest, gap)
+				table.Status, table.Error = model.TableFailed, gap.Reason
+				if err := store.SaveManifest(manifest); err != nil {
+					return manifest, err
+				}
+				continue
+			}
 			if exportErr == nil {
 				done++
+				if clearGap(&manifest, table.Name, "") {
+					manifest.UpdatedAt = time.Now().UTC()
+					if err := store.SaveManifest(manifest); err != nil {
+						return manifest, err
+					}
+				}
 			}
 		}
 		if exportErr != nil {
@@ -306,8 +349,26 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			}
 			return s.failed(store, manifest, table, exportErr)
 		}
-		s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: done, Total: total, Message: "已校验并保存"})
+		if table.Status == model.TableCompleted {
+			s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: done, Total: total, Message: "已校验并保存"})
+		}
 	}
+	if err := ctx.Err(); err != nil {
+		return s.interrupted(ctx, store, manifest, err)
+	}
+	if len(manifest.Gaps) > 0 {
+		err := gapSummary(manifest, done, total)
+		manifest.Status = model.BackupFailed
+		manifest.UpdatedAt = time.Now().UTC()
+		manifest.Error = err.Error()
+		if saveErr := store.SaveManifest(manifest); saveErr != nil {
+			return manifest, saveErr
+		}
+		s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Done: done, Total: total, Message: manifest.Error})
+		logging.Default().Errorf(module, "%s", manifest.Error)
+		return manifest, err
+	}
+	manifest.Gaps = nil
 	manifest.Status = model.BackupCompleted
 	manifest.UpdatedAt = time.Now().UTC()
 	manifest.Error = ""
@@ -400,13 +461,14 @@ func (s *Service) exportWhole(ctx context.Context, store *storage.Store, manifes
 		// are the same whether the data lands in one file or per-day files.
 		dc, dcErr := s.Source.DateColumn(ctx, manifest.Database, table.Name, manifest.DateRange.Column)
 		if dcErr != nil {
+			_ = part.Close()
 			_ = os.Remove(partPath)
 			return fmt.Errorf("resolve date column for %s: %w", table.Name, dcErr)
 		}
 		dateRange = toClickHouseRange(manifest.DateRange, dc)
 	}
 	h := sha256.New()
-	rows, bytes, exportErr := s.Source.ExportTable(ctx, manifest.Database, table.Name, dateRange, io.MultiWriter(part, h))
+	rows, bytes, exportErr := s.stream(ctx, manifest.Database, table.Name, dateRange, io.MultiWriter(part, h))
 	if exportErr == nil {
 		exportErr = part.Sync()
 	}
@@ -428,7 +490,7 @@ func (s *Service) exportWhole(ctx context.Context, store *storage.Store, manifes
 	table.Status = model.TableCompleted
 	table.CompletedAt = time.Now().UTC()
 	manifest.UpdatedAt = time.Now().UTC()
-	logging.Default().Debugf(module, "整表导出完成 %s：%d 行 / %s，耗时 %s", table.Name, rows, humanBytes(bytes), table.CompletedAt.Sub(table.StartedAt).Round(time.Millisecond))
+	logging.Default().Debugf(module, "任务 %s · 整表导出完成 %s：%d 行 / %s，耗时 %s", manifest.ID, table.Name, rows, humanBytes(bytes), table.CompletedAt.Sub(table.StartedAt).Round(time.Millisecond))
 	return store.SaveManifest(*manifest)
 }
 
@@ -469,30 +531,6 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 		if stopped {
 			break
 		}
-		// Acquire the slot before launching, then re-check cancellation: a
-		// stop that landed while this loop was blocked on the semaphore must
-		// not export one more slice.
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			setErr(ctx.Err())
-			stopped = true
-		}
-		if stopped {
-			break
-		}
-		if err := ctx.Err(); err != nil {
-			<-sem
-			setErr(err)
-			break
-		}
-		errMu.Lock()
-		stopped = firstErr != nil
-		errMu.Unlock()
-		if stopped {
-			<-sem
-			break
-		}
 		s.manifest.Lock()
 		slice.Status = model.TableInProgress
 		slice.StartedAt = time.Now().UTC()
@@ -500,7 +538,6 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 		saveErr := store.SaveManifest(*manifest)
 		s.manifest.Unlock()
 		if saveErr != nil {
-			<-sem
 			s.manifest.Lock()
 			slice.Status = model.TablePending
 			s.manifest.Unlock()
@@ -510,8 +547,36 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 		wg.Add(1)
 		go func(slice *model.SliceManifest) {
 			defer wg.Done()
-			defer func() { <-sem }()
-			res, err := s.exportDay(ctx, store, manifest, table.Name, *slice, dc)
+			var res *sliceExport
+			gap, err := s.retryUnit(ctx, manifest.ID, table.Name, slice.Day, func() error {
+				// Hold a concurrency slot only for the actual export attempt:
+				// a unit waiting between retries must not stall other days.
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				defer func() { <-sem }()
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				errMu.Lock()
+				stopped := firstErr
+				errMu.Unlock()
+				if stopped != nil {
+					return stopped
+				}
+				var exportErr error
+				res, exportErr = s.exportDay(ctx, store, manifest, table.Name, *slice, dc)
+				if exportErr != nil && !retryable(exportErr) {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = exportErr
+					}
+					errMu.Unlock()
+				}
+				return exportErr
+			})
 			s.manifest.Lock()
 			defer s.manifest.Unlock()
 			if err != nil {
@@ -519,10 +584,19 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 				setErr(err)
 				return
 			}
+			if gap != nil {
+				slice.Status = model.TableFailed
+				s.recordGap(manifest, gap)
+				if err := store.SaveManifest(*manifest); err != nil {
+					setErr(fmt.Errorf("persist gap %s: %w", slice.Day, err))
+				}
+				return
+			}
 			slice.Rows, slice.Bytes, slice.Digest = res.rows, res.bytes, res.digest
 			slice.Days = res.days
 			slice.Status = model.TableCompleted
 			slice.CompletedAt = time.Now().UTC()
+			clearGap(manifest, table.Name, slice.Day)
 			manifest.UpdatedAt = time.Now().UTC()
 			if err := store.SaveManifest(*manifest); err != nil {
 				// The slice file is committed but its completion state is not,
@@ -532,7 +606,7 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 				return
 			}
 			*done++
-			logging.Default().Debugf(module, "按天导出完成 %s 第 %d/%d 天 %s：%d 行 / %s，耗时 %s",
+			logging.Default().Debugf(module, "任务 %s · 按天导出完成 %s 第 %d/%d 天 %s：%d 行 / %s，耗时 %s", manifest.ID,
 				table.Name, slice.Index+1, len(table.Slices), slice.Day, res.rows, humanBytes(res.bytes), slice.CompletedAt.Sub(slice.StartedAt).Round(time.Millisecond))
 			s.emit(Progress{ID: manifest.ID, Status: manifest.Status, Table: table.Name, Done: *done, Total: total,
 				Message: fmt.Sprintf("第 %d/%d 天（%s）已导出", slice.Index+1, len(table.Slices), slice.Day)})
@@ -544,6 +618,13 @@ func (s *Service) exportSliced(ctx context.Context, store *storage.Store, manife
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	for _, slice := range table.Slices {
+		if slice.Status != model.TableCompleted {
+			table.Status = model.TableFailed
+			table.Error = "存在未完成日期，可手动续接"
+			return store.SaveManifest(*manifest)
+		}
 	}
 	return s.finalizeDayTable(store, manifest, table)
 }
@@ -579,7 +660,7 @@ func (s *Service) exportDay(ctx context.Context, store *storage.Store, manifest 
 		return nil, fmt.Errorf("open partial day file: %w", err)
 	}
 	h := sha256.New()
-	rows, bytes, exportErr := s.Source.ExportTable(ctx, manifest.Database, table, rng, io.MultiWriter(part, h))
+	rows, bytes, exportErr := s.stream(ctx, manifest.Database, table, rng, io.MultiWriter(part, h))
 	if exportErr == nil {
 		exportErr = part.Sync()
 	}
@@ -633,7 +714,7 @@ func (s *Service) finalizeDayTable(store *storage.Store, manifest *model.BackupM
 	table.Status = model.TableCompleted
 	table.CompletedAt = time.Now().UTC()
 	manifest.UpdatedAt = time.Now().UTC()
-	logging.Default().Debugf(module, "按天导出完成 %s：%d 个日期文件 / %d 行 / %s，耗时 %s",
+	logging.Default().Debugf(module, "任务 %s · 按天导出完成 %s：%d 个日期文件 / %d 行 / %s，耗时 %s", manifest.ID,
 		table.Name, len(files), rows, humanBytes(bytes), table.CompletedAt.Sub(table.StartedAt).Round(time.Millisecond))
 	if err := store.SaveManifest(*manifest); err != nil {
 		return fmt.Errorf("persist completed table %s: %w", table.Name, err)

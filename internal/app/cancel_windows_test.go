@@ -21,9 +21,10 @@ func TestCancelTaskIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	body := "{}"
 	post := func() int {
 		w := httptest.NewRecorder()
-		a.api(w, httptest.NewRequest("POST", "/api/tasks/cancel", strings.NewReader("{}")))
+		a.api(w, httptest.NewRequest("POST", "/api/tasks/cancel", strings.NewReader(body)))
 		if w.Code != 200 {
 			t.Fatalf("cancel must never fail, got %d: %s", w.Code, w.Body.String())
 		}
@@ -33,7 +34,11 @@ func TestCancelTaskIsIdempotent(t *testing.T) {
 	if entries := a.journal.list(); len(entries) != 0 {
 		t.Fatalf("no-op cancel must not journal, got %+v", entries)
 	}
-	ctx, end := a.beginTask("backup", "手动备份")
+	ctx, end, err := a.beginTask(taskView{Kind: "backup", Source: "手动备份", Version: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = `{"id":"` + a.snapshots()[0].ID + `","version":"b"}`
 	post() // first cancel: stops the task
 	if !errors.Is(context.Cause(ctx), model.ErrManuallyStopped) {
 		t.Fatalf("cancel cause missing: %v", context.Cause(ctx))
@@ -57,10 +62,14 @@ func TestCancelRestoreTaskCategory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, end := a.beginTask("restore", "手动恢复")
+	_, end, err := a.beginTask(taskView{Kind: "restore", Source: "手动恢复", Version: "r"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"id":"` + a.snapshots()[0].ID + `","version":"r"}`
 	defer end()
 	w := httptest.NewRecorder()
-	a.api(w, httptest.NewRequest("POST", "/api/tasks/cancel", strings.NewReader("{}")))
+	a.api(w, httptest.NewRequest("POST", "/api/tasks/cancel", strings.NewReader(body)))
 	if w.Code != 200 {
 		t.Fatalf("cancel must never fail, got %d", w.Code)
 	}

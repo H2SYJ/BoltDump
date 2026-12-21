@@ -1,0 +1,139 @@
+package backup
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"syscall"
+	"time"
+
+	"github.com/H2SYJ/BoltDump/internal/clickhouse"
+	"github.com/H2SYJ/BoltDump/internal/logging"
+	"github.com/H2SYJ/BoltDump/internal/model"
+)
+
+type Retry struct {
+	model.ExportGap
+	Next time.Time `json:"next,omitempty"`
+}
+
+func waitRetry(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// Only a source read can arm the retry loop. Filesystem failures (including
+// those propagated back through ExportTable) must never be treated as EOF.
+type exportWriter struct {
+	dst io.Writer
+	err error
+}
+
+func (w *exportWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	if err != nil {
+		w.err = err
+	}
+	return n, err
+}
+func (s *Service) stream(ctx context.Context, db, table string, rng *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
+	w := &exportWriter{dst: dst}
+	rows, size, err := s.Source.ExportTable(ctx, db, table, rng, w)
+	if w.err != nil {
+		return rows, size, w.err
+	}
+	// Alternate sources may expose a bare EOF instead of a transport marker.
+	if _, client := s.Source.(*clickhouse.Client); !client && err != nil && (errors.Is(err, io.ErrUnexpectedEOF) || err.Error() == "unexpected EOF") {
+		err = &clickhouse.StreamBreak{Err: err}
+	}
+	return rows, size, err
+}
+
+// Each attempt owns a fresh .part file. The caller checkpoints the gap or
+// successful result under the same lock used for sibling day completions.
+func retryable(err error) bool {
+	if errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) || errors.Is(err, io.ErrShortWrite) {
+		return false
+	}
+	var broken *clickhouse.StreamBreak
+	return errors.As(err, &broken)
+}
+
+func (s *Service) retryUnit(ctx context.Context, id, table, day string, attempt func() error) (*model.ExportGap, error) {
+	delays := [...]time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
+	if len(s.RetryDelays) > 0 {
+		delays = [...]time.Duration{0, 0, 0}
+		copy(delays[:], s.RetryDelays)
+	}
+	wait := s.wait
+	if wait == nil {
+		wait = waitRetry
+	}
+	for n := 1; ; n++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		err := attempt()
+		if err == nil || !retryable(err) || ctx.Err() != nil {
+			return nil, err
+		}
+		unit := model.ExportGap{Table: table, Day: day, Attempts: n, Reason: clickhouse.SafeReason(err.Error())}
+		if n > len(delays) {
+			return &unit, nil
+		}
+		delay := delays[n-1]
+		retry := Retry{ExportGap: unit, Next: time.Now().Add(delay)}
+		logging.Default().Warnf(module, "任务 %s · %s %s · %s · 已尝试 %d 次，等待 %s，下次重试 %s（第 %d/3 次重试）", id, table, day, unit.Reason, n, delay, retry.Next.Format(time.RFC3339), n)
+		s.manifest.Lock()
+		s.emit(Progress{ID: id, Table: table, Retry: &retry})
+		s.manifest.Unlock()
+		err = wait(ctx, delay)
+		s.manifest.Lock()
+		s.emit(Progress{ID: id, Table: table, Retry: &Retry{ExportGap: unit}})
+		s.manifest.Unlock()
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (s *Service) recordGap(m *model.BackupManifest, g *model.ExportGap) {
+	replaced := false
+	for i := range m.Gaps {
+		if m.Gaps[i].Table == g.Table && m.Gaps[i].Day == g.Day {
+			m.Gaps[i] = *g
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		m.Gaps = append(m.Gaps, *g)
+	}
+	m.UpdatedAt = time.Now().UTC()
+	logging.Default().Warnf(module, "任务 %s · %s %s · %s · 已尝试 %d 次，记为缺口，继续导出", m.ID, g.Table, g.Day, g.Reason, g.Attempts)
+	s.emit(Progress{ID: m.ID, Gap: g})
+}
+
+// clearGap removes the gap entry for a unit that has now completed; the
+// summary survives an interrupted resume until every failed unit re-exports.
+func clearGap(m *model.BackupManifest, table, day string) bool {
+	for i := range m.Gaps {
+		if m.Gaps[i].Table == table && m.Gaps[i].Day == day {
+			m.Gaps = append(m.Gaps[:i], m.Gaps[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func gapSummary(m model.BackupManifest, done, total int) error {
+	return fmt.Errorf("任务 %s 已结束 · 有缺口 %d 处，完成 %d/%d，可手动续接", m.ID, len(m.Gaps), done, total)
+}

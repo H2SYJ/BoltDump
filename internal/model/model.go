@@ -348,13 +348,13 @@ type DateFile struct {
 }
 
 type SliceManifest struct {
-	Digest    string      `json:"sha256"`
-	Status    TableStatus `json:"status"`
-	Index     int         `json:"index"`
-	Rows      int64       `json:"rows"`
-	Bytes     int64       `json:"bytes"`
-	From      time.Time   `json:"from"`
-	To        time.Time   `json:"to"`
+	Digest string      `json:"sha256"`
+	Status TableStatus `json:"status"`
+	Index  int         `json:"index"`
+	Rows   int64       `json:"rows"`
+	Bytes  int64       `json:"bytes"`
+	From   time.Time   `json:"from"`
+	To     time.Time   `json:"to"`
 	// Day is the calendar-day label (YYYY-MM-DD) this window covers in the
 	// date column's timezone; it is the file name of the day's output and
 	// the resumption unit. Days lists the single file this window produced
@@ -391,7 +391,16 @@ type TableManifest struct {
 	CompletedAt time.Time  `json:"completedAt,omitempty"`
 }
 
+// ExportGap records a unit that exhausted all automatic export attempts.
+type ExportGap struct {
+	Table    string `json:"table"`
+	Day      string `json:"day,omitempty"`
+	Reason   string `json:"reason"`
+	Attempts int    `json:"attempts"`
+}
+
 type BackupManifest struct {
+	Gaps        []ExportGap     `json:"gaps,omitempty"`
 	Version     int             `json:"version"`
 	ID          string          `json:"id"`
 	CreatedAt   time.Time       `json:"createdAt"`
@@ -408,7 +417,7 @@ type BackupManifest struct {
 }
 
 func (m BackupManifest) Restorable() bool {
-	if m.Status != BackupCompleted || len(m.Tables) == 0 {
+	if m.Status != BackupCompleted || len(m.Gaps) > 0 || len(m.Tables) == 0 {
 		return false
 	}
 	for _, table := range m.Tables {

@@ -35,7 +35,9 @@ function makeEl(id) {
       if (p === 'insertRow' || p === 'insertCell' || p === 'createTHead' || p === 'createTBody') {
         return () => makeEl(id + ':' + p);
       }
-      if (p === 'showModal' || p === 'close' || p === 'focus' || p === 'setAttribute' || p === 'removeAttribute' || p === 'addEventListener') return () => {};
+      if (p === 'showModal') return () => { t.open = true; };
+      if (p === 'close') return () => { t.open = false; };
+      if (p === 'focus' || p === 'setAttribute' || p === 'removeAttribute' || p === 'addEventListener') return () => {};
       if (p === 'getAttribute') return () => null;
       if (p === Symbol.toPrimitive) return () => String(id);
       return () => makeEl(id + ':' + String(p));
@@ -49,6 +51,7 @@ function makeServer() {
     calls: [],
     historyCalls: 0,
     statusCalls: 0,
+    cancels: [],
     historyHold: false,
     historyFail: false,
     historyQueue: [],       // resolvers for deferred history responses
@@ -91,6 +94,7 @@ async function boot(srv) {
       }
       return respond(true, srv.config);
     }
+    if (name === 'tasks/cancel') { srv.cancels.push(JSON.parse(opts.body)); return respond(true, true); }
     if (name === 'logs') return respond(true, []);
     if (name === 'schedules') { if (opts?.method === 'POST') { srv.status.schedules = JSON.parse(opts.body); } return respond(true, true); }
     return respond(true, true);
@@ -256,6 +260,122 @@ await test('P3b: final flush arriving while busy — idle tick restores resume b
   srv.status.busy = false; srv.status.task = null; srv.status.progress = '';
   await ctx.refresh(); await delay(60);      // idle tick: same version+data, only busy flipped
   assert.equal(hasResumeBtn(), true, 'resume button restored once idle without navigation');
+});
+
+const textOf = n => (n?.textContent || '') + (n?.children || []).map(textOf).join(' ');
+const allText = arr => (arr || []).map(textOf).join(' ');
+const findButton = (root, label) => {
+  if (!root) return null;
+  if ((root.tag === 'button' || root.textContent === label) && root.textContent === label) return root;
+  for (const c of (root.children || [])) { const hit = findButton(c, label); if (hit) return hit; }
+  return null;
+};
+
+await test('M1: two tasks run in parallel; stopping one binds id+version, not row position', async () => {
+  const srv = makeServer();
+  const {ctx, byId, state} = await boot(srv);
+  srv.status.busy = true;
+  srv.status.tasks = [
+    {id: 'BK-1', version: 'v-bk', kind: 'backup', source: '手动备份', scope: 'events', progress: '1/4'},
+    {id: 'RS-2', version: 'v-rs', kind: 'restore', source: '手动恢复', scope: 'db2', progress: '2/4'},
+  ];
+  await ctx.refresh(); await delay(20);
+  assert.equal(byId('stopTask').hidden, false, 'legacy primary stop visible');
+  assert.match(byId('activeTask').textContent, /2 个任务并行中/);
+  const cards = byId('taskList').children;
+  assert.equal(cards.length, 2, 'two task cards rendered');
+  assert.match(allText(cards), /BK-1/); assert.match(allText(cards), /RS-2/);
+  const stop1 = findButton(cards[0], '仅停止 #BK-1');
+  assert.ok(stop1, 'per-task stop button names task id');
+  stop1.onclick();
+  assert.deepEqual({...state.stopLock}, {id: 'BK-1', version: 'v-bk', kind: 'backup'});
+  assert.equal(byId('dialog').open, true);
+  assert.equal(byId('confirm').textContent, '仅停止 #BK-1');
+  assert.equal(byId('confirm').disabled, false);
+  // Poll returns in a different order: dialog must stay locked to BK-1 / v-bk.
+  srv.status.tasks = [srv.status.tasks[1], srv.status.tasks[0]];
+  await ctx.refresh(); await delay(20);
+  assert.equal(byId('confirm').textContent, '仅停止 #BK-1', 'stop target does not follow row position');
+  assert.match(byId('dialogMessage').textContent, /BK-1/);
+  await byId('confirm').onclick(); await delay(20);
+  assert.deepEqual(srv.cancels, [{id: 'BK-1', version: 'v-bk'}], 'cancel request carries id+version only');
+});
+
+await test('M2: task ending while stop dialog is open disables stop and never cancels the survivor', async () => {
+  const srv = makeServer();
+  const {ctx, byId, state} = await boot(srv);
+  srv.status.busy = true;
+  srv.status.tasks = [
+    {id: 'BK-1', version: 'v-bk', kind: 'backup', source: '手动备份', progress: '3/4'},
+    {id: 'RS-2', version: 'v-rs', kind: 'restore', source: '手动恢复', progress: '1/4'},
+  ];
+  await ctx.refresh(); await delay(20);
+  findButton(byId('taskList').children[0], '仅停止 #BK-1').onclick();
+  srv.status.tasks = [srv.status.tasks[1]]; // BK-1 finishes, RS-2 keeps running
+  await ctx.refresh(); await delay(20);
+  assert.equal(state.stopLock.id, 'BK-1', 'lock stays on the original task');
+  assert.equal(byId('confirm').disabled, true, 'confirm disabled after original task ended');
+  assert.equal(byId('confirm').textContent, '原任务已结束');
+  assert.match(byId('dialogMessage').textContent, /不会停止其他任务/);
+  // Even if a stale click fires, the captured lock is checked against live id+version.
+  await byId('confirm').onclick(); await delay(20);
+  assert.deepEqual(srv.cancels, [], 'no cancel sent for the surviving task');
+  assert.match(byId('reason').textContent, /已结束/);
+});
+
+await test('M3: retry wait state is distinct from gaps and gap summary only arrives at task end', async () => {
+  const srv = makeServer();
+  const {ctx, byId} = await boot(srv);
+  srv.status.busy = true;
+  srv.status.tasks = [{
+    id: 'BK-3', version: 'v-3', kind: 'backup', source: '手动备份', progress: '2/5',
+    retries: [{table: 'events', day: '2026-01-02', reason: 'unexpected EOF', attempts: 1, next: new Date(Date.now() + 15000).toISOString()}],
+    gaps: [],
+  }];
+  await ctx.refresh(); await delay(20);
+  let txt = allText(byId('taskList').children);
+  assert.match(txt, /重试等待中/);
+  assert.match(txt, /events · 日期 2026-01-02 · unexpected EOF · 已尝试 1 次 · 下次重试/);
+  assert.match(txt, /第 1\/3 次重试/);
+  assert.doesNotMatch(txt, /已有缺口|已结束 · 有缺口/);
+  // Retry budget exhausted on that day: gap is reported while task continues on other days.
+  srv.status.tasks = [{
+    id: 'BK-3', version: 'v-3', kind: 'backup', source: '手动备份', progress: '3/5',
+    retries: [],
+    gaps: [{table: 'events', day: '2026-01-02', reason: 'unexpected EOF', attempts: 3}],
+  }];
+  await ctx.refresh(); await delay(20);
+  txt = allText(byId('taskList').children);
+  assert.match(txt, /已有缺口 · 继续导出/);
+  assert.match(txt, /events · 日期 2026-01-02 · unexpected EOF · 已尝试 3 次/);
+  assert.doesNotMatch(txt, /重试等待中/);
+  // Whole task ended: task card gone, history row carries final gap summary via backupStatus + resume list.
+  srv.status.busy = false; srv.status.tasks = []; srv.status.task = null;
+  srv.status.historyVersion = 1;
+  srv.history = {backups: [{...bkp('BK-3', 'D:\\A', 'failed'), error: '任务 BK-3 已结束 · 有缺口 1 处，完成 4/5，可手动续接',
+    gaps: [{table: 'events', day: '2026-01-02', reason: 'unexpected EOF', attempts: 3}],
+    tables: [{name: 'events', status: 'failed', rows: 0}]}], restores: [], destination: 'D:\\A'};
+  await ctx.refresh(); await delay(60);
+  assert.match(ctx.backupStatus(srv.history.backups[0]), /已结束 · 有缺口（1 处）/);
+  assert.match(ctx.backupStatus(srv.history.backups[0]), /events · 日期 2026-01-02 · unexpected EOF · 已尝试 3 次/);
+  assert.equal(byId('taskList').children.length, 0, 'finished task card removed');
+  assert.match(allText(byId('resumeList').children), /缺口：events · 日期 2026-01-02/);
+  assert.match(allText(byId('resumeList').children), /从已校验进度续接/);
+});
+
+await test('M4: unrelated running task does not hide resume for another version; same version is blocked', async () => {
+  const srv = makeServer();
+  srv.history = {backups: [bkp('b-resume', 'D:\\A', 'failed')], restores: [], destination: 'D:\\A'};
+  const {ctx, byId} = await boot(srv);
+  await ctx.refresh(); await delay(60);
+  const hasResume = () => allText(byId('resumeList').children).includes('从已校验进度续接');
+  srv.status.busy = true;
+  srv.status.tasks = [{id: 'RS-9', version: 'v-restore', kind: 'restore', source: '手动恢复', progress: '1/2'}];
+  await ctx.refresh(); await delay(20);
+  assert.equal(hasResume(), true, 'unrelated task allows resuming failed backup');
+  srv.status.tasks = [{id: 'BK-9', version: 'b-resume', kind: 'backup', source: '手动续接', progress: '1/2'}];
+  await ctx.refresh(); await delay(20);
+  assert.equal(hasResume(), false, 'same version already running is not offered again');
 });
 
 let failed = 0;

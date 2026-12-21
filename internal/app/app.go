@@ -24,6 +24,7 @@ import (
 	"github.com/H2SYJ/BoltDump/internal/restore"
 	"github.com/H2SYJ/BoltDump/internal/scheduler"
 	"github.com/H2SYJ/BoltDump/internal/storage"
+	"github.com/H2SYJ/BoltDump/internal/taskguard"
 )
 
 //go:embed web/*
@@ -41,81 +42,21 @@ type Config struct {
 	Verify       *model.VerifyConfig `json:"verify,omitempty"`
 	Schedules    []model.Schedule    `json:"schedules"`
 }
-type runningTask struct {
-	kind, source string
-	cancel       context.CancelCauseFunc
-	canceled     bool
-}
-
 type App struct {
-	journal   journal
-	log       *logging.Logger
-	cfg       Config
-	path      string
+	journal     journal
+	log         *logging.Logger
+	cfg         Config
+	path        string
 	mu          sync.RWMutex
 	operation   sync.Mutex
-	progress    string
-	verify      *backup.VerifySnapshot
+	guard       taskguard.Registry
 	verifyError *backup.VerifyError
 	sched       *scheduler.Service
-	server    *http.Server
-	ctx       context.Context
-	cancel    context.CancelFunc
-	taskMu    sync.Mutex
-	task      *runningTask
-}
-
-// beginTask registers the current operation's cancelable context. The task
-// context derives from the application context, so shutting the app down
-// still interrupts a running task exactly as before.
-func (a *App) beginTask(kind, source string) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancelCause(a.ctx)
-	a.taskMu.Lock()
-	task := &runningTask{kind: kind, source: source, cancel: cancel}
-	a.task = task
-	a.taskMu.Unlock()
-	return ctx, func() {
-		a.taskMu.Lock()
-		if a.task == task {
-			a.task = nil
-		}
-		a.taskMu.Unlock()
-		cancel(nil)
-	}
-}
-
-// cancelTask stops the running backup or restore task, if any. It is
-// idempotent: an absent or already-finished task reports success without
-// touching anything. The bool reports whether this call is the first
-// cancellation of the task, so only that one is journaled.
-func (a *App) cancelTask() (runningTask, bool) {
-	a.taskMu.Lock()
-	t := a.task
-	first := false
-	if t != nil && !t.canceled {
-		t.canceled = true
-		first = true
-	}
-	var info runningTask
-	if t != nil {
-		info = *t
-	}
-	a.taskMu.Unlock()
-	if !first {
-		return info, false
-	}
-	t.cancel(model.ErrManuallyStopped)
-	return info, true
-}
-
-func (a *App) currentTask() *runningTask {
-	a.taskMu.Lock()
-	defer a.taskMu.Unlock()
-	if a.task == nil {
-		return nil
-	}
-	info := *a.task
-	return &info
+	server      *http.Server
+	ctx         context.Context
+	cancel      context.CancelFunc
+	taskMu      sync.Mutex
+	tasks       []*runningTask
 }
 
 func New() (*App, error) {
@@ -148,18 +89,10 @@ func New() (*App, error) {
 	logging.Default().Infof("应用", "启动：配置 %s，日志目录 %s", a.path, filepath.Join(filepath.Dir(a.path), "logs"))
 	a.sched = scheduler.New(func(ctx context.Context, schedule model.Schedule) (err error) {
 		defer func() { a.journal.record("定时备份", err) }()
-		if !a.operation.TryLock() {
-			return errors.New("另一任务正在运行")
-		}
-		defer a.operation.Unlock()
 		name := schedule.Name
 		if name == "" {
 			name = schedule.ID
 		}
-		ctx, end := a.beginTask("backup", "定时规则 · "+name)
-		defer end()
-		a.msg("定时备份正在启动")
-		defer a.msg("")
 		// 兼容旧规则：升级前持久化的规则可能带有时分秒。旧查询按列时区
 		// 解释无时区字面量，因此归一化按最坏时区偏移外扩取整（见
 		// model.NormalizeLegacy 的论证），保证旧规则升级后覆盖真实旧导出、
@@ -167,9 +100,11 @@ func New() (*App, error) {
 		// New），此处是防御性兜底；新建的规则在保存接口已被零点对齐
 		// 校验拦住，归一化对它们是无操作。
 		if schedule.Backup.DateRange != nil {
-			schedule.Backup.DateRange.NormalizeLegacy()
+			dates := *schedule.Backup.DateRange
+			dates.NormalizeLegacy()
+			schedule.Backup.DateRange = &dates
 		}
-		_, e := a.backup(ctx, schedule.Backup)
+		_, e := a.startBackup(a.config(), schedule.Backup, "定时规则 · "+name)
 		return e
 	})
 	for i := range a.cfg.Schedules {
@@ -188,35 +123,16 @@ func New() (*App, error) {
 	return a, nil
 }
 func (a *App) config() Config { a.mu.RLock(); defer a.mu.RUnlock(); return a.cfg }
-func (a *App) msg(s string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.progress = s
-	if s == "" {
-		a.verify = nil
-	}
-}
-func (a *App) setBackupProgress(p backup.Progress) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if p.Verify != nil {
-		a.verify = p.Verify
-		a.progress = fmt.Sprintf("%d/%d · %s %s", p.Verify.VerifiedFiles, p.Verify.TotalFiles, p.Table, p.Message)
-		return
-	}
-	a.verify = nil
-	a.progress = fmt.Sprintf("%d/%d · %s %s", p.Done, p.Total, p.Table, p.Message)
-}
 func (a *App) setVerifyError(ve *backup.VerifyError) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.verifyError = ve
 }
 func (a *App) services() (*backup.Service, *restore.Service, error) {
-	return a.servicesFor(a.config().Active)
-}
-func (a *App) servicesFor(id string) (*backup.Service, *restore.Service, error) {
 	c := a.config()
+	return a.servicesFor(c, c.Active)
+}
+func (a *App) servicesFor(c Config, id string) (*backup.Service, *restore.Service, error) {
 	p, ok := c.profile(id)
 	if !ok {
 		return nil, nil, errors.New("连接不存在")
@@ -234,16 +150,10 @@ func (a *App) servicesFor(id string) (*backup.Service, *restore.Service, error) 
 		return nil, nil, e
 	}
 	b := backup.NewService(nil, client, client.BackupOrigin(id), a.setBackupProgress)
-	b.Verify = model.ResolveVerify(a.config().Verify)
-	r := restore.NewService(client, func(p restore.Progress) { a.msg(fmt.Sprintf("%d/%d · %s %s", p.Done, p.Total, p.Table, p.Message)) })
+	b.Verify = model.ResolveVerify(c.Verify)
+	r := restore.NewService(client, a.setRestoreProgress)
+	b.Guard, r.Guard = &a.guard, &a.guard
 	return b, r, nil
-}
-func (a *App) backup(ctx context.Context, r model.BackupRequest) (model.BackupManifest, error) {
-	b, _, e := a.servicesFor(r.ProfileID)
-	if e != nil {
-		return model.BackupManifest{}, e
-	}
-	return b.Start(ctx, r)
 }
 func (a *App) Start() (string, error) {
 	l, e := net.Listen("tcp4", "127.0.0.1:0")
@@ -306,14 +216,24 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 			return a.log.Tail(limit, logging.ParseLevel(q.Get("level")), before), nil
 		case "/api/status":
 			a.mu.RLock()
-			progress := a.progress
-			verifySnap := a.verify
 			verifyErr := a.verifyError
-			schedules := a.sched.List()
 			a.mu.RUnlock()
+			tasks := a.snapshots()
+			var progress string
+			var verifySnap *backup.VerifySnapshot
+			if len(tasks) > 0 {
+				progress = tasks[0].Progress
+				for _, t := range tasks {
+					if t.Verify != nil {
+						verifySnap = t.Verify
+						break
+					}
+				}
+			}
+			schedules := a.sched.List()
 			out := map[string]any{
-				"progress":             progress,
-				"busy":                 progress != "",
+				"progress": progress,
+				"busy":     len(tasks) > 0, "tasks": tasks,
 				"schedules":            schedules,
 				"destination":          cfg.Destination,
 				"dataTimezone":         cfg.DataTimezone,
@@ -328,8 +248,8 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 			if verifyErr != nil {
 				out["verifyError"] = verifyErr
 			}
-			if task := a.currentTask(); task != nil {
-				out["task"] = map[string]any{"kind": task.kind, "source": task.source}
+			if len(tasks) > 0 {
+				out["task"] = tasks[0]
 			}
 			return out, nil
 		case "/api/history":
@@ -368,28 +288,30 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, errors.New("未知提示")
 	}
 	if r.URL.Path == "/api/tasks/cancel" {
-		// The cancel endpoint must answer while the operation lock is held by
-		// the task it stops, so it never takes the lock itself.
-		task, first := a.cancelTask()
-		if task.kind == "" {
+		var req struct{ ID, Version string }
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+			return nil, err
+		}
+		task, first := a.cancelTask(req.ID, req.Version)
+		if task.Kind == "" {
 			return map[string]any{"stopped": false}, nil
 		}
 		if first {
-			category := "备份"
-			message := "成功"
-			if task.kind == "restore" {
+			category, message := "备份", "成功"
+			if task.Kind == "restore" {
 				category = "恢复"
 				message = "成功；目标库可能残留 _boltdump_ 前缀临时表，不会自动删除，需要时可手动清理"
 			}
 			a.journal.recordMessage(category+" · 用户手动停止", message)
 		}
-		return map[string]any{"stopped": true, "kind": task.kind}, nil
+		return map[string]any{"stopped": true, "kind": task.Kind, "id": task.ID}, nil
 	}
-	if !a.operation.TryLock() {
-		return nil, errors.New("另一任务正在运行")
+	switch r.URL.Path {
+	case "/api/config", "/api/profile", "/api/schedules":
+		a.operation.Lock()
+		defer a.operation.Unlock()
+		cfg = a.config()
 	}
-	defer a.operation.Unlock()
-	cfg = a.config()
 	decode := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode
 	switch r.URL.Path {
 	case "/api/profile":
@@ -542,41 +464,37 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		return client.ListTables(ctx, c.Database)
 	case "/api/backups":
 		a.setVerifyError(nil)
-		a.msg("正在启动备份")
-		defer a.msg("")
 		var req model.BackupRequest
 		if e := decode(&req); e != nil {
 			return nil, e
 		}
 		req.ProfileID = cfg.Active
 		req.Destination = cfg.Destination
-		ctx, end := a.beginTask("backup", "手动备份")
-		defer end()
-		return a.backup(ctx, req)
+		return a.startBackup(cfg, req, "手动备份")
 	case "/api/restores":
 		a.setVerifyError(nil)
-		a.msg("正在执行恢复预检")
-		defer a.msg("")
 		var req model.RestoreRequest
 		if e := decode(&req); e != nil {
 			return nil, e
 		}
-		_, service, e := a.services()
+		_, service, e := a.servicesFor(cfg, cfg.Active)
 		if e != nil {
 			return nil, e
 		}
-		ctx, end := a.beginTask("restore", "手动恢复")
+		service.NewVersion = restore.NewID()
+		ctx, end, e := a.beginTask(taskView{Kind: "restore", Source: "手动恢复", Version: service.NewVersion, Scope: req.TargetDB, Progress: "正在执行恢复预检"})
+		if e != nil {
+			return nil, e
+		}
 		defer end()
 		return service.Start(ctx, req)
 	case "/api/resume":
 		a.setVerifyError(nil)
-		a.msg("正在核验断点")
-		defer a.msg("")
 		var req struct{ Kind, ID, Path string }
 		if e := decode(&req); e != nil {
 			return nil, e
 		}
-		b, t, e := a.services()
+		b, t, e := a.servicesFor(cfg, cfg.Active)
 		if e != nil {
 			return nil, e
 		}
@@ -584,7 +502,10 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		if req.Kind == "backup" {
 			kind = "backup"
 		}
-		ctx, end := a.beginTask(kind, "手动续接")
+		ctx, end, e := a.beginTask(taskView{Kind: kind, Source: "手动续接", Version: req.ID, Progress: "正在核验断点"})
+		if e != nil {
+			return nil, e
+		}
 		defer end()
 		if req.Kind == "backup" {
 			res, err := b.Resume(ctx, cfg.Destination, req.ID)
