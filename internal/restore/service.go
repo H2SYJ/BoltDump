@@ -3,7 +3,6 @@ package restore
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -17,6 +16,7 @@ import (
 	"github.com/H2SYJ/BoltDump/internal/clickhouse"
 	"github.com/H2SYJ/BoltDump/internal/logging"
 	"github.com/H2SYJ/BoltDump/internal/model"
+	"github.com/H2SYJ/BoltDump/internal/payload"
 	"github.com/H2SYJ/BoltDump/internal/storage"
 	"github.com/H2SYJ/BoltDump/internal/taskguard"
 )
@@ -475,23 +475,56 @@ func planDayFiles(table model.TableManifest, dates *model.DayRange) dayFilePlan 
 // table, verifying the whole-file sha256 while reading. Returns the rows
 // the backup recorded for the table.
 func (s *Service) insertWholeTable(ctx context.Context, store *storage.Store, manifest model.BackupManifest, table model.TableManifest, targetDB, stage string) (int64, error) {
-	file, err := store.OpenTable(manifest, table)
-	if err != nil {
-		return 0, err
+	if !manifest.Restorable() || table.Digest == "" {
+		return 0, errors.New("backup is incomplete or missing checksum")
 	}
-	h := sha256.New()
-	err = s.Source.InsertJSONEachRow(ctx, targetDB, stage, io.TeeReader(file, h))
-	if err == nil && hex.EncodeToString(h.Sum(nil)) != table.Digest {
-		err = errors.New("backup checksum mismatch")
-	}
-	closeErr := file.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
+	entry := model.DateFile{File: table.DataFile, Rows: table.Rows, Bytes: table.Bytes, Digest: table.Digest}
+	if err := s.insertFile(ctx, store, manifest, entry, targetDB, stage); err != nil {
 		return 0, err
 	}
 	return table.Rows, nil
+}
+
+type nativeInserter interface {
+	InsertNative(context.Context, string, string, io.Reader) error
+}
+
+func (s *Service) insertFile(ctx context.Context, store *storage.Store, manifest model.BackupManifest, entry model.DateFile, db, stage string) error {
+	insert := s.Source.InsertJSONEachRow
+	if manifest.ExportFormat == model.FormatNative {
+		native, ok := s.Source.(nativeInserter)
+		if !ok {
+			return errors.New("当前连接不支持 Native 恢复")
+		}
+		insert = native.InsertNative
+	}
+	unit := payload.File{ExportConfig: manifest.ExportConfig, Rows: entry.Rows, Bytes: entry.Bytes, Digest: entry.Digest}
+	file, err := store.OpenDataFile(manifest.ID, entry.File)
+	if err != nil {
+		return fmt.Errorf("backup file missing: %s: %w", entry.File, err)
+	}
+	// Reject broken frames/blocks before sending anything to ClickHouse. A
+	// second on-disk digest during INSERT guards against a concurrent change.
+	if unit.NeedsStreamCheck() {
+		err = unit.Verify(ctx, file, nil)
+		closeErr := file.Close()
+		if err != nil {
+			return fmt.Errorf("verify %s: %w", entry.File, err)
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		file, err = store.OpenDataFile(manifest.ID, entry.File)
+		if err != nil {
+			return err
+		}
+	}
+	err = unit.Consume(ctx, file, nil, func(r io.Reader) error { return insert(ctx, db, stage, r) })
+	closeErr := file.Close()
+	if err != nil {
+		return fmt.Errorf("insert %s: %w", entry.File, err)
+	}
+	return closeErr
 }
 
 // insertDayFiles streams a days-layout backup into the staging table: each
@@ -509,21 +542,8 @@ func (s *Service) insertDayFiles(ctx context.Context, store *storage.Store, mani
 	restoredSet := map[string]bool{}
 	var rows int64
 	for _, entry := range plan.files {
-		file, openErr := store.OpenDataFile(manifest.ID, entry.File)
-		if openErr != nil {
-			return nil, nil, rows, fmt.Errorf("backup file missing: %s: %w", entry.File, openErr)
-		}
-		h := sha256.New()
-		insertErr := s.Source.InsertJSONEachRow(ctx, targetDB, stage, io.TeeReader(file, h))
-		closeErr := file.Close()
-		if insertErr == nil {
-			insertErr = closeErr
-		}
-		if insertErr != nil {
-			return nil, nil, rows, fmt.Errorf("insert %s: %w", entry.File, insertErr)
-		}
-		if entry.Digest != "" && hex.EncodeToString(h.Sum(nil)) != entry.Digest {
-			return nil, nil, rows, fmt.Errorf("backup checksum mismatch: %s", entry.File)
+		if err := s.insertFile(ctx, store, manifest, entry, targetDB, stage); err != nil {
+			return nil, nil, rows, err
 		}
 		rows += entry.Rows
 		restoredSet[entry.Date] = true

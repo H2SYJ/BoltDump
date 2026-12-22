@@ -187,11 +187,27 @@ func (s *Store) ManifestPath(id string) string {
 	return filepath.Join(s.BackupDir(id), "manifest.json")
 }
 func (s *Store) TableDir(id string) string { return filepath.Join(s.BackupDir(id), "tables") }
+
+// DataFileRel is shared by the local, staged and manifest layouts. An empty
+// day selects a whole-table file. All paths are relative to the backup root.
+func DataFileRel(table, day string, export model.ExportConfig) string {
+	name := SafePart(table)
+	if day != "" {
+		name = filepath.Join(name, day)
+	}
+	return filepath.ToSlash(filepath.Join("tables", name+export.Extension()))
+}
+
+func (s *Store) DataFilePath(id, table, day string, export model.ExportConfig) string {
+	return filepath.Join(s.BackupDir(id), filepath.FromSlash(DataFileRel(table, day, export)))
+}
+
+// Legacy JSONL helpers.
 func (s *Store) TablePartPath(id, table string) string {
-	return filepath.Join(s.TableDir(id), SafePart(table)+".jsonl.part")
+	return s.TablePath(id, table) + ".part"
 }
 func (s *Store) TablePath(id, table string) string {
-	return filepath.Join(s.TableDir(id), SafePart(table)+".jsonl")
+	return s.DataFilePath(id, table, "", model.ExportConfig{})
 }
 
 // TableDayDir is the per-day data directory of a days-layout table:
@@ -211,7 +227,7 @@ func DayFileName(day string) string {
 // DayFileRel is the manifest-root-relative path of a day file — the value
 // persisted in DateFile.File.
 func DayFileRel(table, day string) string {
-	return filepath.ToSlash(filepath.Join("tables", SafePart(table), DayFileName(day)))
+	return DataFileRel(table, day, model.ExportConfig{})
 }
 
 func (s *Store) DayFilePartPath(id, table, day string) string {

@@ -353,7 +353,7 @@ func (p *stagedPipeline) enqueueUnit(ctx context.Context, unit *stagedUnit) erro
 // existing outstanding accounting).
 func (p *stagedPipeline) stageFresh(ctx context.Context, unit *stagedUnit, newOutstanding bool) error {
 	slice := &p.table.Slices[unit.sliceIndex]
-	rel := stagingRelPath(p.manifest.ID, p.table.Name, slice.Day)
+	rel := stagingRelPath(p.manifest.ID, p.table.Name, slice.Day, p.manifest.ExportConfig)
 	abs, err := p.svc.resolveStagingRel(rel)
 	if err != nil {
 		return err
@@ -365,7 +365,7 @@ func (p *stagedPipeline) stageFresh(ctx context.Context, unit *stagedUnit, newOu
 	rng.Zone = p.dc.Zone
 	rng.EpochDateColumn = p.dc.EpochTicksPerSecond != 0
 	streamFn := func(dst io.Writer) (int64, int64, error) {
-		return p.svc.stream(ctx, p.manifest.Database, p.table.Name, rng, dst)
+		return p.svc.stream(ctx, p.manifest.ExportConfig, p.manifest.Database, p.table.Name, rng, dst)
 	}
 	res, err := p.svc.writeUnitFile(ctx, abs, metrics, streamFn)
 	if err != nil {
@@ -445,8 +445,8 @@ func (p *stagedPipeline) processCopy(unit *stagedUnit) {
 			return errCopyNeedsRequery
 		}
 		p.svc.emitStage(p.manifest.ID, p.table.Name, slice.Day, StageCopyToNAS, unit.metrics, fmt.Sprintf("按天 %s %s 复制到目标", p.table.Name, slice.Day))
-		partPath := p.store.DayFilePartPath(p.manifest.ID, p.table.Name, slice.Day)
-		finalPath := p.store.DayFilePath(p.manifest.ID, p.table.Name, slice.Day)
+		finalPath := p.store.DataFilePath(p.manifest.ID, p.table.Name, slice.Day, p.manifest.ExportConfig)
+		partPath := finalPath + ".part"
 		copyErr := p.svc.copyStagingToTarget(p.pipeCtx, cur.abs, partPath, finalPath, cur.bytes, cur.digest, unit.metrics, func() {
 			p.svc.emitStage(p.manifest.ID, p.table.Name, slice.Day, StageCommit, unit.metrics, fmt.Sprintf("按天 %s %s 提交确认", p.table.Name, slice.Day))
 		})
@@ -585,7 +585,7 @@ func (p *stagedPipeline) commitStagedSlice(unit *stagedUnit, info stagedInfo) er
 	rows, bytes, digest := slice.StagingRows, slice.StagingBytes, slice.Digest
 	now := time.Now().UTC()
 	slice.Rows, slice.Bytes, slice.Digest = rows, bytes, digest
-	slice.Days = []model.DateFile{{Date: slice.Day, File: storage.DayFileRel(p.table.Name, slice.Day), Digest: digest, Rows: rows, Bytes: bytes}}
+	slice.Days = []model.DateFile{{Date: slice.Day, File: storage.DataFileRel(p.table.Name, slice.Day, p.manifest.ExportConfig), Digest: digest, Rows: rows, Bytes: bytes}}
 	slice.Status = model.TableCompleted
 	slice.CompletedAt = now
 	slice.Stage = model.StageCommitted
