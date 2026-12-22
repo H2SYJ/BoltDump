@@ -19,6 +19,7 @@ const title = "BoltDump · ClickHouse 单机版"
 const activate = 0x8000 + 83
 
 var user = syscall.NewLazyDLL("user32.dll")
+var shell = syscall.NewLazyDLL("shell32.dll")
 
 func wide(s string) *uint16 { p, _ := syscall.UTF16PtrFromString(s); return p }
 
@@ -104,9 +105,15 @@ func Run(ctx context.Context, address string, quit func()) error {
 		return errors.New("无法启动桌面窗口，请安装 Microsoft Edge WebView2 Runtime")
 	}
 	hwnd := uintptr(w.Window())
+	var zone manifestDropZone
 	var old uintptr
 	callback := syscall.NewCallback(func(h, msg, wp, lp uintptr) uintptr {
 		switch msg {
+		case 0x0233: // WM_DROPFILES
+			if js := zone.dropScript(h, wp); js != "" {
+				w.Dispatch(func() { w.Eval(js) })
+			}
+			return 0
 		case 0x83: // WM_NCCALCSIZE: content owns caption; retain resizable/snap window styles.
 			// A maximized WS_THICKFRAME extends past the monitor work area.
 			// Let Windows inset that frame at the current monitor DPI.
@@ -142,6 +149,17 @@ func Run(ctx context.Context, address string, quit func()) error {
 	style, _, _ := user.NewProc("GetWindowLongPtrW").Call(hwnd, gwlStyle)
 	user.NewProc("SetWindowLongPtrW").Call(hwnd, gwlStyle, style&^0x00c00000) // remove WS_CAPTION, keep maximize and sizing styles
 	user.NewProc("SetWindowPos").Call(hwnd, 0, 0, 0, 0, 0, 0x37)              // SWP_FRAMECHANGED without moving or activating
+	if err = w.Bind("boltManifestDropZone", func(bounds manifestDropZone) {
+		zone = bounds
+		var enabled uintptr
+		if zone.Left < zone.Right && zone.Top < zone.Bottom {
+			enabled = 1
+		}
+		shell.NewProc("DragAcceptFiles").Call(hwnd, enabled)
+	}); err != nil {
+		return err
+	}
+	defer shell.NewProc("DragAcceptFiles").Call(hwnd, 0)
 	if err = w.Bind("boltWindow", func(action string) {
 		switch action {
 		case "hide":

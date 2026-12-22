@@ -78,6 +78,10 @@ async function boot(initial = {}) {
     if (name === 'history') return respond(true, {backups: [], restores: [], destination: 'D:\\BoltDump'});
     if (name === 'tables') return respond(true, ['events']);
     if (name === 'backups') return respond(true, {started: true});
+    if (name === 'manifest/preview') return respond(true, {
+      path: body.path, id: 'manifest-path-1', resumable: true,
+      exportFormat: 'native', compression: 'none',
+    });
     if (name === 'resume') {
       if (server.resumeNeedsConfirm && !body?.nativeConfirmed) return respond(false, {error: '需要确认 Native', nativeConfirmationRequired: true}, 400);
       return respond(true, {resumed: true});
@@ -202,6 +206,36 @@ await confirmResumePromise;
 const resumeCalls = resumeConfirm.calls.filter(c => c.name === 'resume');
 assert.equal(resumeCalls.length, 2);
 assert.equal(resumeCalls[1].body.nativeConfirmed, true);
+
+// Explicit manifest.json path resume also triggers the Native confirmation
+// dialog, cancels without retrying, and preserves path on confirmation.
+const manifestPath = 'E:\\BoltDump\\backups\\manifest-path-1\\manifest.json';
+const manifestCancel = await boot({resumeNeedsConfirm: true});
+manifestCancel.byId('manifestPath').value = manifestPath;
+await manifestCancel.byId('loadManifest').onclick();
+await delay(10);
+const manifestCancelPromise = manifestCancel.byId('resumeManifest').onclick().catch(error => error);
+await delay(5);
+assert.equal(manifestCancel.byId('dialog').open, true);
+await manifestCancel.byId('cancel').onclick();
+const manifestCancelError = await manifestCancelPromise;
+assert.match(manifestCancelError.message, /已取消/);
+assert.equal(manifestCancel.calls.filter(c => c.name === 'resume').length, 1);
+
+const manifestConfirm = await boot({resumeNeedsConfirm: true});
+manifestConfirm.byId('manifestPath').value = manifestPath;
+await manifestConfirm.byId('loadManifest').onclick();
+await delay(10);
+const manifestConfirmPromise = manifestConfirm.byId('resumeManifest').onclick();
+await delay(5);
+assert.equal(manifestConfirm.byId('dialog').open, true);
+await manifestConfirm.byId('confirm').onclick();
+await manifestConfirmPromise;
+const manifestResumeCalls = manifestConfirm.calls.filter(c => c.name === 'resume');
+assert.equal(manifestResumeCalls.length, 2);
+assert.equal(manifestResumeCalls[0].body.path, manifestPath);
+assert.equal(manifestResumeCalls[1].body.path, manifestPath);
+assert.equal(manifestResumeCalls[1].body.nativeConfirmed, true);
 
 console.log('export-settings checks passed');
 process.exit(0);

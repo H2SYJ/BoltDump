@@ -97,6 +97,10 @@ func NewService(store *storage.Store, source clickhouse.Source, origin string, p
 	return &Service{wait: waitRetry, Store: store, Source: source, origin: origin, progress: progress, Verify: model.ResolveVerify(nil)}
 }
 
+// Origin returns the stable identity used to bind a manifest to its source
+// connection. It is exposed for read-only manifest previews.
+func (s *Service) Origin() string { return s.origin }
+
 func NewID() string { return newID("backup") }
 
 func (s *Service) taskLog() *logging.TaskLogger {
@@ -207,6 +211,36 @@ func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model
 	return s.run(ctx, store, manifest, nil)
 }
 
+// CheckResume checks the same completion and connection invariants for a
+// read-only preview, an explicit resume request and the final disk read.
+func (s *Service) CheckResume(m model.BackupManifest) error {
+	if m.Status == model.BackupCompleted {
+		if len(m.Gaps) > 0 {
+			return errors.New("清单标记为已完成但仍有缺口，无法安全续接，请核对清单")
+		}
+		if !m.Restorable() {
+			return errors.New("清单标记为已完成但表未完成或信息不全，无法安全续接")
+		}
+	}
+	for _, table := range m.Tables {
+		if table.Status != model.TableCompleted {
+			continue
+		}
+		for _, slice := range table.Slices {
+			if slice.Status != model.TableCompleted {
+				return fmt.Errorf("表 %q 标记为已完成但 %s 切片未完成，无法安全续接", table.Name, slice.Day)
+			}
+		}
+	}
+	if m.Origin == "" {
+		return errors.New("清单缺少原连接身份，不能续接，请切回原连接并核对清单")
+	}
+	if m.Origin != s.origin || m.Source != s.Source.Name() {
+		return errors.New("当前连接不是备份的原连接；请切回原连接后续接")
+	}
+	return nil
+}
+
 // Resume intentionally reuses the persisted destination and source metadata.
 // It never marks a partial unit complete: completed tables and slices are
 // verified according to Service.Verify, with mandatory stream and SHA-256
@@ -225,17 +259,11 @@ func (s *Service) Resume(ctx context.Context, destination, id string) (model.Bac
 	if err != nil {
 		return manifest, err
 	}
-	if manifest.Staged {
-		if _, err := s.preflightStaging(); err != nil {
-			return manifest, err
-		}
+	if err := storage.ValidateResumeManifest(id, manifest); err != nil {
+		return manifest, err
 	}
-	s.staged = manifest.Staged
-	if manifest.Origin == "" {
-		return manifest, errors.New("清单缺少原连接身份，不能续接；请新建备份")
-	}
-	if manifest.Origin != s.origin || manifest.Source != s.Source.Name() {
-		return manifest, errors.New("当前连接不是备份的原连接；请切回原连接后续接")
+	if err := s.CheckResume(manifest); err != nil {
+		return manifest, err
 	}
 	if manifest.Status == model.BackupCompleted {
 		return manifest, nil
@@ -243,6 +271,12 @@ func (s *Service) Resume(ctx context.Context, destination, id string) (model.Bac
 	if s.RequireResumeConfirmation && manifest.UncompressedNative() {
 		return manifest, ErrNativeConfirmation
 	}
+	if manifest.Staged {
+		if _, err := s.preflightStaging(); err != nil {
+			return manifest, err
+		}
+	}
+	s.staged = manifest.Staged
 	verifyCfg, err := s.effectiveVerifyConfig()
 	if err != nil {
 		return manifest, err

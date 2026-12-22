@@ -584,6 +584,14 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		defer end()
 		return service.Start(ctx, req)
+	case "/api/manifest/preview":
+		var req struct {
+			Path string `json:"path"`
+		}
+		if e := decode(&req); e != nil {
+			return nil, e
+		}
+		return a.previewManifest(cfg, req.Path)
 	case "/api/resume":
 		a.setVerifyError(nil)
 		var req struct {
@@ -593,9 +601,34 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		if e := decode(&req); e != nil {
 			return nil, e
 		}
+		var explicit *model.BackupManifest
+		destination := cfg.Destination
+		if req.Kind == "backup" && strings.TrimSpace(req.Path) != "" {
+			store, manifest, _, e := storage.ReadManifestPath(req.Path)
+			if e != nil {
+				return nil, e
+			}
+			if req.ID != "" && req.ID != manifest.ID {
+				return nil, errors.New("续接版本与清单 ID 不一致")
+			}
+			req.ID = manifest.ID
+			destination = store.Root
+			explicit = &manifest
+		}
 		b, t, e := a.servicesFor(cfg, cfg.Active)
 		if e != nil {
 			return nil, e
+		}
+		if explicit != nil {
+			if err := b.CheckResume(*explicit); err != nil {
+				return nil, err
+			}
+			if explicit.Status == model.BackupCompleted {
+				return *explicit, nil
+			}
+			if !req.NativeConfirmed && explicit.UncompressedNative() {
+				return nil, backup.ErrNativeConfirmation
+			}
 		}
 		kind := "restore"
 		if req.Kind == "backup" {
@@ -608,7 +641,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		defer end()
 		if req.Kind == "backup" {
-			res, err := b.Resume(ctx, cfg.Destination, req.ID)
+			res, err := b.Resume(ctx, destination, req.ID)
 			if err != nil {
 				var ve *backup.VerifyError
 				if errors.As(err, &ve) {

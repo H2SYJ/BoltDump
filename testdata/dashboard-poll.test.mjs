@@ -698,6 +698,158 @@ await test('M9: task card metrics show readMs, parallel duration note, unit rows
   assert.match(text, /失败原因 \[已隐藏\] connection reset/);
 });
 
+// Manifest tests use the real UI and control completion order at the HTTP boundary.
+async function manifestHarness(opts = {}) {
+  const {ctx, byId, state} = await boot(makeServer());
+  ctx.show('history');
+  const pending = [], resumes = [];
+  const fetch = ctx.fetch;
+  ctx.fetch = (url, reqOpts) => {
+    if (url === '/api/manifest/preview') {
+      const {path} = JSON.parse(reqOpts.body);
+      return new Promise(resolve => pending.push({path, finish: data => resolve({
+        ok: !data.error, json: async () => ({path, resumable: true, ...data}),
+      })}));
+    }
+    if (url === '/api/resume') {
+      const body = JSON.parse(reqOpts.body);
+      resumes.push(body);
+      if (opts.resumeNeedsConfirm && !body.nativeConfirmed) {
+        return Promise.resolve({
+          ok: false, status: 400,
+          json: async () => ({error: '未压缩 Native 可能占用大量磁盘空间，请确认后继续', nativeConfirmationRequired: true}),
+        });
+      }
+    }
+    return fetch(url, reqOpts);
+  };
+  return {ctx, state, byId, pending, resumes, input: byId('manifestPath'), confirm: byId('resumeManifest')};
+}
+
+await test('清单切换立即撤销旧确认，过期成功或错误响应不覆盖新预览', async () => {
+  const {ctx, state, byId, pending, resumes, input, confirm} = await manifestHarness();
+  const a = ctx.loadManifest('A');
+  pending[0].finish({id: 'id-A'});
+  await a;
+  assert.equal(confirm.disabled, false);
+  const b = ctx.loadManifest('B');
+  assert.equal(confirm.disabled, true);
+  assert.equal(state.manifestPreview, null);
+  confirm.onclick();
+  assert.equal(resumes.length, 0);
+  const c = ctx.loadManifest('C');
+  const d = ctx.loadManifest('D');
+  pending[2].finish({error: '过期错误'});
+  await c;
+  assert.equal(byId('loadManifest').disabled, true);
+  assert.equal(byId('error').hidden, true);
+  pending[3].finish({id: 'id-D'});
+  await d;
+  pending[1].finish({id: 'id-B'});
+  await b;
+  assert.equal(input.value, 'D');
+  assert.equal(state.manifestPreview.id, 'id-D');
+  confirm.onclick();
+  confirm.onclick();
+  assert.deepEqual(resumes, [{kind: 'backup', id: 'id-D', path: 'D'}]);
+});
+
+await test('编辑清单路径立即禁用确认，加载中的旧路径也失效', async () => {
+  const {ctx, byId, pending, resumes, input, confirm} = await manifestHarness();
+  const a = ctx.loadManifest('A');
+  pending[0].finish({id: 'id-A'});
+  await a;
+  input.value = 'B';
+  input.oninput();
+  assert.ok(confirm.disabled && byId('manifestPreview').hidden);
+  confirm.onclick();
+  const b = ctx.loadManifest('B');
+  input.value = 'C';
+  input.oninput();
+  assert.equal(byId('loadManifest').disabled, false);
+  pending[1].finish({id: 'id-B'});
+  await b;
+  assert.equal(input.value, 'C');
+  assert.equal(confirm.disabled, true);
+  assert.equal(resumes.length, 0);
+});
+
+await test('原生拖放仅命中历史页可见区域，缩放后区内只预览一次', async () => {
+  const {ctx, byId, pending, resumes, input} = await manifestHarness();
+  const zone = byId('manifestDropZone');
+  const bounds = [];
+  Object.assign(ctx.window, {innerWidth: 500, innerHeight: 250, boltManifestDropZone: rect => bounds.push({...rect})});
+  zone.getBoundingClientRect = () => ({left: 100, top: 50, right: 400, bottom: 100});
+  zone.contains = () => false;
+  ctx.document.elementFromPoint = (x, y) => x >= 100 && x < 400 && y >= 50 && y < 100 ? zone : null;
+  const drop = ctx.window.__boltdumpManifestDrop;
+  ctx.show('overview');
+  assert.deepEqual(bounds.at(-1), {});
+  drop('wrong-page', 0.5, 0.3);
+  ctx.show('history');
+  assert.deepEqual(bounds.at(-1), {left: 0.2, top: 0.2, right: 0.8, bottom: 0.4});
+  drop('no-point');
+  drop('outside', 0.1, 0.3);
+  drop('edge', 0.5, 0.4);
+  assert.equal(input.value, '');
+  const path = String.raw`C:\备份 数据\backups\backup-test\manifest.json`;
+  const request = drop(path, 0.5, 0.3);
+  assert.deepEqual(pending.map(p => p.path), [path]);
+  pending[0].finish({id: 'backup-test'});
+  await request;
+  assert.equal(input.value, path);
+  assert.equal(resumes.length, 0);
+});
+
+await test('逐日展示已完成、待处理、处理中和失败日期，保留缺口说明', async () => {
+  const {ctx, byId, pending} = await manifestHarness();
+  const request = ctx.loadManifest('A');
+  const dates = ['completed', 'pending', 'in_progress', 'failed'].map((status, i) => ({date: `2026-01-0${i+1}`, status, rows: 3}));
+  pending[0].finish({id: 'A', tables: [{name: 'events', status: 'failed', dates}], gaps: [{table: 'events', day: '2026-01-04', reason: '导出超时'}]});
+  await request;
+  const text = el => el.textContent + el.children.map(text).join(' ');
+  const preview = text(byId('manifestPreview'));
+  for (const expected of ['2026-01-01：已完成 · 3 行', '2026-01-02：待处理', '2026-01-03：处理中', '2026-01-04：失败', '缺口：events', '导出超时']) {
+    assert.ok(preview.includes(expected), preview);
+  }
+});
+
+await test('清单路径续接未压缩 Native 弹出二次确认，取消不重试、确认携带 path 与 nativeConfirmed', async () => {
+  const {ctx, state, byId, pending, resumes, confirm} = await manifestHarness({resumeNeedsConfirm: true});
+  const path = String.raw`E:\nas\backups\backup-native\manifest.json`;
+
+  const loadCancel = ctx.loadManifest(path);
+  pending[0].finish({id: 'backup-native', exportFormat: 'native', compression: 'none'});
+  await loadCancel;
+  const text = el => el.textContent + el.children.map(text).join(' ');
+  assert.ok(text(byId('manifestPreview')).includes('Native + 无压缩'));
+  const canceled = confirm.onclick().catch(e => e);
+  await delay(10);
+  assert.equal(byId('dialog').open, true);
+  assert.match(byId('dialogTitle').textContent, /未压缩 Native/);
+  await byId('cancel').onclick();
+  const cancelErr = await canceled;
+  assert.match(cancelErr.message, /已取消/);
+  assert.equal(cancelErr.kind, 'warning');
+  assert.deepEqual(resumes, [{kind: 'backup', id: 'backup-native', path}]);
+
+  ctx.show('history');
+  const loadConfirm = ctx.loadManifest(path);
+  pending[1].finish({id: 'backup-native', exportFormat: 'native', compression: 'none'});
+  await loadConfirm;
+  const confirmed = confirm.onclick();
+  await delay(10);
+  assert.equal(byId('dialog').open, true);
+  await byId('confirm').onclick();
+  await confirmed;
+  assert.deepEqual(resumes, [
+    {kind: 'backup', id: 'backup-native', path},
+    {kind: 'backup', id: 'backup-native', path},
+    {kind: 'backup', id: 'backup-native', path, nativeConfirmed: true},
+  ]);
+  assert.equal(state.view, 'history');
+});
+
 let failed = 0;
 for (const [st, name] of results) {
   console.log(`${st === 'PASS' ? '✓' : '✗'} ${name}`);
