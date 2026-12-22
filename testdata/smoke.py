@@ -1,5 +1,6 @@
 """Windows smoke test. Requires a built exe and the ClickHouse Docker image."""
 
+import hashlib
 import http.client
 import json
 import os
@@ -47,7 +48,7 @@ container = docker(
     "CLICKHOUSE_PASSWORD=" + password,
     "-e", "TZ=Asia/Shanghai",
     "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1",  # disposable row-policy fixture
-    "clickhouse/clickhouse-server:25.3-alpine",
+    "clickhouse/clickhouse-server:22.8-alpine" if "--legacy" in sys.argv[2:] else "clickhouse/clickhouse-server:25.3-alpine",
 )
 try:
     url = "http://" + docker("port", container, "8123/tcp")
@@ -120,6 +121,49 @@ try:
             assert (
                 password not in (pathlib.Path(tmp) / "BoltDump/config.json").read_text(encoding="utf-8")
             )
+            initial = api("config")
+            assert (initial["exportFormat"], initial["compression"]) == ("native", "zstd")
+
+            def set_export(fmt, compression):
+                return api("config", {"exportOnly": True, "exportFormat": fmt, "compression": compression,
+                                      "nativeConfirmed": fmt == "native" and compression == "none"})
+
+            # The older regression cases below inspect JSONL text and partial files directly.
+            set_export("jsonl", "none")
+            if "--formats" in sys.argv[2:]:
+                for fmt in ("jsonl", "native"):
+                    for compression in ("none", "zstd"):
+                        ext = "." + fmt + (".zst" if compression == "zstd" else "")
+                        for split in (False, True):
+                            set_export(fmt, compression)
+                            target = f"restore_{fmt}_{compression}_{int(split)}"
+                            sql(f"CREATE DATABASE {target} ENGINE=Atomic")
+                            request = {"database": "default", "tables": ["events"], "nativeConfirmed": True,
+                                       "exportFormat": "bad-override", "compression": "bad-override"}
+                            if split:
+                                request["dateRange"] = {"column": "day", "from": "2023-12-31T00:00:00Z",
+                                                        "to": "2024-01-04T00:00:00Z"}
+                            m = api("backups", request)
+                            assert m["status"] == "completed", m.get("error")
+                            assert (m["exportFormat"], m["compression"], m["fileExtension"]) == (fmt, compression, ext)
+                            root = pathlib.Path(tmp) / "backups" / m["id"]
+                            table = m["tables"][0]
+                            assert table["rows"] == 2 and not list(root.rglob("*.part"))
+                            for unit in table["dateFiles"] if split else [table]:
+                                path = root / unit["file" if split else "dataFile"]
+                                data = path.read_bytes()
+                                assert path.name.endswith(ext) and unit["bytes"] == len(data)
+                                assert unit["sha256"] == hashlib.sha256(data).hexdigest()
+                            if fmt == "jsonl":
+                                set_export("native", "zstd")
+                            else:
+                                set_export("jsonl", "none")
+                            result = api("restores", {"backupPath": str(root), "targetDatabase": target})
+                            assert result["status"] == "completed", result.get("error")
+                            query = "SELECT id, toUnixTimestamp(day) FROM {}.events ORDER BY id"
+                            assert sql(query.format(target)) == sql(query.format("default"))
+                            print("PASS", ext, "days" if split else "whole")
+                sys.exit(0)
             req = {"database": "default", "tables": ["events", "other"]}
             for target, expected in [("target", "1,2"), ("filtered", "2")]:
                 if target == "filtered":

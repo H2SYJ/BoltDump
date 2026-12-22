@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 )
 
 func TestDateColumnLegacyServerTimezone(t *testing.T) {
@@ -83,9 +86,9 @@ func TestLegacyTimezoneDoesNotMaskOtherErrors(t *testing.T) {
 func TestUnknownSettingParser22_8(t *testing.T) {
 	for raw, want := range map[string]string{
 		"Code: 115. DB::Exception: Unknown setting session_timezone. (UNKNOWN_SETTING) (version 22.8.5.29)": "session_timezone",
-		"Code: 115. DB::Exception: Unknown setting session_timezone (UNKNOWN_SETTING)":                            "session_timezone",
-		"Code: 115. DB::Exception: Unknown setting 'session_timezone'. (UNKNOWN_SETTING)":                         "session_timezone",
-		"Code: 47. DB::Exception: Unknown identifier. (UNKNOWN_IDENTIFIER)":                                       "",
+		"Code: 115. DB::Exception: Unknown setting session_timezone (UNKNOWN_SETTING)":                      "session_timezone",
+		"Code: 115. DB::Exception: Unknown setting 'session_timezone'. (UNKNOWN_SETTING)":                   "session_timezone",
+		"Code: 47. DB::Exception: Unknown identifier. (UNKNOWN_IDENTIFIER)":                                 "",
 	} {
 		if got := unknownSetting(raw); got != want {
 			t.Fatalf("%q: got %q, want %q", raw, got, want)
@@ -212,6 +215,50 @@ func TestExplicitUserSessionTimezoneIsNotDowngraded(t *testing.T) {
 	}
 	if len(client.activeParams()) != 1 {
 		t.Fatalf("user parameter excluded from the wire: %+v", client.activeParams())
+	}
+}
+
+func TestLegacyJSONRowEncoding(t *testing.T) {
+	row, err := marshalLegacyJSONRow([]driver.ColumnType{testColumnType{name: "id"}, testColumnType{name: "name"}}, []any{uint64(7), "Ada"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(row) != `{"id":7,"name":"Ada"}`+"\n" {
+		t.Fatalf("unexpected JSONEachRow: %s", row)
+	}
+}
+
+func TestLegacyJSONDateEncoding(t *testing.T) {
+	when := time.Date(2025, 2, 3, 4, 5, 6, 789000000, time.UTC)
+	row, err := marshalLegacyJSONRow([]driver.ColumnType{testColumnType{name: "d", typ: "Date"}, testColumnType{name: "ts", typ: "DateTime64(3)"}}, []any{when, when})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(row) != `{"d":"2025-02-03","ts":"2025-02-03 04:05:06.789"}`+"\n" {
+		t.Fatalf("unexpected date JSON: %s", row)
+	}
+}
+
+type testColumnType struct {
+	name string
+	typ  string
+}
+
+func (t testColumnType) Name() string         { return t.name }
+func (testColumnType) Nullable() bool         { return false }
+func (testColumnType) ScanType() reflect.Type { return reflect.TypeOf(uint64(0)) }
+func (t testColumnType) DatabaseTypeName() string {
+	if t.typ != "" {
+		return t.typ
+	}
+	return "UInt64"
+}
+
+func TestLegacyFormatQuery(t *testing.T) {
+	query := "INSERT INTO target SELECT * FROM format(JSONEachRow,base64Decode({schema:String}),base64Decode({payload:String}))"
+	got := legacyFormatQuery(query)
+	if strings.Contains(got, "schema:String") || !strings.Contains(got, "payload:String") {
+		t.Fatalf("legacy format query dropped the wrong arguments: %s", got)
 	}
 }
 

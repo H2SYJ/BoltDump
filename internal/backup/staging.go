@@ -149,13 +149,9 @@ func (s *Service) progressStagingDir() string {
 	return s.stagingRoot()
 }
 
-func stagingRelPath(id, table, day string) string {
-	base := storage.SafePart(id)
-	tbl := storage.SafePart(table)
-	if day == "" {
-		return filepath.ToSlash(filepath.Join(base, tbl+".jsonl.part"))
-	}
-	return filepath.ToSlash(filepath.Join(base, tbl, storage.DayFileName(day)+".part"))
+func stagingRelPath(id, table, day string, export model.ExportConfig) string {
+	name := strings.TrimPrefix(storage.DataFileRel(table, day, export), "tables/")
+	return filepath.ToSlash(filepath.Join(storage.SafePart(id), name+".part"))
 }
 
 // resolveStagingRel resolves a manifest-recorded relative staging path under
@@ -407,7 +403,7 @@ func (s *Service) writeUnitFile(ctx context.Context, partPath string, metrics *m
 	h := sha256.New()
 	sink := newBufferSink(ctx, f, h, ResolveBufferSize(s.BufferSize))
 	start := time.Now()
-	rows, bytes, exportErr := stream(sink)
+	rows, _, exportErr := stream(sink)
 	recordExportTimings(metrics, start, time.Since(start), sink)
 	flushStart := time.Now()
 	var flushErr error
@@ -433,7 +429,7 @@ func (s *Service) writeUnitFile(ctx context.Context, partPath string, metrics *m
 		_ = os.Remove(partPath)
 		return writeResult{}, flushErr
 	}
-	return writeResult{rows: rows, bytes: bytes, digest: hex.EncodeToString(h.Sum(nil))}, nil
+	return writeResult{rows: rows, bytes: sink.Written(), digest: hex.EncodeToString(h.Sum(nil))}, nil
 }
 
 // commitLocalUnit atomically renames a verified .part file to its final local

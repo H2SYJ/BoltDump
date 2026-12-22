@@ -89,8 +89,8 @@ const (
 )
 
 // VerifyConfig controls how completed files are verified when resuming a backup.
-// FullVerify defaults to false (fast mode: existence + byte size check without
-// reading file contents). Concurrency caps how many files are verified at once.
+// Fast mode can use metadata for legacy JSONL. Native and compressed units
+// always require a stream check. Concurrency caps parallel reads.
 type VerifyConfig struct {
 	FullVerify  bool `json:"fullVerify"`
 	Concurrency int  `json:"concurrency"`
@@ -499,19 +499,21 @@ type ExportGap struct {
 }
 
 type BackupManifest struct {
-	Gaps        []ExportGap     `json:"gaps,omitempty"`
-	Version     int             `json:"version"`
-	ID          string          `json:"id"`
-	CreatedAt   time.Time       `json:"createdAt"`
-	UpdatedAt   time.Time       `json:"updatedAt"`
-	Database    string          `json:"database"`
-	Source      string          `json:"source"`
-	Origin      string          `json:"origin,omitempty"`
-	Destination string          `json:"destination"`
-	DateRange   *DateRange      `json:"dateRange,omitempty"`
-	Split       *SplitConfig    `json:"split,omitempty"`
-	Status      BackupStatus    `json:"status"`
-	Tables      []TableManifest `json:"tables"`
+	ExportConfig
+	FileExtension string          `json:"fileExtension,omitempty"`
+	Gaps          []ExportGap     `json:"gaps,omitempty"`
+	Version       int             `json:"version"`
+	ID            string          `json:"id"`
+	CreatedAt     time.Time       `json:"createdAt"`
+	UpdatedAt     time.Time       `json:"updatedAt"`
+	Database      string          `json:"database"`
+	Source        string          `json:"source"`
+	Origin        string          `json:"origin,omitempty"`
+	Destination   string          `json:"destination"`
+	DateRange     *DateRange      `json:"dateRange,omitempty"`
+	Split         *SplitConfig    `json:"split,omitempty"`
+	Status        BackupStatus    `json:"status"`
+	Tables        []TableManifest `json:"tables"`
 	// Staged records that this backup targets a network share and routes each
 	// unit through the local staging directory before copying to the target.
 	Staged bool   `json:"staged,omitempty"`

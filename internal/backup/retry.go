@@ -11,6 +11,7 @@ import (
 
 	"github.com/H2SYJ/BoltDump/internal/clickhouse"
 	"github.com/H2SYJ/BoltDump/internal/model"
+	"github.com/klauspost/compress/zstd"
 )
 
 type Retry struct {
@@ -43,9 +44,38 @@ func (w *exportWriter) Write(p []byte) (int, error) {
 	}
 	return n, err
 }
-func (s *Service) stream(ctx context.Context, db, table string, rng *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
+
+type nativeExporter interface {
+	ExportNative(context.Context, string, string, *clickhouse.DateRange, io.Writer) (int64, int64, error)
+}
+
+func (s *Service) stream(ctx context.Context, export model.ExportConfig, db, table string, rng *clickhouse.DateRange, dst io.Writer) (int64, int64, error) {
+	query := s.Source.ExportTable
+	if export.ExportFormat == model.FormatNative {
+		src, ok := s.Source.(nativeExporter)
+		if !ok {
+			return 0, 0, errors.New("当前连接不支持 Native 导出")
+		}
+		query = src.ExportNative
+	}
+	// Place the encoder above the sink so both its final frame and checksum
+	// are included in the persisted size and SHA-256, even on empty days.
+	var enc *zstd.Encoder
+	if export.Compression == model.CompressionZstd {
+		var err error
+		enc, err = zstd.NewWriter(dst, zstd.WithEncoderConcurrency(1), zstd.WithEncoderCRC(true), zstd.WithZeroFrames(true))
+		if err != nil {
+			return 0, 0, err
+		}
+		dst = enc
+	}
 	w := &exportWriter{dst: dst}
-	rows, size, err := s.Source.ExportTable(ctx, db, table, rng, w)
+	rows, size, err := query(ctx, db, table, rng, w)
+	if enc != nil {
+		if closeErr := enc.Close(); closeErr != nil {
+			return rows, size, fmt.Errorf("finish zstd stream: %w", closeErr)
+		}
+	}
 	if w.err != nil {
 		return rows, size, w.err
 	}
