@@ -2,6 +2,7 @@ package clickhouse
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -141,9 +142,109 @@ func (c *Client) nativeExport(ctx context.Context, q string, w io.Writer) (int64
 		}
 		return exportReadError(rows.Err(), c.nativeError(rows.Err()))
 	})
+	if errors.Is(err, errFormatRowUnavailable) {
+		// formatRow was introduced after some supported ClickHouse releases.
+		// Query the source rows and encode JSONEachRow locally on those servers.
+		return c.nativeExportLegacyJSON(ctx, q, w)
+	}
 	// Test the actual capability, not a version threshold: some 22.8
 	// builds have formatRow. HTTP uses FORMAT JSONEachRow directly.
 	return count, size, nativeExportError(err)
+}
+
+func (c *Client) nativeExportLegacyJSON(ctx context.Context, q string, w io.Writer) (int64, int64, error) {
+	// Querying the source rows works on ClickHouse versions where formatRow is
+	// unavailable. Values are encoded in column order as JSONEachRow records.
+	// The query has already passed through exportQuery and therefore retains any
+	// date predicate and JSON epoch conversion requested by the caller.
+	//
+	// This path is single-pass. It is entered only after formatRow failed before
+	// any result row could be written.
+	db := c.nativeDB()
+	defer db.Close()
+	rows, err := db.Query(ctx, q)
+	if err != nil {
+		return 0, 0, c.nativeError(err)
+	}
+	defer rows.Close()
+	types := rows.ColumnTypes()
+	var count, size int64
+	for rows.Next() {
+		values, scanErr := scanNativeRow(rows, types)
+		if scanErr != nil {
+			return count, size, c.nativeError(scanErr)
+		}
+		line, marshalErr := marshalLegacyJSONRow(types, values)
+		if marshalErr != nil {
+			return count, size, marshalErr
+		}
+		n, writeErr := w.Write(line)
+		size += int64(n)
+		if writeErr != nil {
+			return count, size, writeErr
+		}
+		if n != len(line) {
+			return count, size, io.ErrShortWrite
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return count, size, c.nativeError(err)
+	}
+	return count, size, nil
+}
+
+func marshalLegacyJSONRow(types []driver.ColumnType, values []any) ([]byte, error) {
+	if len(types) != len(values) {
+		return nil, fmt.Errorf("ClickHouse returned %d values for %d columns", len(values), len(types))
+	}
+	var line bytes.Buffer
+	line.WriteByte('{')
+	for i, columnType := range types {
+		if i > 0 {
+			line.WriteByte(',')
+		}
+		name, err := json.Marshal(columnType.Name())
+		if err != nil {
+			return nil, err
+		}
+		value, err := marshalLegacyJSONValue(columnType.DatabaseTypeName(), values[i])
+		if err != nil {
+			return nil, fmt.Errorf("marshal column %q: %w", columnType.Name(), err)
+		}
+		line.Write(name)
+		line.WriteByte(':')
+		line.Write(value)
+	}
+	line.WriteString("}\n")
+	return line.Bytes(), nil
+}
+
+func marshalLegacyJSONValue(typeName string, value any) ([]byte, error) {
+	if timestamp, ok := value.(time.Time); ok {
+		base := strings.TrimSpace(typeName)
+		for strings.HasPrefix(base, "Nullable(") && strings.HasSuffix(base, ")") {
+			base = strings.TrimSuffix(strings.TrimPrefix(base, "Nullable("), ")")
+		}
+		switch {
+		case strings.HasPrefix(base, "DateTime64("):
+			scale := dateTime64Scale(base)
+			if scale > 0 {
+				layout := "2006-01-02 15:04:05." + strings.Repeat("0", scale)
+				return json.Marshal(timestamp.Format(layout))
+			}
+			return json.Marshal(timestamp.Format("2006-01-02 15:04:05"))
+		case base == "DateTime":
+			return json.Marshal(timestamp.Format("2006-01-02 15:04:05"))
+		case base == "Date" || base == "Date32":
+			return json.Marshal(timestamp.Format("2006-01-02"))
+		}
+	}
+	return json.Marshal(value)
+}
+
+func legacyFormatQuery(query string) string {
+	return strings.Replace(query, ",base64Decode({schema:String})", "", 1)
 }
 
 func nativeExportError(err error) error {
@@ -216,10 +317,18 @@ func (c *Client) nativeInsertOnce(ctx context.Context, database, table, name str
 		}
 		if batch.Len() > 0 {
 			params := ch.Parameters{"schema": base64.StdEncoding.EncodeToString([]byte(strings.Join(fields, ","))), "payload": base64.StdEncoding.EncodeToString([]byte(batch.String()))}
-			if e = db.Exec(ch.Context(ctx, ch.WithParameters(params)), q); e != nil {
+			e = db.Exec(ch.Context(ctx, ch.WithParameters(params)), q)
+			if e != nil {
+				var formatEx *ch.Exception
+				if errors.As(e, &formatEx) && formatEx.Code == 42 && strings.Contains(formatEx.Message, "requires 2 arguments") {
+					legacyQ := legacyFormatQuery(q)
+					e = db.Exec(ch.Context(ctx, ch.WithParameters(params)), legacyQ)
+				}
+			}
+			if e != nil {
 				var ex *ch.Exception
 				if errors.As(e, &ex) {
-					return fmt.Errorf("目标表拒绝 JSONEachRow 数据，恢复已停止（%s, %d）", ex.Name, ex.Code)
+					return fmt.Errorf("target refused JSONEachRow data, restore stopped (%s, %d): %s", ex.Name, ex.Code, c.safeMessage(ex.Message))
 				}
 				return errors.New("目标表拒绝 JSONEachRow 数据，恢复已停止")
 			}

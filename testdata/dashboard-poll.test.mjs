@@ -699,20 +699,29 @@ await test('M9: task card metrics show readMs, parallel duration note, unit rows
 });
 
 // Manifest tests use the real UI and control completion order at the HTTP boundary.
-async function manifestHarness() {
+async function manifestHarness(opts = {}) {
   const {ctx, byId, state} = await boot(makeServer());
   ctx.show('history');
   const pending = [], resumes = [];
   const fetch = ctx.fetch;
-  ctx.fetch = (url, opts) => {
+  ctx.fetch = (url, reqOpts) => {
     if (url === '/api/manifest/preview') {
-      const {path} = JSON.parse(opts.body);
+      const {path} = JSON.parse(reqOpts.body);
       return new Promise(resolve => pending.push({path, finish: data => resolve({
         ok: !data.error, json: async () => ({path, resumable: true, ...data}),
       })}));
     }
-    if (url === '/api/resume') resumes.push(JSON.parse(opts.body));
-    return fetch(url, opts);
+    if (url === '/api/resume') {
+      const body = JSON.parse(reqOpts.body);
+      resumes.push(body);
+      if (opts.resumeNeedsConfirm && !body.nativeConfirmed) {
+        return Promise.resolve({
+          ok: false, status: 400,
+          json: async () => ({error: '未压缩 Native 可能占用大量磁盘空间，请确认后继续', nativeConfirmationRequired: true}),
+        });
+      }
+    }
+    return fetch(url, reqOpts);
   };
   return {ctx, state, byId, pending, resumes, input: byId('manifestPath'), confirm: byId('resumeManifest')};
 }
@@ -803,6 +812,42 @@ await test('逐日展示已完成、待处理、处理中和失败日期，保�
   for (const expected of ['2026-01-01：已完成 · 3 行', '2026-01-02：待处理', '2026-01-03：处理中', '2026-01-04：失败', '缺口：events', '导出超时']) {
     assert.ok(preview.includes(expected), preview);
   }
+});
+
+await test('清单路径续接未压缩 Native 弹出二次确认，取消不重试、确认携带 path 与 nativeConfirmed', async () => {
+  const {ctx, state, byId, pending, resumes, confirm} = await manifestHarness({resumeNeedsConfirm: true});
+  const path = String.raw`E:\nas\backups\backup-native\manifest.json`;
+
+  const loadCancel = ctx.loadManifest(path);
+  pending[0].finish({id: 'backup-native', exportFormat: 'native', compression: 'none'});
+  await loadCancel;
+  const text = el => el.textContent + el.children.map(text).join(' ');
+  assert.ok(text(byId('manifestPreview')).includes('Native + 无压缩'));
+  const canceled = confirm.onclick().catch(e => e);
+  await delay(10);
+  assert.equal(byId('dialog').open, true);
+  assert.match(byId('dialogTitle').textContent, /未压缩 Native/);
+  await byId('cancel').onclick();
+  const cancelErr = await canceled;
+  assert.match(cancelErr.message, /已取消/);
+  assert.equal(cancelErr.kind, 'warning');
+  assert.deepEqual(resumes, [{kind: 'backup', id: 'backup-native', path}]);
+
+  ctx.show('history');
+  const loadConfirm = ctx.loadManifest(path);
+  pending[1].finish({id: 'backup-native', exportFormat: 'native', compression: 'none'});
+  await loadConfirm;
+  const confirmed = confirm.onclick();
+  await delay(10);
+  assert.equal(byId('dialog').open, true);
+  await byId('confirm').onclick();
+  await confirmed;
+  assert.deepEqual(resumes, [
+    {kind: 'backup', id: 'backup-native', path},
+    {kind: 'backup', id: 'backup-native', path},
+    {kind: 'backup', id: 'backup-native', path, nativeConfirmed: true},
+  ]);
+  assert.equal(state.view, 'history');
 });
 
 let failed = 0;

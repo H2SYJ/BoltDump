@@ -46,6 +46,8 @@ type Progress struct {
 
 type ProgressFunc func(Progress)
 
+var ErrNativeConfirmation = errors.New("未压缩 Native 可能占用大量磁盘空间，请确认后继续")
+
 type Service struct {
 	Guard       *taskguard.Registry
 	NewVersion  string
@@ -54,6 +56,7 @@ type Service struct {
 	RetryDelays []time.Duration
 	Store       *storage.Store
 	Source      clickhouse.Source
+	Export      model.ExportConfig // only used by Start, never Resume
 	Verify      model.VerifyConfig
 	VerifyIO    VerifyIO
 	origin      string
@@ -62,6 +65,9 @@ type Service struct {
 	manifest    sync.Mutex
 	verifyMu    sync.Mutex
 	lastVerify  *VerifyStats
+
+	// Interactive callers ask once the manifest's actual format is known.
+	RequireResumeConfirmation bool
 
 	// Staging settings. A network share destination routes each unit through
 	// a local staging file (query -> local .part -> copy -> verify -> commit)
@@ -130,6 +136,10 @@ func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model
 	if request.Destination == "" {
 		return model.BackupManifest{}, errors.New("destination is required")
 	}
+	export := s.Export.Resolve()
+	if err := export.Valid(); err != nil {
+		return model.BackupManifest{}, err
+	}
 	store, err := storage.NewStore(request.Destination)
 	if err != nil {
 		return model.BackupManifest{}, err
@@ -174,6 +184,7 @@ func (s *Service) Start(ctx context.Context, request model.BackupRequest) (model
 	s.taskLog().Infof(module, "开始备份 %s：%d 张表 -> %s（任务 %s，%s）", request.Database, len(request.Tables), request.Destination, request.ID, stageNote)
 	s.emit(Progress{ID: request.ID, Status: model.BackupRunning, Stage: StagePrepare, StagingDir: s.progressStagingDir(), Message: "准备备份"})
 	manifest := model.BackupManifest{
+		ExportConfig: export, FileExtension: export.Extension(),
 		Version: 1, ID: request.ID, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 		Database: request.Database, Source: s.Source.Name(), Origin: s.origin, Destination: request.Destination,
 		DateRange: request.DateRange, Status: model.BackupRunning, Staged: staged,
@@ -232,8 +243,8 @@ func (s *Service) CheckResume(m model.BackupManifest) error {
 
 // Resume intentionally reuses the persisted destination and source metadata.
 // It never marks a partial unit complete: completed tables and slices are
-// verified according to Service.Verify (fast mode by default: existence +
-// byte size without reading file payloads; full mode: SHA-256). Any anomaly on
+// verified according to Service.Verify, with mandatory stream and SHA-256
+// checks for Native and compressed files. Any anomaly on
 // an already-completed table aborts before mutating the manifest or re-exporting,
 // while incomplete split tables only re-export failed or pending dates.
 func (s *Service) Resume(ctx context.Context, destination, id string) (model.BackupManifest, error) {
@@ -256,6 +267,9 @@ func (s *Service) Resume(ctx context.Context, destination, id string) (model.Bac
 	}
 	if manifest.Status == model.BackupCompleted {
 		return manifest, nil
+	}
+	if s.RequireResumeConfirmation && manifest.UncompressedNative() {
+		return manifest, ErrNativeConfirmation
 	}
 	if manifest.Staged {
 		if _, err := s.preflightStaging(); err != nil {
@@ -319,7 +333,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			done++
 			continue
 		}
-		f, err := os.Open(store.TablePath(manifest.ID, table.Name))
+		f, err := store.OpenDataFile(manifest.ID, table.DataFile)
 		if err != nil {
 			return manifest, err
 		}
@@ -356,7 +370,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 			// re-exported are garbage, never data — the resumption unit is the
 			// whole day.
 			if table.Layout == model.DayLayout {
-				if err := removeDayPartFiles(store, manifest.ID, table.Name); err != nil {
+				if err := removeDayPartFiles(store, manifest.ID, table.Name, manifest.ExportConfig); err != nil {
 					return s.failed(store, manifest, table, fmt.Errorf("clean partial day files for %s: %w", table.Name, err))
 				}
 			}
@@ -396,7 +410,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 				slice.Days = nil
 				slice.Metrics = nil
 				if table.Layout == model.DayLayout && slice.Day != "" {
-					if err := removeDayFile(store, manifest.ID, table.Name, slice.Day); err != nil {
+					if err := removeDayFile(store, manifest.ID, table.Name, slice.Day, manifest.ExportConfig); err != nil {
 						return s.failed(store, manifest, table, fmt.Errorf("clean day file for %s day %s: %w", table.Name, slice.Day, err))
 					}
 				}
@@ -536,7 +550,7 @@ func (s *Service) run(ctx context.Context, store *storage.Store, manifest model.
 // One slice = one calendar day in the date column's timezone (the resolved
 // DateColumn.Zone): each day is a single query bounded by [dayStart,
 // nextDayStart) rendered with explicit toDateTime/toDateTime64 literals and
-// written to one file named YYYY-MM-DD.jsonl. The resumption unit is
+// written to one file named YYYY-MM-DD.<extension>. The resumption unit is
 // 「表 × 天」: a re-exported day is deleted first, so its file always holds
 // a whole day's rows.
 //
@@ -603,12 +617,12 @@ func (s *Service) exportWhole(ctx context.Context, store *storage.Store, manifes
 		}
 		dateRange = toClickHouseRange(manifest.DateRange, dc)
 	}
-	finalPath := store.TablePath(manifest.ID, table.Name)
-	finalRel := filepath.ToSlash(filepath.Join("tables", storage.SafePart(table.Name)+".jsonl"))
+	finalPath := store.DataFilePath(manifest.ID, table.Name, "", manifest.ExportConfig)
+	finalRel := storage.DataFileRel(table.Name, "", manifest.ExportConfig)
 	var digest string
 	var rows, bytes int64
 	streamFn := func(dst io.Writer) (int64, int64, error) {
-		return s.stream(ctx, manifest.Database, table.Name, dateRange, dst)
+		return s.stream(ctx, manifest.ExportConfig, manifest.Database, table.Name, dateRange, dst)
 	}
 	if staged {
 		stagedReady := table.Stage == model.StageStaged && s.stagingArtifactOK(table.StagingPath, table.StagingBytes, table.Digest)
@@ -618,7 +632,7 @@ func (s *Service) exportWhole(ctx context.Context, store *storage.Store, manifes
 					_ = os.Remove(abs)
 				}
 			}
-			rel := stagingRelPath(manifest.ID, table.Name, "")
+			rel := stagingRelPath(manifest.ID, table.Name, "", manifest.ExportConfig)
 			abs, err := s.resolveStagingRel(rel)
 			if err != nil {
 				return err
@@ -651,7 +665,7 @@ func (s *Service) exportWhole(ctx context.Context, store *storage.Store, manifes
 			return err
 		}
 		s.emitStage(manifest.ID, table.Name, "", StageCopyToNAS, metrics, "整表 "+table.Name+" 复制到目标")
-		partPath := store.TablePartPath(manifest.ID, table.Name)
+		partPath := finalPath + ".part"
 		if err := s.copyStagingToTarget(ctx, stagingAbs, partPath, finalPath, table.StagingBytes, table.Digest, metrics, func() {
 			s.emitStage(manifest.ID, table.Name, "", StageCommit, metrics, "整表 "+table.Name+" 提交确认")
 		}); err != nil {
@@ -664,7 +678,7 @@ func (s *Service) exportWhole(ctx context.Context, store *storage.Store, manifes
 		rows, bytes, digest = table.StagingRows, table.StagingBytes, table.Digest
 	} else {
 		s.emitStage(manifest.ID, table.Name, "", StageWriteLocal, metrics, "整表导出 "+table.Name+" 写入本地目标")
-		partPath := store.TablePartPath(manifest.ID, table.Name)
+		partPath := finalPath + ".part"
 		res, err := s.writeUnitFile(ctx, partPath, metrics, streamFn)
 		if err != nil {
 			return fmt.Errorf("export %s: %w", table.Name, err)
@@ -724,7 +738,7 @@ func (s *Service) exportWhole(ctx context.Context, store *storage.Store, manifes
 
 // exportSliced runs a table's pending day slices concurrently (bounded by
 // Split.Concurrency), then commits the table. Each day slice already wrote
-// its final YYYY-MM-DD.jsonl file (directly or via staging) while streaming,
+// its final YYYY-MM-DD.<extension> file (directly or via staging) while streaming,
 // so committing the table only records them. Only completion/gap checkpoints
 // write the destination manifest: per-slice start states stay in memory,
 // cutting destination metadata operations without losing per-day recovery.
@@ -988,10 +1002,10 @@ func (s *Service) exportDay(ctx context.Context, store *storage.Store, manifest 
 				onStart()
 			}
 		}
-		return s.stream(ctx, manifest.Database, table, rng, dst)
+		return s.stream(ctx, manifest.ExportConfig, manifest.Database, table, rng, dst)
 	}
-	partPath := store.DayFilePartPath(manifest.ID, table, slice.Day)
-	finalPath := store.DayFilePath(manifest.ID, table, slice.Day)
+	finalPath := store.DataFilePath(manifest.ID, table, slice.Day, manifest.ExportConfig)
+	partPath := finalPath + ".part"
 	s.emitStage(manifest.ID, table, slice.Day, StageWriteLocal, metrics, fmt.Sprintf("按天导出 %s %s 写入本地目标", table, slice.Day))
 	res, err := s.writeUnitFile(ctx, partPath, metrics, streamFn)
 	if err != nil {
@@ -1005,7 +1019,7 @@ func (s *Service) exportDay(ctx context.Context, store *storage.Store, manifest 
 		metrics.Rows, metrics.Bytes = res.rows, res.bytes
 	}
 	return &sliceExport{rows: res.rows, bytes: res.bytes, digest: res.digest, days: []model.DateFile{
-		{Date: slice.Day, File: storage.DayFileRel(table, slice.Day), Digest: res.digest, Rows: res.rows, Bytes: res.bytes},
+		{Date: slice.Day, File: storage.DataFileRel(table, slice.Day, manifest.ExportConfig), Digest: res.digest, Rows: res.rows, Bytes: res.bytes},
 	}}, nil
 }
 

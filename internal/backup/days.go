@@ -23,8 +23,9 @@ import (
 // inside a table's day directory. A resume calls it for every day window it
 // is about to re-export: the resumption unit is the whole day, so a stale
 // committed file from a crashed attempt is garbage, never data.
-func removeDayFile(store *storage.Store, id, table, day string) error {
-	for _, p := range []string{store.DayFilePath(id, table, day), store.DayFilePartPath(id, table, day)} {
+func removeDayFile(store *storage.Store, id, table, day string, export model.ExportConfig) error {
+	path := store.DataFilePath(id, table, day, export)
+	for _, p := range []string{path, path + ".part"} {
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -34,7 +35,7 @@ func removeDayFile(store *storage.Store, id, table, day string) error {
 
 // removeDayPartFiles deletes every leftover .part file in a table's day
 // directory (left by a crash mid-export) without touching committed files.
-func removeDayPartFiles(store *storage.Store, id, table string) error {
+func removeDayPartFiles(store *storage.Store, id, table string, export model.ExportConfig) error {
 	dir := store.TableDayDir(id, table)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -44,7 +45,7 @@ func removeDayPartFiles(store *storage.Store, id, table string) error {
 		return err
 	}
 	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), ".jsonl.part") {
+		if strings.HasSuffix(entry.Name(), export.Extension()+".part") {
 			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !os.IsNotExist(err) {
 				return err
 			}

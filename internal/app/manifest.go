@@ -27,6 +27,7 @@ type manifestTablePreview struct {
 }
 
 type manifestPreview struct {
+	model.ExportConfig
 	Path          string                 `json:"path"`
 	Root          string                 `json:"root"`
 	BackupDir     string                 `json:"backupDir"`
@@ -83,7 +84,8 @@ func (a *App) previewManifest(cfg Config, rawPath string) (manifestPreview, erro
 		})
 	}
 	return manifestPreview{
-		Path: path, Root: store.Root, BackupDir: filepath.Dir(path), ID: manifest.ID,
+		ExportConfig: manifest.ExportConfig,
+		Path:         path, Root: store.Root, BackupDir: filepath.Dir(path), ID: manifest.ID,
 		Database: manifest.Database, Source: manifest.Source, CurrentSource: currentSource,
 		Origin: manifest.Origin, OriginMatch: originMatch, SourceMatch: sourceMatch,
 		Status: manifest.Status, Tables: tables, Gaps: manifest.Gaps, DateRange: manifest.DateRange,

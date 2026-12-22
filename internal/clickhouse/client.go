@@ -941,27 +941,16 @@ func withEpochDateColumn(query, column, declaredType string) string {
 }
 
 func (c *Client) ExportTable(ctx context.Context, database, table string, dateRange *DateRange, destination io.Writer) (int64, int64, error) {
-	qualifiedName, err := qualified(database, table)
+	query, err := c.exportQuery(ctx, database, table, dateRange)
 	if err != nil {
 		return 0, 0, err
 	}
-	query := "SELECT * FROM " + qualifiedName
-	if dateRange != nil {
-		if !validIdentifier(dateRange.Column) || dateRange.From.IsZero() || dateRange.To.IsZero() || !dateRange.To.After(dateRange.From) {
-			return 0, 0, errors.New("invalid date range")
-		}
-		columnType, typeErr := c.columnType(ctx, database, table, dateRange.Column)
+	if dateRange != nil && dateRange.EpochDateColumn {
+		declaredType, typeErr := c.columnType(ctx, database, table, dateRange.Column)
 		if typeErr != nil {
 			return 0, 0, fmt.Errorf("resolve type of %s.%s: %w", table, dateRange.Column, typeErr)
 		}
-		predicate, predErr := datePredicate(dateRange, columnType)
-		if predErr != nil {
-			return 0, 0, predErr
-		}
-		query += " WHERE " + predicate
-		if dateRange.EpochDateColumn {
-			query = withEpochDateColumn(query, dateRange.Column, columnType)
-		}
+		query = withEpochDateColumn(query, dateRange.Column, declaredType)
 	}
 	if c.baseURL.Scheme == "clickhouse" {
 		return c.nativeExport(ctx, query, destination)

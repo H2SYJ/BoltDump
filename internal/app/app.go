@@ -31,6 +31,7 @@ import (
 var pages embed.FS
 
 type Config struct {
+	model.ExportConfig
 	Profiles    []Profile         `json:"profiles"`
 	Active      string            `json:"active"`
 	ClickHouse  clickhouse.Config `json:"clickhouse"`
@@ -80,7 +81,13 @@ func New() (*App, error) {
 		if e = json.Unmarshal(data, &a.cfg); e != nil {
 			return nil, e
 		}
-	} else if !os.IsNotExist(e) {
+		a.cfg.ExportConfig = a.cfg.ExportConfig.Resolve()
+		if e = a.cfg.ExportConfig.Valid(); e != nil {
+			return nil, e
+		}
+	} else if os.IsNotExist(e) {
+		a.cfg.ExportConfig = model.ExportConfig{ExportFormat: model.FormatNative, Compression: model.CompressionZstd}
+	} else {
 		return nil, e
 	}
 	if strings.TrimSpace(a.cfg.StagingDir) == "" {
@@ -162,6 +169,7 @@ func (a *App) servicesFor(c Config, id string) (*backup.Service, *restore.Servic
 		return nil, nil, e
 	}
 	b := backup.NewService(nil, client, client.BackupOrigin(id), a.setBackupProgress)
+	b.Export = c.ExportConfig
 	b.Verify = model.ResolveVerify(c.Verify)
 	b.StagingDir = a.stagingDirFor(c)
 	b.LocalStateDir = filepath.Join(filepath.Dir(a.path), "tasks")
@@ -212,6 +220,8 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 		var ve *backup.VerifyError
 		if errors.As(e, &ve) {
 			out = map[string]any{"error": e.Error(), "verifyError": ve}
+		} else if errors.Is(e, backup.ErrNativeConfirmation) {
+			out = map[string]any{"error": e.Error(), "nativeConfirmationRequired": true}
 		} else {
 			out = map[string]string{"error": e.Error()}
 		}
@@ -270,6 +280,8 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 				"dataTimezone":         cfg.DataTimezone,
 				"resolvedDataTimezone": a.resolvedDataTimezone(),
 				"verify":               model.ResolveVerify(cfg.Verify),
+				"exportFormat":         cfg.ExportFormat,
+				"compression":          cfg.Compression,
 				"historyVersion":       storage.HistoryVersion(),
 				"logs":                 a.log.LatestSignature(),
 			}
@@ -362,12 +374,29 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 	case "/api/config":
 		var c struct {
 			Config
-			ProfileID   *string `json:"profileId"`
-			VerifyOnly  bool    `json:"verifyOnly"`
-			StagingOnly bool    `json:"stagingOnly"`
+			ProfileID       *string `json:"profileId"`
+			VerifyOnly      bool    `json:"verifyOnly"`
+			StagingOnly     bool    `json:"stagingOnly"`
+			ExportOnly      bool    `json:"exportOnly"`
+			NativeConfirmed bool    `json:"nativeConfirmed"`
 		}
 		if e := decode(&c); e != nil {
 			return nil, e
+		}
+		// Only the settings action can change this pair. The wizard and profile
+		// saves must not overwrite it with a stale configuration snapshot.
+		if c.ExportOnly {
+			if err := c.ExportConfig.Valid(); err != nil {
+				return nil, err
+			}
+			if c.UncompressedNative() && !c.NativeConfirmed {
+				return nil, backup.ErrNativeConfirmation
+			}
+			cfg.ExportConfig = c.ExportConfig
+			if err := a.save(cfg); err != nil {
+				return nil, err
+			}
+			return cfg.sanitized(true), nil
 		}
 		if c.StagingOnly {
 			dir, err := validateLocalStagingDir(c.StagingDir)
@@ -522,10 +551,19 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		return client.ListTables(ctx, c.Database)
 	case "/api/backups":
 		a.setVerifyError(nil)
-		var req model.BackupRequest
-		if e := decode(&req); e != nil {
+		var input struct {
+			model.BackupRequest
+			NativeConfirmed bool `json:"nativeConfirmed"`
+		}
+		if e := decode(&input); e != nil {
 			return nil, e
 		}
+		// The scheduler enters startBackup directly, using the global setting
+		// confirmed at save time. Only interactive starts prompt again.
+		if cfg.UncompressedNative() && !input.NativeConfirmed {
+			return nil, backup.ErrNativeConfirmation
+		}
+		req := input.BackupRequest
 		req.ProfileID = cfg.Active
 		req.Destination = cfg.Destination
 		return a.startBackup(cfg, req, "手动备份")
@@ -556,7 +594,10 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 		return a.previewManifest(cfg, req.Path)
 	case "/api/resume":
 		a.setVerifyError(nil)
-		var req struct{ Kind, ID, Path string }
+		var req struct {
+			Kind, ID, Path  string
+			NativeConfirmed bool `json:"nativeConfirmed"`
+		}
 		if e := decode(&req); e != nil {
 			return nil, e
 		}
@@ -585,9 +626,13 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 			if explicit.Status == model.BackupCompleted {
 				return *explicit, nil
 			}
+			if !req.NativeConfirmed && explicit.UncompressedNative() {
+				return nil, backup.ErrNativeConfirmation
+			}
 		}
 		kind := "restore"
 		if req.Kind == "backup" {
+			b.RequireResumeConfirmation = !req.NativeConfirmed
 			kind = "backup"
 		}
 		ctx, end, e := a.beginTask(taskView{Kind: kind, Source: "手动续接", Version: req.ID, Progress: "正在核验断点", StagingDir: a.stagingDirFor(cfg)})
@@ -609,6 +654,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	return nil, errors.New("unknown action")
 }
+
 func (a *App) save(c Config) error {
 	disk := c.sanitized(false)
 	if e := storage.AtomicWriteJSON(a.path, disk); e != nil {

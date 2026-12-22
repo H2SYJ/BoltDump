@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -142,6 +144,125 @@ func TestExplicitResumeExportsOnlyGapToSelectedRoot(t *testing.T) {
 	}
 	if data, err := os.ReadFile(store.TablePath(m.ID, "missing")); err != nil || string(data) != "{\"id\":1}\n" {
 		t.Fatalf("external export=%q err=%v", data, err)
+	}
+}
+
+func TestExplicitResumeUncompressedNativeRequiresConfirmation(t *testing.T) {
+	// Revision-zero Native block with one UInt8 column ("id") and one row.
+	nativeBlock := []byte("\x01\x01\x02id\x05UInt8\x0a")
+	sum := sha256.Sum256(nativeBlock)
+	digest := hex.EncodeToString(sum[:])
+
+	var exports atomic.Int32
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query().Get("query")
+		if strings.Contains(query, "`done`") {
+			t.Error("completed table was queried")
+		}
+		switch {
+		case strings.HasPrefix(query, "SHOW CREATE TABLE"):
+			_, _ = w.Write([]byte(`{"statement":"CREATE TABLE events.missing (id UInt8) ENGINE = Memory"}` + "\n"))
+		case strings.HasPrefix(query, "SELECT * FROM"):
+			if !strings.HasSuffix(query, "FORMAT Native") {
+				t.Errorf("expected FORMAT Native query, got %q", query)
+			}
+			exports.Add(1)
+			_, _ = w.Write(nativeBlock)
+		}
+	}))
+	defer source.Close()
+
+	global, external := t.TempDir(), t.TempDir()
+	a, _, _ := newManifestApp(t, global)
+	a.cfg.Profiles[0].Connection.URL = source.URL
+	a.cfg.ExportConfig = model.ExportConfig{ExportFormat: model.FormatJSONL, Compression: model.CompressionNone}
+	service, _, err := a.servicesFor(a.cfg, a.cfg.Active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.NewStore(external)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exportCfg := model.ExportConfig{ExportFormat: model.FormatNative, Compression: model.CompressionNone}
+	m := model.BackupManifest{
+		ExportConfig:  exportCfg,
+		FileExtension: exportCfg.Extension(),
+		ID:            "backup-native-gap",
+		Database:      "events",
+		Source:        service.Source.Name(),
+		Origin:        service.Origin(),
+		Destination:   external,
+		Status:        model.BackupFailed,
+		Gaps:          []model.ExportGap{{Table: "missing", Reason: "读取超时"}},
+		Tables: []model.TableManifest{
+			{
+				Name: "done", Status: model.TableCompleted,
+				CreateSQL: "CREATE TABLE events.done (id UInt8)",
+				DataFile:  storage.DataFileRel("done", "", exportCfg),
+				Bytes:     int64(len(nativeBlock)),
+				Rows:      1,
+				Digest:    digest,
+			},
+			{Name: "missing", Status: model.TableFailed},
+		},
+	}
+	if err := store.CreateBackup(m.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.DataFilePath(m.ID, "done", "", exportCfg), nativeBlock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := writeAppManifest(t, external, m)
+
+	// Preview exposes the manifest's own export format without modifying global settings.
+	previewRec := httptest.NewRecorder()
+	a.api(previewRec, httptest.NewRequest("POST", "/api/manifest/preview", strings.NewReader(`{"path":`+mustJSON(t, path)+`}`)))
+	if previewRec.Code != 200 {
+		t.Fatalf("preview status=%d body=%s", previewRec.Code, previewRec.Body.String())
+	}
+	var preview manifestPreview
+	if err := json.Unmarshal(previewRec.Body.Bytes(), &preview); err != nil || !preview.Resumable || preview.ExportConfig != exportCfg {
+		t.Fatalf("preview=%+v err=%v", preview, err)
+	}
+
+	// Unconfirmed explicit resume must be rejected before starting a task or querying ClickHouse.
+	a.replacing = true
+	unconfirmedRec := httptest.NewRecorder()
+	a.api(unconfirmedRec, httptest.NewRequest("POST", "/api/resume", strings.NewReader(`{"kind":"backup","path":`+mustJSON(t, path)+`}`)))
+	var unconfirmed struct {
+		Error                      string `json:"error"`
+		NativeConfirmationRequired bool   `json:"nativeConfirmationRequired"`
+	}
+	if err := json.Unmarshal(unconfirmedRec.Body.Bytes(), &unconfirmed); err != nil {
+		t.Fatalf("decode unconfirmed response: %v body=%s", err, unconfirmedRec.Body.String())
+	}
+	if unconfirmedRec.Code != 400 || !unconfirmed.NativeConfirmationRequired || !strings.Contains(unconfirmed.Error, "未压缩 Native") {
+		t.Fatalf("unconfirmed status=%d body=%s", unconfirmedRec.Code, unconfirmedRec.Body.String())
+	}
+	if exports.Load() != 0 || len(a.tasks) != 0 || a.cfg.Destination != global {
+		t.Fatalf("unconfirmed resume mutated state: exports=%d tasks=%d dest=%s", exports.Load(), len(a.tasks), a.cfg.Destination)
+	}
+	if _, err := os.Stat(store.DataFilePath(m.ID, "missing", "", exportCfg)); !os.IsNotExist(err) {
+		t.Fatalf("unexpected missing file before confirmation: %v", err)
+	}
+	a.replacing = false
+
+	// Confirmed explicit resume exports only the gap in uncompressed Native to the manifest root.
+	confirmedRec := httptest.NewRecorder()
+	a.api(confirmedRec, httptest.NewRequest("POST", "/api/resume", strings.NewReader(`{"kind":"backup","path":`+mustJSON(t, path)+`,"nativeConfirmed":true}`)))
+	if confirmedRec.Code != 200 || exports.Load() != 1 {
+		t.Fatalf("confirmed resume status=%d exports=%d body=%s", confirmedRec.Code, exports.Load(), confirmedRec.Body.String())
+	}
+	got, err := store.LoadManifest(m.ID)
+	if err != nil || !got.Restorable() || got.ExportConfig != exportCfg || got.FileExtension != ".native" {
+		t.Fatalf("manifest=%+v err=%v", got, err)
+	}
+	if a.cfg.Destination != global || a.cfg.ExportConfig != (model.ExportConfig{ExportFormat: model.FormatJSONL, Compression: model.CompressionNone}) {
+		t.Fatalf("global config mutated: dest=%s export=%+v", a.cfg.Destination, a.cfg.ExportConfig)
+	}
+	if data, err := os.ReadFile(store.DataFilePath(m.ID, "missing", "", exportCfg)); err != nil || string(data) != string(nativeBlock) {
+		t.Fatalf("external native export=%x err=%v", data, err)
 	}
 }
 

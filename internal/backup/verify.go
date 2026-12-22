@@ -17,6 +17,7 @@ import (
 
 	"github.com/H2SYJ/BoltDump/internal/clickhouse"
 	"github.com/H2SYJ/BoltDump/internal/model"
+	"github.com/H2SYJ/BoltDump/internal/payload"
 	"github.com/H2SYJ/BoltDump/internal/storage"
 )
 
@@ -219,6 +220,7 @@ func verifyOneFile(
 	ctx context.Context,
 	store *storage.Store,
 	backupID string,
+	export model.ExportConfig,
 	item verifyItem,
 	mode model.VerifyMode,
 	vio VerifyIO,
@@ -263,7 +265,7 @@ func verifyOneFile(
 		return out
 	}
 
-	needContentCheck := mode == model.VerifyFull || !reliableSize
+	needContentCheck := mode == model.VerifyFull || !reliableSize || export.NeedsStreamCheck()
 	if !needContentCheck {
 		out.kind = verifyOK
 		return out
@@ -296,6 +298,29 @@ func verifyOneFile(
 		return out
 	}
 	defer f.Close()
+
+	if export.NeedsStreamCheck() {
+		unit := payload.File{ExportConfig: export, Rows: item.expectedRows, Bytes: item.expectedBytes, Digest: item.expectedDigest}
+		err := unit.Verify(ctx, f, func(n int64) {
+			out.bytesRead += n
+			if onRead != nil {
+				onRead(n)
+			}
+		})
+		switch {
+		case ctx.Err() != nil:
+			out.kind, out.err = verifyCanceled, ctx.Err()
+		case err != nil:
+			out.kind, out.err = verifyChecksumMismatch, err
+			var access *os.PathError
+			if errors.As(err, &access) {
+				out.kind = verifyAccessFailed
+			}
+		default:
+			out.kind = verifyOK
+		}
+		return out
+	}
 
 	h := sha256.New()
 	buf := make([]byte, verifyChunkSize)
@@ -403,7 +428,7 @@ func (s *Service) verifyResumeFiles(
 		}
 		rel := table.DataFile
 		if rel == "" {
-			rel = filepath.ToSlash(filepath.Join("tables", storage.SafePart(table.Name)+".jsonl"))
+			rel = storage.DataFileRel(table.Name, "", manifest.ExportConfig)
 		}
 		items = append(items, verifyItem{
 			tableIdx:       index,
@@ -459,7 +484,11 @@ func (s *Service) verifyResumeFiles(
 	}
 
 	mode := verifyCfg.Mode()
+	readPayload := mode == model.VerifyFull || manifest.NeedsStreamCheck()
 	modeText := "快速核验"
+	if manifest.NeedsStreamCheck() {
+		modeText = "快速核验（含备份流与 SHA-256）"
+	}
 	if mode == model.VerifyFull {
 		modeText = "完整核验 (SHA-256)"
 	}
@@ -530,7 +559,7 @@ func (s *Service) verifyResumeFiles(
 
 		pct := 0
 		if active {
-			if mode == model.VerifyFull && totalBytes > 0 {
+			if readPayload && totalBytes > 0 {
 				pct = int((rb + sb) * 100 / totalBytes)
 			} else if len(items) > 0 {
 				pct = vf * 100 / len(items)
@@ -550,7 +579,7 @@ func (s *Service) verifyResumeFiles(
 		sampleReady := false
 		var fileRate, readSpeed, etaSec float64
 		etaText := "估算中"
-		if mode == model.VerifyFull {
+		if readPayload {
 			sampleReady = elapsed >= 500*time.Millisecond && rb > 0 && (rb >= 256*1024 || vf >= 2 || (totalBytes > 0 && rb*10 >= totalBytes))
 			if sampleReady {
 				secs := elapsed.Seconds()
@@ -672,7 +701,7 @@ func (s *Service) verifyResumeFiles(
 				stateMu.Unlock()
 				emitProgress(false)
 
-				out := verifyOneFile(poolCtx, store, manifest.ID, item, mode, vio, func(n int64) {
+				out := verifyOneFile(poolCtx, store, manifest.ID, manifest.ExportConfig, item, mode, vio, func(n int64) {
 					readBytesTotal.Add(n)
 					stateMu.Lock()
 					slots[slotIdx].BytesRead += n
@@ -792,15 +821,15 @@ dispatchLoop:
 	passedFiles := len(items) - len(partialFailed)
 	var completedSummary string
 	if len(partialFailed) > 0 {
-		if mode == model.VerifyFull {
-			completedSummary = fmt.Sprintf("完整核验 (SHA-256) 完成：%d 个文件通过，%d 个异常分片待按 APP-21 仅重导，实际读取 %s",
+		if readPayload {
+			completedSummary = fmt.Sprintf(modeText+" 完成：%d 个文件通过，%d 个异常分片待按 APP-21 仅重导，实际读取 %s",
 				passedFiles, len(res.failedSlices), humanBytes(res.stats.ReadBytes))
 		} else {
 			completedSummary = fmt.Sprintf("快速核验完成：%d 个文件通过（正常文件内容读取 0 B，跳过 %s），%d 个异常分片待按 APP-21 仅重导",
 				passedFiles, humanBytes(res.stats.SkippedBytes), len(res.failedSlices))
 		}
-	} else if mode == model.VerifyFull {
-		completedSummary = fmt.Sprintf("完整核验 (SHA-256) 全部 %d 个文件通过，实际读取 %s", len(items), humanBytes(res.stats.ReadBytes))
+	} else if readPayload {
+		completedSummary = fmt.Sprintf(modeText+" 全部 %d 个文件通过，实际读取 %s", len(items), humanBytes(res.stats.ReadBytes))
 	} else {
 		completedSummary = fmt.Sprintf("快速核验全部 %d 个文件通过，正常文件内容读取 0 B（跳过 %s）", len(items), humanBytes(res.stats.SkippedBytes))
 	}
@@ -856,6 +885,9 @@ func buildVerifyError(
 		code = ErrVerifyChecksumMismatch
 		reason = fmt.Sprintf("SHA-256 不一致（清单 %s ≠ 实算 %s），文件长度 %d B，检出内容篡改或静默损坏。",
 			shortDigest(item.expectedDigest), shortDigest(out.actualDigest), out.actualBytes)
+		if out.actualDigest == "" && out.err != nil {
+			reason = "备份流完整性核验失败：" + out.err.Error()
+		}
 		actions = []string{
 			"检查本地磁盘 SMART 状态或 NAS 存储池校验，确认是否存在静默位翻转或外部改写；",
 			"保留当前异常现场以供排查，不要手动修改 manifest.json；",
